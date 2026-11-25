@@ -52,6 +52,7 @@ run 'tests\chunkcheck.exe'
 run "tests\transcheck.exe `"$Model`" tests\data\test.wav"
 run "tests\growcheck.exe `"$Model`" tests\data\test.wav"
 run "tests\sentcheck.exe `"$Model`" tests\data\test.wav"
+run "tests\voicecheck.exe"
 
 cmd /c "pktito-c.exe -m $tiny --json tests\pkfcheck.wav > tests\pkfcheck.json"
 $r = $LASTEXITCODE

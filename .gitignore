@@ -21,6 +21,7 @@
 /tests/transcheck
 /tests/growcheck
 /tests/holdcheck
+/tests/voicecheck
 /tests/sentcheck
 /tests/editioncheck
 /tests/fftcheck

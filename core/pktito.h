@@ -853,4 +853,29 @@ int       pk_embed_threads(const pk_embed *e);
  * than ten minutes, or for want of memory. */
 int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
 
+/* Which saved person, if any, a recording's speaker is (core/voices.c).
+ *
+ * pk_voice_clips: the starts of the speaker's clean 4 s clips in the
+ * stretches s[n] (pk_speaker_segments', or pk_held's rows made into them),
+ * in samples at 16 kHz: each 0.25 s into a stretch of at least 4.5 s of
+ * theirs that no other speaker's stretch overlaps, at most max of them,
+ * spread evenly over the recording when there are more. starts has room
+ * for max; returns how many. 8 is what the rule was measured with.
+ *
+ * pk_voice_profile: a saved person's embedding from n of their clips'
+ * embeddings, clips[n][dim]: their sum made length 1. One clip saved
+ * names people as well as three did (core/voices.c's test).
+ *
+ * pk_voice_name: the index in people[n_people][dim] of the person whose
+ * profile a speaker with clips[n][dim] is, or -1 for no one. Each clip
+ * votes for the nearest profile when its cosine is over PK_VOICE_CUTOFF
+ * and PK_VOICE_MARGIN over the next; the speaker is the person at least
+ * two clips and more than half of them voted for. Embeddings are one
+ * model's (pk_embed_run): the cutoff is ReDimNet2 B2's. */
+#define PK_VOICE_CUTOFF 0.46
+#define PK_VOICE_MARGIN 0.05
+size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts);
+void   pk_voice_profile(const float *clips, size_t n, int dim, float *out);
+int    pk_voice_name(const float *clips, size_t n, const float *people, size_t n_people, int dim);
+
 #endif /* PKTITO_H */
