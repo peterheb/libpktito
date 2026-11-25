@@ -822,4 +822,35 @@ void     pk_hold_notify(pk_hold *h, void (*fn)(void *arg, double from, double to
 int      pk_hold_end(pk_hold *h, pk_held *out);
 void     pk_hold_free(pk_hold *h);
 
+/* ------------------------------------------------------------ voices --- */
+
+/* A speaker embedding, from an embedder's model (PalabraAI's ReDimNet2,
+ * B0 to B6; core/embed.c): a clip of one voice to pk_embed_dim numbers of
+ * length 1, whose dot product with another clip's, their cosine, says how
+ * alike the two voices are - near 1 the same speaker, near 0 strangers.
+ * The numbers are the official PyTorch model's on the same weights, to
+ * float rounding (tests/embedcheck.py), and a different model's
+ * embeddings, B2's and B3's, are not comparable with each other.
+ *
+ * pk_embed_dim is 192 for ReDimNet2, or 0 for a model that is not an
+ * embedder's. */
+typedef struct pk_embed pk_embed;
+
+int pk_embed_dim(const pk_model *m);
+
+/* An embedder on `threads` threads (0: one a fast core). NULL if m is not
+ * an embedder's, or memory or a thread cannot be had. */
+pk_embed *pk_embed_new(const pk_model *m, int threads);
+void      pk_embed_free(pk_embed *e);
+int       pk_embed_threads(const pk_embed *e);
+
+/* The embedding of n samples of 16 kHz mono audio into out, room for
+ * pk_embed_dim. A sample that is not finite is heard as 0. The embedder's
+ * workspace is carved for the longest clip it has been given and kept
+ * until pk_embed_free: about 8 MB a second of clip for B2 (31 MB at 4 s,
+ * the clips the model was chosen on). Returns 0, or -1 for a clip too
+ * short for the network (B2's least is 1360 samples, 85 ms) or longer
+ * than ten minutes, or for want of memory. */
+int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
+
 #endif /* PKTITO_H */

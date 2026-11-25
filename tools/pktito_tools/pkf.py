@@ -78,6 +78,8 @@ def vocab_blob(pieces, types, punct):
 
 
 def read_vocab(blob):
+    if not blob:  # a diarizer's or an embedder's file: no vocabulary
+        return [], [], ""
     n = struct.unpack_from("<I", blob, 0)[0]
     off = np.frombuffer(blob, np.uint32, n + 1, 4)
     types = list(blob[4 + 4 * (n + 1) : 4 + 4 * (n + 1) + n])

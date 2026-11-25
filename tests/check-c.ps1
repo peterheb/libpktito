@@ -4,12 +4,13 @@
 # programs built (make check-c's prerequisites: pktito-c, the Makefile's
 # TESTS and examples/transcribe, whose transcript is the last check),
 #
-#   powershell -File tests\check-c.ps1 [-V2 v2.pkf] [-V3 v3.pkf] [-Diar d.pkf] [-Model m.pkf]
+#   powershell -File tests\check-c.ps1 [-V2 v2.pkf] [-V3 v3.pkf] [-Diar d.pkf] [-Embed e.pkf] [-Model m.pkf]
 #
 # with -ExecutionPolicy RemoteSigned before -File where the policy is
 # Restricted (Windows 10's and 11's default), which runs no script. -V2 and
 # -V3 are the models test.wav's transcripts are held with, and -Diar the
-# diarizer conv2.wav's speakers are, models\'s by default, each skipped
+# diarizer conv2.wav's speakers are, -Embed the speaker embedder whose
+# numbers test.wav's are held to, models\'s by default, each skipped
 # with a line when it is not there; -Model is the one kcheck and the other
 # test.wav checks use, -V2 by default. A relative path is the tree's, as
 # check-c.sh takes MODEL. The first failure ends the run.
@@ -20,11 +21,13 @@
 param([string]$V2 = 'models\parakeet-tdt-0.6b-v2.pkf',
       [string]$V3 = 'models\parakeet-tdt-0.6b-v3.pkf',
       [string]$Diar = 'models\nemotron-3-diarization.pkf',
+      [string]$Embed = 'models\redimnet2-b2-vox2-lm.pkf',
       [string]$Model = $V2)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $tiny = 'tests\data\tiny.pkf'
 $tinydiar = 'tests\data\tiny-diar.pkf'
+$tinyembed = 'tests\data\tiny-embed.pkf'
 
 function run([string]$cmd) {
     $cmd
@@ -38,6 +41,7 @@ run "tests\kcheck.exe `"$Model`""
 run 'tests\q8check.exe'
 run "tests\pkfcheck.exe $tiny tests\pkfcheck.wav"
 run "tests\pkfcheck.exe $tinydiar"
+run "tests\pkfcheck.exe $tinyembed"
 run 'tests\wavcheck.exe tests\wavcheck.tmp'
 run "tests\pathcheck.exe $tiny"
 run 'tests\capcheck.exe'
@@ -102,6 +106,26 @@ Remove-Item -Recurse -Force $d, tests\pathcheck.json
 if (-not $ok) { 'pktito-c: FAIL on a model and a WAV named past ASCII'; exit 1 }
 'pktito-c: a model and a WAV named past ASCII, from its command line and $PKTITO_MODEL'
 Remove-Item tests\pkfcheck.wav, tests\pkfcheck.json
+
+# a voice's embedding: the tiny embedder's and B2's, ref's numbers on one
+# thread and on every core
+foreach ($t in '', '-t 1 ') {
+    cmd /c "pktito-c.exe embed $t-m $tinyembed --at 10 --seconds 2 tests\data\test.wav > tests\e.out"
+    if (-not (same tests\e.out tests\data\test.tiny-embed.txt)) {
+        "pktito-c embed: FAIL - the tiny embedder's differ from tests\data\test.tiny-embed.txt"; exit 1
+    }
+}
+"pktito-c embed: the tiny embedder's numbers are ref's"
+if (-not $Embed -or -not (Test-Path $Embed)) { "test.wav: no $Embed - skipped" } else {
+    foreach ($t in '', '-t 1 ') {
+        cmd /c "pktito-c.exe embed $t-m `"$Embed`" --at 20 --seconds 4 tests\data\test.wav > tests\e.out"
+        if (-not (same tests\e.out tests\data\test.b2.txt)) {
+            "test.wav: FAIL - B2's embedding differs from tests\data\test.b2.txt"; exit 1
+        }
+    }
+    "test.wav: B2's embedding of 4 s is ref's"
+}
+Remove-Item tests\e.out
 
 cmd /c "pktito-c.exe probs -m `"$Model`" tests\data\test.wav > tests\probs.out"
 if (-not (same tests\probs.out tests\data\test.probs.txt)) {

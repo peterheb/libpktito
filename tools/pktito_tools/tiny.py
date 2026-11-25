@@ -331,3 +331,117 @@ def write(path):
         "notice": "Synthetic weights for pktito's checks: seeded random, not a speech recognizer.",
     }
     return pkf.write(path, "parakeet-tdt", "pktito-tiny", params, ts, vocab, meta)
+
+
+# A speaker embedder's ("redimnet2", core/embed.c): every kind of tensor
+# ReDimNet2 has at a few hundred kilobytes, and shapes B0 to B6 do not: 4
+# channels by 12 bands, a frequency stride of 3, a stage with no time
+# context, an expansion of 3, a time stride of 2, a 64-point FFT over 48
+# samples every 16
+EMBED_CONFIG = {
+    "C": 4,
+    "F": 12,
+    "block_1d_type": "conv+att",
+    "block_2d_type": "basic_resnet",
+    "causal": "none",
+    "compress_tconvs": True,
+    "emb_bn": False,
+    "embed_dim": 24,
+    "feat_type": "tf",
+    "fm_weigthing_type": "NC",
+    "global_context_att": True,
+    "group_divisor": 1,
+    "hop_length": 16,
+    "pooling_func": "ASTP",
+    "return_2d_output": True,
+    "spec_in_channels": 1,
+    "spec_params": {
+        "do_preemph": True,
+        "do_spec_aug": False,
+        "norm_signal": True,
+        "n_fft": 64,
+        "win_length": 48,
+    },
+    "stages_setup": [
+        [[1, 1], 1, 2, [[3, 3]], 4],
+        [[3, 1], 1, 1, [[3, 3]], None],
+        [[1, 2], 2, 1, [[3, 3]], 6],
+        [[2, 1], 1, 3, [[3, 3]], 12],
+    ],
+}
+
+
+def embed_frontend(a):
+    """The features' tensors as upstream's SpectralFeaturesTF builds them
+    (layers/features_tf.py): the DFT's cos and sin kernels [bins][win],
+    windowed by a symmetric Hamming window, and the mel filterbank [F][bins]
+    from 20 to 7600 Hz."""
+    n, win, F, rate = a["n_fft"], a["win"], a["F"], a["sample_rate"]
+    w = (0.54 - 0.46 * np.cos(2 * np.pi * np.arange(win) / (win - 1))).astype(
+        np.float32
+    )
+    k = np.arange(n)
+    re = np.cos(2 * np.pi * np.outer(k, k) / n).astype(np.float32)[:win, : n // 2]
+    im = np.sin(2 * np.pi * np.outer(k, k) / n).astype(np.float32)[:win, : n // 2]
+
+    def hz2mel(hz):
+        return 2595 * np.log10(1 + hz / 700.0)
+
+    mel = np.linspace(hz2mel(20), hz2mel(7600), F + 2)
+    at = hz2mel(np.linspace(0, rate // 2, n // 2))[1:].reshape(-1, 1)
+    lo = (at - mel[:-2]) / (mel[1:-1] - mel[:-2])
+    hi = (mel[2:] - at) / (mel[2:] - mel[1:-1])
+    fb = np.vstack([np.zeros((1, F)), np.maximum(0, np.minimum(lo, hi))])
+    return (re * w[:, None]).T, (im * w[:, None]).T, fb.astype(np.float32).T
+
+
+def embed_state(rng, a):
+    """A state dict for EMBED_CONFIG: every entry redimnet2.names lists, at
+    its 2-D shape, seeded random on the grid but for the frontend's"""
+    from . import redimnet2
+
+    re, im, fb = embed_frontend(a)
+    fixed = {
+        "spec.torchfbank.1.flipped_filter": np.array([-0.97, 1.0], np.float32),
+        "spec.torchfbank.2.real_kernel_pt": re,
+        "spec.torchfbank.2.image_kernel_pt": im,
+        "spec.torchfbank.2.melbanks_pt": fb,
+    }
+    state = {}
+    for logical, pk, shape in redimnet2.names(a):
+        if pk is None:
+            x = np.array(7, np.int64)
+        elif logical in fixed:
+            x = fixed[logical]
+        elif logical.endswith("running_var"):
+            x = _grid(0.5 + rng.random(shape))
+        elif len(shape) == 1 and logical.endswith(".weight"):
+            x = _grid(1 + 0.1 * rng.standard_normal(shape))
+        elif len(shape) == 2:
+            x = _grid(rng.standard_normal(shape) / np.sqrt(shape[1]))
+        else:
+            x = _grid(0.1 * rng.standard_normal(shape))
+        state[logical] = x if pk is None else np.asarray(x, np.float32)
+    return state
+
+
+def write_embedder(path):
+    import json
+
+    from . import redimnet2
+
+    rng = np.random.default_rng(SEED)
+    a = redimnet2.arch(EMBED_CONFIG)
+    ts, layout = redimnet2.pack(embed_state(rng, a), a, "q8")
+    meta = {
+        "family": "tiny",
+        "task": "embed",
+        "source": "pktito-tools tiny --embedder, seed %d" % SEED,
+        "license": "MIT",
+        "notice": "Synthetic weights for pktito's checks: seeded random, not a speaker embedder.",
+        "model_config": json.dumps(redimnet2.config_json(EMBED_CONFIG)),
+        "state_layout": json.dumps(layout, separators=(",", ":")),
+    }
+    return pkf.write(
+        path, "redimnet2", "pktito-tiny-embed", redimnet2.params(a), ts, b"", meta
+    )

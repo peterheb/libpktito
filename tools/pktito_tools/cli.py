@@ -53,8 +53,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser(
         "convert",
-        help="model.nemo silero_vad.onnx -> .pkf (a recognizer), or "
-        "Nemotron-3-Diarization.nemo -> .pkf (the diarizer)",
+        help="model.nemo silero_vad.onnx -> .pkf (a recognizer), "
+        "Nemotron-3-Diarization.nemo -> .pkf (the diarizer), or a ReDimNet2 "
+        "b2-vox2-lm.pt -> .pkf (the speaker embedder)",
     )
     c.add_argument("files", nargs="+", metavar="FILE")
     c.add_argument(
@@ -64,9 +65,25 @@ def main(argv=None):
     c.add_argument(
         "--repo", help="a transformers checkpoint's HuggingFace repo, owner/name"
     )
+    c.add_argument(
+        "--precision",
+        choices=("q8", "f32"),
+        default="q8",
+        help="a ReDimNet2 checkpoint's kernels as int8 (q8) or float32",
+    )
+    c.add_argument(
+        "--expected-sha256",
+        metavar="HEX",
+        help="a ReDimNet2 checkpoint outside the v1.0.0 release, by its digest",
+    )
     t = sub.add_parser("tiny", help="a tiny .pkf with random weights, for the C checks")
     t.add_argument(
         "--diarizer", action="store_true", help="a diarizer's, not a recognizer's"
+    )
+    t.add_argument(
+        "--embedder",
+        action="store_true",
+        help="a speaker embedder's, not a recognizer's",
     )
     t.add_argument("dst")
     i = sub.add_parser("info", help="a .pkf's metadata, params and tensors")
@@ -91,19 +108,32 @@ def main(argv=None):
     if a.cmd == "convert":
         from . import convert, diarconvert
 
-        if len(a.files) == 2:
+        if len(a.files) == 2 and a.files[0].endswith(".pt"):
+            from . import redimnet2
+
+            size, count = redimnet2.convert_file(
+                a.files[0], a.files[1], a.precision, a.expected_sha256
+            )
+            print("%s: %d bytes, %d q8 kernels, read back" % (a.files[1], size, count))
+        elif len(a.files) == 2:
             diarconvert.convert_file(a.files[0], a.files[1])
         elif len(a.files) == 3:
             convert.convert(*a.files, base=a.nemo_base, repo=a.repo)
         else:
             sys.exit(
-                "pktito-tools convert: model.nemo silero_vad.onnx out.pkf, or "
-                "Nemotron-3-Diarization.nemo out.pkf"
+                "pktito-tools convert: model.nemo silero_vad.onnx out.pkf, "
+                "Nemotron-3-Diarization.nemo out.pkf, or b2-vox2-lm.pt out.pkf"
             )
     elif a.cmd == "tiny":
         from . import tiny
 
-        size = (tiny.write_diarizer if a.diarizer else tiny.write)(a.dst)
+        size = (
+            tiny.write_diarizer
+            if a.diarizer
+            else tiny.write_embedder
+            if a.embedder
+            else tiny.write
+        )(a.dst)
         print("%s: %d bytes" % (a.dst, size))
     elif a.cmd == "info":
         from . import pkf

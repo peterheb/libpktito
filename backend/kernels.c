@@ -409,3 +409,30 @@ void pk_k_resample(float *y, const float *x, uint32_t nb, uint32_t orig, uint32_
                    const size_t *at, const uint32_t *first, const uint32_t *len) {
     k()->resample(y, x, nb, orig, nw, k_, at, first, len);
 }
+
+/* The speaker embedder's: the backend's own where it has one, else ref's */
+#define K_OR_REF(fn) (k()->fn ? k()->fn : pk_kernels_ref.fn)
+
+void pk_k_dwconv2d(float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, int depthwise,
+                   const float *w, const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    K_OR_REF(dwconv2d)(out, x, T, F, C, depthwise, w, b, kt, kf, t0, t1);
+}
+
+void pk_k_patchconv(float *out, const float *x, uint32_t F, uint32_t Ci, uint32_t Co, const float *w,
+                    const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    K_OR_REF(patchconv)(out, x, F, Ci, Co, w, b, kt, kf, t0, t1);
+}
+
+void pk_k_chanscale(float *out, const float *x, size_t P, uint32_t C, const float *a, const float *b,
+                    int add) {
+    K_OR_REF(chanscale)(out, x, P, C, a, b, add);
+}
+
+void pk_k_layernorm_div(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                        const float *w, const float *b, float eps) {
+    K_OR_REF(layernorm_div)(out, os, x, xs, T, n, w, b, eps);
+}
+
+void pk_k_gelu_tanh(float *x, size_t n) { K_OR_REF(gelu_tanh)(x, n); }
+
+void pk_k_tanh(float *x, size_t n) { K_OR_REF(tanh)(x, n); }

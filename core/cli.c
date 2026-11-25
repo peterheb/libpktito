@@ -128,6 +128,10 @@ static const char *usage =
     "                                         with a diarizer's -m, each speaker's\n"
     "                                         every 10 ms\n"
     "       pktito-c speakers [options] FILE  each turn's start, end (s) and speaker\n"
+    "       pktito-c embed -m MODEL FILE...   a speaker embedding, with a speaker\n"
+    "                                         embedder's model; --cosine, each later\n"
+    "                                         file's cosine with the first; --at S\n"
+    "                                         and --seconds S, the excerpt from S s\n"
     "       pktito-c info [options]           describe the model\n"
     "       pktito-c models [--all]           the model files for this machine, and\n"
     "                                         where to get them; --all every one\n"
@@ -168,8 +172,8 @@ typedef struct {
     const char *models[2];           /* -m's, a recognizer's and a diarizer's, in any order */
     const char **ins;                /* every input file; in is the first */
     int nmodels, nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, qnn, all;   /* subs: SUBS_SRT or SUBS_VTT */
-    int speakers;
-    double max_chunk, pause_ms;
+    int speakers, cosine;
+    double max_chunk, pause_ms, at, seconds;
 } opts;
 
 static void die(const char *fmt, ...) {
@@ -224,6 +228,9 @@ static void parse(int argc, char **argv, opts *o) {
             i++;
         }
         else if (!strcmp(a, "--speakers")) o->speakers = 1;
+        else if (!strcmp(a, "--cosine")) o->cosine = 1;
+        else if (!strcmp(a, "--at")) { o->at = num(a, v, 0, 1e6); i++; }
+        else if (!strcmp(a, "--seconds")) { o->seconds = num(a, v, 0.01, 600); i++; }
         else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o->threads = (int)num(a, v, 1, 256); i++; }
         else if (!strcmp(a, "--max-chunk")) { o->max_chunk = num(a, v, 1, 3600); i++; }
         else if (!strcmp(a, "--pause")) { o->pause_ms = num(a, v, 32, 10000); i++; }
@@ -242,7 +249,7 @@ static void parse(int argc, char **argv, opts *o) {
         else if (a[0] == '-' && a[1]) die("unknown option %s", a);
         else if (!o->nin && !strcmp(o->cmd, "text") && (!strcmp(a, "bench") || !strcmp(a, "info")
                  || !strcmp(a, "segments") || !strcmp(a, "probs") || !strcmp(a, "models")
-                 || !strcmp(a, "speakers")))
+                 || !strcmp(a, "speakers") || !strcmp(a, "embed")))
             o->cmd = a;
         else o->ins[o->nin++] = a;
     }
@@ -250,12 +257,16 @@ static void parse(int argc, char **argv, opts *o) {
     const char *subs = o->subs == SUBS_VTT ? "--vtt" : "--srt";
     if (o->json && o->subs)
         die("--json or %s, not both", subs);
-    if (o->nin > 1 && (o->subs || o->stream || strcmp(o->cmd, "text")))
+    if (o->nin > 1 && (o->subs || o->stream || (strcmp(o->cmd, "text") && strcmp(o->cmd, "embed"))))
         die("one input file for %s", o->subs ? subs : o->stream ? "--stream" : o->cmd);
     if (o->stream && o->subs)
         die("--stream or %s, not both", subs);
     if (o->all && strcmp(o->cmd, "models"))
         die("--all is for pktito-c models");
+    if (o->cosine && (strcmp(o->cmd, "embed") || o->nin < 2))
+        die("--cosine is for pktito-c embed, with two files or more");
+    if ((o->at || o->seconds) && strcmp(o->cmd, "embed") && strcmp(o->cmd, "bench"))
+        die("--at and --seconds are for pktito-c embed and bench with an embedder's model");
     if (o->speakers && o->stream)
         die("--speakers with --stream: not yet");
     if (o->speakers && strcmp(o->cmd, "text") && strcmp(o->cmd, "speakers"))
@@ -2448,7 +2459,106 @@ static int models(const opts *o, const char *argv0) {
     return 0;
 }
 
+/* --at and --seconds: the excerpt of x[n] they name, n its length */
+static const float *excerpt(const opts *o, const float *x, int rate, size_t *n) {
+    const size_t at = (size_t)(o->at * rate + 0.5), len = (size_t)(o->seconds * rate + 0.5);
+    if (at >= *n)
+        die("--at %g is past the end of a %.2f s recording", o->at, (double)*n / rate);
+    *n -= at;
+    if (len && len < *n)
+        *n = len;
+    return x + at;
+}
+
+/* pktito-c embed: each file's speaker embedding, its numbers on a line
+ * (%.9g, a float's every digit), after its name and a tab where there are
+ * several; or with --cosine each later file's cosine with the first */
+static int embed(const opts *o, const pk_model *em) {
+    const int dim = pk_embed_dim(em), rate = pk_model_rate(em);
+    pk_embed *e = pk_embed_new(em, o->threads);
+    float *v = malloc((size_t)dim * 2 * sizeof *v);
+    if (!e || !v)
+        die("out of memory");
+    for (int i = 0; i < o->nin; i++) {
+        size_t n;
+        float *x = whole_audio(o->ins[i], rate, o, &n), *out = v + (i && o->cosine ? dim : 0);
+        const float *clip = excerpt(o, x, rate, &n);
+        if (pk_embed_run(e, clip, n, out))
+            die("%s: %.3f s is not a clip the embedder takes (85 ms to ten minutes)", o->ins[i],
+                (double)n / rate);
+        free(x);
+        if (o->cosine) {
+            if (i) {
+                double c = 0;
+                for (int k = 0; k < dim; k++) c += (double)v[k] * v[dim + k];
+                printf("%s\t%.6f\n", o->ins[i], c);
+            }
+            continue;
+        }
+        if (o->nin > 1)
+            printf("%s\t", o->ins[i]);
+        for (int k = 0; k < dim; k++) printf("%s%.9g", k ? " " : "", v[k]);
+        putchar('\n');
+    }
+    free(v);
+    pk_embed_free(e);
+    return 0;
+}
+
+/* pktito-c bench with an embedder's model: the clip's embedding, best of
+ * 20 after one to warm */
+static int bench_embed(const opts *o, const pk_model *em) {
+    size_t n;
+    const int rate = pk_model_rate(em);
+    float *all = whole_audio(o->in, rate, o, &n);
+    const float *x = excerpt(o, all, rate, &n);
+    float *v = malloc((size_t)pk_embed_dim(em) * sizeof *v);
+    pk_embed *e = pk_embed_new(em, o->threads);
+    if (!e || !v)
+        die("out of memory");
+    double best = 1e30, sum = 0;
+    for (int rep = 0; rep < 21; rep++) {
+        const double t0 = pk_os_now();
+        if (pk_embed_run(e, x, n, v))
+            die("%s: %.3f s is not a clip the embedder takes (85 ms to ten minutes)", o->in, (double)n / rate);
+        const double dt = pk_os_now() - t0;
+        if (rep) {
+            best = dt < best ? dt : best;
+            sum += dt;
+        }
+    }
+    printf("model     %s\n", pk_model_name(em));
+    printf("backend   %s, %d threads\n", pk_backend(), pk_embed_threads(e));
+    printf("compiler  %s\n", pk_compiler());
+    printf("audio     %.2f s\n", (double)n / rate);
+    printf("best of 20 %.2f ms (mean %.2f)\n", best * 1e3, sum / 20 * 1e3);
+    free(v);
+    free(all);
+    pk_embed_free(e);
+    return 0;
+}
+
 static int info(pk_model *m) {
+    if (pk_embed_dim(m)) {
+        pk_model_info mi;
+        pk_model_describe(m, &mi);
+        printf("model     %s, %.1f MB\n", pk_model_name(m), mi.file_bytes / 1e6);
+        printf("embedder  a speaker embedding of %d from %u mel bands at %u Hz\n", pk_embed_dim(m), mi.n_mels,
+               mi.sample_rate);
+        printf("backend   %s, %d threads by default\n", pk_backend(), pk_os_fast_cores());
+        printf("compiler  %s\n", pk_compiler());
+        const char *k, *v;
+        for (int i = 0; pk_model_meta_at(m, i, &k, &v) == 0; i++) {
+            const char *nl = strchr(v, '\n');
+            if (!strcmp(k, "model_config") || !strcmp(k, "state_layout"))
+                printf("  %-16s (%zu bytes of JSON)\n", k, strlen(v));
+            else if (nl)
+                printf("  %-16s %.*s (and more lines)\n", k, (int)(nl - v), v);
+            else
+                printf("  %-16s %s\n", k, v);
+        }
+        return 0;
+    }
     pk_model_info mi;
     pk_model_describe(m, &mi);
     printf("model     %s, %.1f MB\n", pk_model_name(m), mi.file_bytes / 1e6);
@@ -2504,10 +2614,14 @@ int main(int argc, char **argv) {
     }
     /* -m's models, a recognizer's and a diarizer's, told apart by what
      * they are */
-    pk_model *m = NULL, *dm = NULL;
+    pk_model *m = NULL, *dm = NULL, *em = NULL;
     for (int i = 0; i < o.nmodels; i++) {
         pk_model *x = open_model(o.models[i]);
-        if (pk_model_speakers(x)) {
+        if (pk_embed_dim(x)) {
+            if (em)
+                die("two embedders' models: -m one of them");
+            em = x;
+        } else if (pk_model_speakers(x)) {
             if (dm)
                 die("two diarizers' models: -m one of them");
             dm = x;
@@ -2519,6 +2633,18 @@ int main(int argc, char **argv) {
         }
     }
     int rc;
+    if (em && (m || dm))
+        die("an embedder's model is for pktito-c embed, bench and info on its own");
+    if (!strcmp(o.cmd, "embed") && !em)
+        die("pktito-c embed wants a speaker embedder's model: -m redimnet2-b2-vox2-lm.pkf");
+    if (em) {
+        if (strcmp(o.cmd, "embed") && strcmp(o.cmd, "bench") && strcmp(o.cmd, "info"))
+            die("an embedder's model is for pktito-c embed, bench and info; not %s", o.cmd);
+        rc = !strcmp(o.cmd, "embed") ? embed(&o, em) : !strcmp(o.cmd, "bench") ? bench_embed(&o, em) : info(em);
+        pk_model_free(em);
+        free(o.ins);
+        return rc;
+    }
     if (!strcmp(o.cmd, "speakers")) {
         if (!dm)
             dm = find_diarizer("pktito-c speakers", argv[0]);

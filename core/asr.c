@@ -138,7 +138,7 @@ static pk_asr *transcriber(const pk_model *m, int threads) {
 }
 
 pk_asr *pk_asr_new(const pk_model *m, int threads) {
-    if (!m || m->diar)                     /* a diarizer's model: pk_diar_new's */
+    if (!m || m->diar || m->embedder)       /* a diarizer's model or an embedder's */
         return NULL;
     pk_asr *a = transcriber(m, threads);
 #ifndef PK_PROFILE                       /* whose stage times are one thread's */
