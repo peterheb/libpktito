@@ -2401,7 +2401,8 @@ static int models(const opts *o, const char *argv0) {
     for (int i = 0; i < ed_n_models; i++) {
         const ed_model *m = &ed_catalog[i];
         if (o->all) {
-            printf("\n%s, %s%s", m->name, m->about, m->task == ED_DIARIZE ? "; a diarizer" : "");
+            printf("\n%s, %s%s", m->name, m->about, m->task == ED_DIARIZE ? "; a diarizer"
+                   : m->task == ED_EMBED ? "; a speaker embedder" : "");
             caveats(m->status == ED_PREVIEW, m->needs, "-m names it");
             printf("\n");
             for (int k = 0; k < m->n_editions; k++) {

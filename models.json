@@ -695,6 +695,36 @@
           }
         }
       ]
+    },
+    {
+      "name": "redimnet2-b2-vox2-lm",
+      "task": "embed",
+      "status": "preview",
+      "needs": "0.9.9",
+      "about": "a voice as 192 numbers, to tell speakers apart across recordings",
+      "by": "Palabra.ai",
+      "license": "MIT",
+      "license_url": "https://opensource.org/license/mit",
+      "source": "https://github.com/PalabraAI/redimnet2/releases/tag/v1.0.0",
+      "changes": "int8",
+      "notice": "Copyright (c) 2026 Palabra.ai; Copyright (c) 2024 ID R&D, Inc.",
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "redimnet2-b2-vox2-lm.pkf",
+            "bytes": 5699456,
+            "sha256": "70c2e95bbd5c26214ce4fe5c237ee5ef9dd229243825a55861fea7b86837fd30",
+            "made": {
+              "by": "pktito-tools convert, as pktito b012445 writes it"
+            }
+          }
+        }
+      ]
     }
   ]
 }

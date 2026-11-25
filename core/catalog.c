@@ -239,6 +239,17 @@ static const ed_edition model3[] = {
     },
 };
 
+static const ed_edition model4[] = {
+    {
+        .id = "cpu",
+        .about = "any CPU",
+        .kind = ED_CPU,
+        .status = ED_STABLE,
+        .needs = "0.9.9",
+        .model = { "redimnet2-b2-vox2-lm.pkf", 5699456u, "70c2e95bbd5c26214ce4fe5c237ee5ef9dd229243825a55861fea7b86837fd30" },
+    },
+};
+
 const ed_model ed_catalog[] = {
     {
         .name = "parakeet-tdt-0.6b-v2",
@@ -276,5 +287,14 @@ const ed_model ed_catalog[] = {
         .editions = model3,
         .n_editions = 1,
     },
+    {
+        .name = "redimnet2-b2-vox2-lm",
+        .about = "a voice as 192 numbers, to tell speakers apart across recordings",
+        .task = ED_EMBED,
+        .status = ED_PREVIEW,
+        .needs = "0.9.9",
+        .editions = model4,
+        .n_editions = 1,
+    },
 };
-const int ed_n_models = 4;
+const int ed_n_models = 5;
