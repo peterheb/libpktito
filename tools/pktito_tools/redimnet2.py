@@ -435,7 +435,9 @@ def verify(path, checkpoint):
             raise ValueError("%s: q8 error exceeds half a quantization step" % name)
 
 
-def write_checkpoint(checkpoint, target, *, name, source, digest, precision):
+def write_checkpoint(
+    checkpoint, target, *, name, source, digest, precision, source_file=""
+):
     """The .pkf of a checkpoint {"model_config", "state_dict"}, verified
     before it replaces target: (bytes, q8 tensors)."""
     config = checkpoint.get("model_config")
@@ -453,8 +455,13 @@ def write_checkpoint(checkpoint, target, *, name, source, digest, precision):
         "family": "redimnet2",
         "task": "embed",
         "source": source,
+        "source_file": source_file,
         "checkpoint_sha256": digest,
+        # the page models.json's source names, which tools/catalog.py holds
+        # a file's card to, as for the other converters' files
+        "card": RELEASE,
         "license": "MIT",
+        "credit": "Palabra.ai",
         "license_text": license_text,
         "notice": "ReDimNet2 by Palabra.ai (github.com/PalabraAI/redimnet2), "
         "under the MIT License, whose text is license_text. This file holds "
@@ -503,7 +510,13 @@ def convert_file(source, target, precision="q8", expected_sha256=None):
         checkpoint = torchzip.load(stream)
     origin = RELEASE if variant else "local checkpoint %s" % source.name
     return write_checkpoint(
-        checkpoint, target, name=name, source=origin, digest=digest, precision=precision
+        checkpoint,
+        target,
+        name=name,
+        source=origin,
+        digest=digest,
+        precision=precision,
+        source_file=source.name,
     )
 
 
