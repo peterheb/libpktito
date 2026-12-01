@@ -1,84 +1,137 @@
-# Vulkan across the lab: Intel, NVIDIA, and Qualcomm (Windows ARM)
+# Vulkan across the lab: Intel, AMD, NVIDIA, and Qualcomm (Linux & Windows)
 
-Follow-up to [VULKAN_PI5.md](VULKAN_PI5.md), measured on 2026-11-30 using the
-exact same four SPIR-V compute shaders (36 KB total, compiled once on `pi16gb`
-with `glslangValidator 15.1 --target-env vulkan1.3`) and lazy
-`dlopen("libvulkan.so.1")` / `vulkan-1.dll` loading — zero vendor SDKs and zero
-package installs on any target machine.
+Follow-up to [VULKAN_PI5.md](VULKAN_PI5.md), measured on 2026-11-30 and
+2026-12-01 across 11 lab machines using the same five precompiled SPIR-V compute
+shaders (56 KB total, compiled once on `pi16gb` with `glslangValidator 15.1`
+`--target-env vulkan1.3`) and lazy `dlopen("libvulkan.so.1")` / `vulkan-1.dll`
+loading — zero vendor SDKs on any target machine.
 
-## Board reachability and Vulkan stacks
+## Board matrix and Vulkan capabilities
 
-| board                   | status       | GPU & Vulkan driver                                  | API   | Tier 1 (`coop_matrix`)              | Tier 2 (`dot4x8`) | unified `HOST_CACHED` |
-| ----------------------- | ------------ | ---------------------------------------------------- | ----- | ----------------------------------- | ----------------- | --------------------- |
-| `i9-12900HK` (`.119`)   | Online       | Intel Iris Xe ADL GT2 (Mesa 26.0.8 ANV, Ubuntu)      | 1.4.3 | No                                  | Yes (DP4A)        | Yes (22.9 GiB)        |
-| `DGX Spark` (`.87.93`)  | Online       | NVIDIA GB10 Blackwell (580.178, Ubuntu arm64)        | 1.4.3 | Yes (`16x16x32 i8`, `16x16x16 f16`) | Yes               | Yes (91.3 GiB)        |
-| `x2elite.local`         | Online       | Qualcomm Adreno X2-85 (Native QCOM 32.0.146, Win11)  | 1.4.2 | Yes (`64x64x32 i8`, `64x64x16 f16`) | Yes               | Yes (15.8 GiB)        |
-| `armlet` (`.185`)       | Online       | Qualcomm Adreno 618 (Snapdragon 7c, Win11 ARM)       | None  | —                                   | —                 | `vkCreateInstance=-9` |
-| `pi16gb` (Pi 5)         | Online       | VideoCore VII `V3D 7.1` (Mesa 26.2.7, Debian)        | 1.3.3 | No                                  | Yes (`v8dot`)     | No (uncached)         |
-| `surface8.local`        | **Offline**  | Intel Iris Xe TGL (`i7-1185G7`, Win11)               | —     | —                                   | —                 | Needs wake            |
-| AMD RDNA / Strix Halo   | **Unlisted** | Not in `CLAUDE.local.md`                             | —     | —                                   | —                 | —                     |
+| board             | OS / CPU                               | GPU & Vulkan driver                                 | API                   | init   | Tier 1 (`coop_matrix`)                              | Tier 2 (`dot4x8`) | memory                   |
+| ----------------- | -------------------------------------- | --------------------------------------------------- | --------------------- | ------ | --------------------------------------------------- | ----------------- | ------------------------ |
+| `evo1`            | Ubuntu / Ryzen AI MAX+ 395 (16c Zen 5) | AMD Radeon 8060S Strix Halo (Mesa 25.2.8 RADV)      | 1.4                   | 32 ms  | Yes (`16x16x16` i8 & f16, wave32)                   | Yes               | Unified (83 GiB `DVCoh`) |
+| `DGX Spark`       | Ubuntu arm64 / 20c Grace               | NVIDIA GB10 Blackwell (580.178)                     | 1.4.3                 | 372 ms | Yes (`16x16x32` i8, `16x16x16` f16)                 | Yes               | Unified `HOST_CACHED`    |
+| `surface8`        | Win11 / Core i7-1185G7 (4c/8t TGL)     | Intel Iris Xe 96 EU (Intel Win)                     | 1.4.323               | 22 ms  | No                                                  | Yes (DP4A)        | Unified `HOST_CACHED`    |
+| `i9-12900HK`      | Ubuntu / Core i9-12900HK (14c ADL)     | Intel Iris Xe 96 EU (Mesa 26.0.8 ANV)               | 1.4.3                 | 36 ms  | No                                                  | Yes (DP4A)        | Unified `HOST_CACHED`    |
+| `hopper0`         | Ubuntu / Ryzen 7 PRO 4750G (8c Zen 2)  | AMD Renoir Vega 8 GCN5 (Mesa 26.0.8 RADV\*)         | 1.4.335               | 25 ms  | No                                                  | No (FP16 only)    | Unified                  |
+| `x2elite.local`   | Win11 ARM / Snapdragon X2 Elite        | Qualcomm Adreno X2-85 (QCOM 32.0.146)               | 1.4.2                 | 283 ms | Yes (`64x64x32` i8, `64x64x16` f16)                 | Yes               | Unified `HOST_CACHED`    |
+| `desktop-9bulfme` | Win11 / Core 3 304 (1P+4E WCL)         | Intel Graphics 2-Xe (Intel Win 32.0.101.9033)       | 1.4.356               | 36 ms  | No                                                  | Yes (DP4A)        | Unified `HOST_CACHED`    |
+| `nucboxg5`        | Win11 / Intel N97 (4E ADL-N)           | Intel UHD Graphics 24 EU (Intel Win 31.0.101.3417)  | 1.3.224               | 70 ms  | No                                                  | Yes (DP4A)        | Unified `HOST_CACHED`    |
+| `pi16gb`          | Debian arm64 / 4× Cortex-A76           | VideoCore VII `V3D 7.1` (Mesa 26.2.7\*)             | 1.3.3                 | 49 ms  | No                                                  | Yes (`v8dot`)     | Uncached CMA             |
+| `razer17`         | Win11 / Core i7-12800H                 | GPU0 RTX 3060 Laptop (5.85 GiB VRAM) + GPU1 Iris Xe | 1.4.341 / **1.2.201** | —      | Probed (slept before bench)                         | Probed            | Discrete / Unified       |
+| `.87.181`         | Ubuntu 22.04 / Ryzen 7 5700X           | 2× NVIDIA RTX A4000 (`nvidia-580-server`)           | None                  | —      | Headless server, no Vulkan ICD (14.2/16.4 GiB busy) | —                 | —                        |
+| `armlet`          | Win11 ARM / Snapdragon 7c              | Qualcomm Adreno 618                                 | None                  | —      | `vkCreateInstance = -9` (`INCOMPATIBLE_DRIVER`)     | —                 | —                        |
 
-### Snapdragon on Windows: split answer
+\* Headless Linux images (`pi16gb`, `hopper0`) did not ship `libvulkan1` /
+`mesa-vulkan-drivers` by default; packages were installed to measure them.
+`.87.181` was left untouched to avoid disrupting its live server driver and
+resident VRAM workloads.
 
-- **Older Snapdragon Windows (Snapdragon 7c / Adreno 618 on `armlet`):**
-  `C:\Windows\System32\vulkan-1.dll` is present, but Qualcomm's driver does not
-  ship a Vulkan ICD (`vkCreateInstance` returns `-9`,
-  `VK_ERROR_INCOMPATIBLE_DRIVER`). Without Microsoft's Store "OpenCL, OpenGL,
-  and Vulkan Compatibility Pack" (`vulkan_dzn.dll`), lazy loading fails cleanly
-  and falls back to CPU.
-- **Snapdragon X2 Elite (`x2elite.local`, Adreno X2-85, Windows 11 26H1):**
-  Ships a **native Qualcomm Proprietary Vulkan 1.4 driver** out of the box
-  (`C:\Windows\System32\vulkan-1.dll` + `vulkaninfo.exe`), with 15.8 GiB of
-  zero-copy `HOST_CACHED` unified memory, hardware `dotPacked4x8`, and
-  `VK_KHR_cooperative_matrix` supporting `64x64x32 (i8*i8+i32->i32)`,
-  `64x32x32`, `64x16x32`, `64x64x16 (f16)`, and `64x64x8 (f32)`.
+## The five universal SPIR-V shaders (56 KB total)
+
+1. **`gemm_q8_t2.spv` (15 KB) — Tier 2 bit-exact INT8:** 64×64 shared-memory
+   tiled `dotPacked4x8EXT`, reading `.pkf`'s native `PK_Q8` weight layout
+   directly with **zero weight repacking** and exact `qb=32` `fma()` scaling.
+2. **`gemm_coop_tiled_i8.spv` (12 KB) — Tier 1 tiled `coop_matrix` INT8:**
+   64×64 workgroup tile, 4× wave32 subgroups (`16×16×TILE_K`, spec constant
+   `TILE_K=16` on AMD RDNA 3.5, `TILE_K=32` on NVIDIA; per-row `qb=K` scale).
+   (Earlier 1-subgroup `gemm_coop_i8_qbk.spv` / `gemm_coop_i8_qb32.spv` used on
+   Adreno X2-85's `64×64×32` tile.)
+3. **`gemm_coop_tiled_f16.spv` (9 KB) — Tier 1 tiled `coop_matrix` FP16:**
+   64×64 workgroup tile, `16×16×16` `f16→f32` (`VK_KHR_cooperative_matrix`).
+4. **`gemm_fp16_t3.spv` (11 KB) — Tier 3 FP16 fallback:** 64×64 shared-memory
+   tiled `f16vec2` GEMM for GPUs without `dot4x8` or `coop_matrix` (e.g. AMD
+   Vega 8).
+5. **`gemm_f32_t2.spv` (9 KB) — FP32 Attention GEMM:** 64×64 shared-memory tiled
+   FP32 GEMM.
 
 ## Measured GEMM throughput: CPU vs. Vulkan GPU
 
-All Linux/Windows Vulkan runs used the exact same compiled `.spv` binaries:
-- **Tier 2 (`gemm_q8_t2.spv`, 15 KB):** 64×64 shared-memory-tiled `dotPacked4x8EXT`,
-  reading `.pkf` `PK_Q8` weights directly with **zero repacking** and exact
-  `qb=32` `fma()` scaling.
-- **Tier 1 (`gemm_coop_i8_qb32.spv` / `gemm_coop_i8_qbk.spv`, 6 KB each):**
-  `VK_KHR_cooperative_matrix` parameterized by specialization constants for
-  tile size and subgroup size (1 subgroup per workgroup, no shared-memory
-  input staging yet).
-- **FP32 (`gemm_f32_t2.spv`, 9 KB):** 64×64 shared-memory-tiled FP32 GEMM.
+### Parakeet TDT 0.6B (`T=384`, 30 s chunk)
 
-### Parakeet FF-up (`4096x1024, T=384`) and Attention FP32
+| board                              | CPU `gemmbench` (`qb=32`)                 | GPU Tier 2 `PK_Q8` (`qb=32`)                             | GPU Tier 1 (`coop_matrix`)                               | GPU Tier 3 FP16                                      | GPU FP32 (`1024×1024`)         | Tier 2 vs `backend/ref`              |
+| ---------------------------------- | ----------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------- | ------------------------------ | ------------------------------------ |
+| **Strix Halo (`evo1`)**            | 1,198 / 1,216 GMAC/s (`avx512-vnni`, 16t) | **9,503 / 10,073 GMAC/s** (`0.160 ms`, **8.0× CPU**)     | 3,451 i8\* / 5,181 f16                                   | —                                                    | **3,197 GFMAC/s** (6.4 TFLOPS) | **0 / 32,768 bit-diffs**             |
+| **DGX Spark (`GB10`)**             | 1,210 GMAC/s (`neon-sve`, 20t)            | **9,324 / 7,204 GMAC/s** (`0.173 ms`, **7.7× CPU**)      | **9,765 i8** / **10,108 f16** (`0.159 ms`, **8.0× CPU**) | —                                                    | **2,096 GFMAC/s** (4.2 TFLOPS) | **0 / 32,768 bit-diffs**             |
+| **Surface Pro 8 (`surface8`)**     | 550 / 527 GMAC/s (`avx512-vnni`, 8t)      | **1,122 / 1,179 GMAC/s** (`1.366 ms`, **2.0×–3.2× CPU**) | N/A                                                      | 439 GFMAC/s                                          | **291 GFMAC/s**                | **0 / 32,768 bit-diffs**             |
+| **`i9-12900HK` (Linux)**           | 436 / 466 GMAC/s (`avx2-vnni`, 14t)       | **861 / 891 GMAC/s** (`1.81 ms`, **2.0×–2.6× CPU**)      | N/A                                                      | —                                                    | **309 GFMAC/s**                | **0 / 32,768 bit-diffs**             |
+| **Ryzen 4750G (`hopper0`)**        | 348 / 312 GMAC/s (`avx2`, 8t)             | N/A (`dot4x8=0`)                                         | N/A                                                      | **887 / 915 GFMAC/s** (`1.76 ms`, **2.6×–2.9× CPU**) | **448 GFMAC/s** (0.90 TFLOPS)  | N/A (FP16 opt-in)                    |
+| **Snapdragon X2 Elite**            | ~850 GMAC/s (95× RT CPU; 222× RT QNN)     | 374 GMAC/s (`4.31 ms`)                                   | 514 (`qb=32`) / **3,927 i8** (`qb=K`, **4.6× CPU**)      | —                                                    | **281 GFMAC/s**                | **15,426 / 32,768 diffs** (`1.5e-5`) |
+| **Core 3 304 (`desktop-9bulfme`)** | ~280–300 GMAC/s eq. (`avx2-vnni`, 5t\*\*) | **267 / 263 GMAC/s** (`6.03 ms`, **~0.9×–1.0× CPU**)     | N/A                                                      | 215 GFMAC/s                                          | **139 GFMAC/s**                | **0 / 32,768 bit-diffs**             |
+| **Intel N97 (`nucboxg5`)**         | Not measured\*\* (`avx2-vnni`, 4E)        | **202 / 206 GMAC/s** (`7.81 ms`)                         | N/A                                                      | 84 GFMAC/s                                           | **65 GFMAC/s**                 | **0 / 32,768 bit-diffs**             |
+| **Pi 5 (`V3D 7.1`)**               | 203.5 GMAC/s (`neon-dp-a76`, 4t)          | 27.6 native / 37.4 repacked (**5.4×–7.4× slower**)       | N/A                                                      | —                                                    | 9.8 GFMAC/s                    | 1-ULP diff (no HW FMA)               |
 
-| board | CPU `gemmbench` (`qb=32`) | GPU Tier 2 (`PK_Q8`, `qb=32`) | GPU Tier 1 (`coop_matrix`) | GPU FP32 (`1024x1024 T=384`) | Tier 2 vs `backend/ref` |
-| --- | --- | --- | --- | --- | --- |
-| **DGX Spark (`GB10`)** | 1,210 GMAC/s (1.33 ms, 20t; 204× RT Parakeet) | **9,324 GMAC/s (0.173 ms)** *(7.7× CPU)* | 1,947 (`qb=32`) / 3,000 (`qb=K`) / 2,791 (f16) *(untiled 1-warp)* | **1,739 GFMAC/s (3.48 TFLOPS)** | **0 / 32,768 bit-diffs** |
-| **Snapdragon X2 Elite** | ~850 GMAC/s (95.4× RT CPU; 222× RT QNN NPU) | 374 GMAC/s (4.31 ms) | 514 (`qb=32`) / **3,927 GMAC/s (0.410 ms, `qb=K`)** *(~4.6× CPU)* | **281 GFMAC/s (562 GFLOPS)** | max err `3.05e-5` vs f64 |
-| **i9-12900HK (Iris Xe)** | 436–466 GMAC/s (3.45–3.70 ms; 79× RT Parakeet) | **861–891 GMAC/s (1.81–1.87 ms)** *(2.0×–2.6× CPU)* | N/A (`coop_mat=0`) | **309 GFMAC/s (619 GFLOPS)** | **0 / 32,768 bit-diffs** |
-| **Pi 5 (`V3D 7.1`)** | 203.5 GMAC/s (7.91 ms; 17.4× RT Parakeet) | 27.6 native / 37.4 repacked GMAC/s *(5.4×–7.4× slower)* | N/A (`coop_mat=0`) | 9.8 GFMAC/s (19.5 GFLOPS) | 1-ULP diff (no HW FMA) |
+Two numbers in `FF-up / FF-dn` columns are `4096×1024 T=384` and
+`1024×4096 T=384`. On `surface8`, Parakeet QKV/O (`1024×1024 T=384`) was
+`305 GMAC/s` CPU vs **988 GMAC/s** GPU (**3.24× CPU**).
+
+\* On Strix Halo (`evo1`), `gemm_coop_tiled_i8.spv` unpacked each `uint` into
+four individual `int8_t` LDS stores per thread, saturating shared-memory write
+bandwidth on RDNA 3.5; meanwhile Tier 2 `dot4x8` used 32-bit LDS stores and hit
+**10.07 TMAC/s (20.15 TOPS)** bit-exact with zero repacking.
+
+\*\* Windows 11 Smart App Control blocked our unsigned `gemmbench.exe` on
+`desktop-9bulfme` and `nucboxg5`. Core 3 304 CPU throughput is inferred from
+[backend/avx2/CLIMB.md](../backend/avx2/CLIMB.md) (`5.71 s` vs `i9-12900HK`'s
+`3.67 s` on the same 10-minute benchmark → ~0.64× of `i9-12900HK`).
 
 ### Nemotron-3 Diar shapes (`T=684`)
 
-| board | Diar FF-up `2048x512` (Tier 2 / Tier 1 `qb=K`) | Diar QKV/O `512x512` (Tier 2 / Tier 1 `qb=K`) | Diar Att `P·V` 8h FP32 `512x688` |
-| --- | --- | --- | --- |
-| **DGX Spark (`GB10`)** | **4,936 GMAC/s (0.145 ms)** / 2,490 | **3,107 GMAC/s (0.058 ms)** / 2,684 | **1,705 GFMAC/s (0.141 ms)** |
-| **Snapdragon X2 Elite** | 367 / **2,023 GMAC/s (0.355 ms)** | 360 / **1,676 GMAC/s (0.107 ms)** | **268 GFMAC/s (0.900 ms)** |
-| **i9-12900HK (Iris Xe)** | **798 GMAC/s (0.899 ms)** / — | **572 GMAC/s (0.314 ms)** / — | **289 GFMAC/s (0.833 ms)** |
-| **Pi 5 (`V3D 7.1`)** | 23.2 GMAC/s (30.9 ms) / — | 25.4 GMAC/s (7.1 ms) / — | 4.0 GFMAC/s/h (7.61 ms/h) |
+| board                              | Diar FF-up `2048×512`                       | Diar FF-dn `512×2048`                | Diar QKV/O `512×512`                        | Diar Att `P·V` 8h FP32 `512×688` |
+| ---------------------------------- | ------------------------------------------- | ------------------------------------ | ------------------------------------------- | -------------------------------- |
+| **Strix Halo (`evo1`)**            | **9,682 GMAC/s (`0.074 ms`)** _(T2)_        | **8,773 GMAC/s (`0.082 ms`)** _(T2)_ | **6,652 GMAC/s (`0.027 ms`)** _(T2)_        | **2,887 GFMAC/s (`0.083 ms`)**   |
+| **DGX Spark (`GB10`)**             | **4,936 GMAC/s (`0.145 ms`)** _(T2)_        | —                                    | **3,107 GMAC/s (`0.058 ms`)** _(T2)_        | **1,705 GFMAC/s (`0.141 ms`)**   |
+| **Surface Pro 8 (`surface8`)**     | **1,059 GMAC/s (`0.677 ms`)** _(T2)_        | **1,111 GMAC/s (`0.646 ms`)** _(T2)_ | **796 GMAC/s (`0.225 ms`)** _(T2)_          | **283 GFMAC/s (`0.852 ms`)**     |
+| **`i9-12900HK` (Linux)**           | **798 GMAC/s (`0.899 ms`)** _(T2)_          | —                                    | **572 GMAC/s (`0.314 ms`)** _(T2)_          | **289 GFMAC/s (`0.833 ms`)**     |
+| **Ryzen 4750G (`hopper0`)**        | **824 GFMAC/s (`0.87 ms`)** _(T3 FP16)_     | —                                    | —                                           | **439 GFMAC/s**                  |
+| **Snapdragon X2 Elite**            | **2,023 GMAC/s (`0.355 ms`)** _(T1 `qb=K`)_ | —                                    | **1,676 GMAC/s (`0.107 ms`)** _(T1 `qb=K`)_ | **268 GFMAC/s (`0.900 ms`)**     |
+| **Core 3 304 (`desktop-9bulfme`)** | 263 GMAC/s (`2.73 ms`) _(T2)_               | 270 GMAC/s (`2.65 ms`) _(T2)_        | 262 GMAC/s (`0.686 ms`) _(T2)_              | 129 GFMAC/s (`1.865 ms`)         |
+| **Intel N97 (`nucboxg5`)**         | 196 GMAC/s (`3.67 ms`) _(T2)_               | 206 GMAC/s (`3.48 ms`) _(T2)_        | 196 GMAC/s (`0.915 ms`) _(T2)_              | 64 GFMAC/s (`3.781 ms`)          |
+| **Pi 5 (`V3D 7.1`)**               | 23.2 GMAC/s (`30.9 ms`) _(T2)_              | —                                    | 25.4 GMAC/s (`7.1 ms`) _(T2)_               | 4.0 GFMAC/s/h (`7.61 ms/h`)      |
 
-## Key takeaways
+## Key engineering takeaways
 
-1. **One 15 KB Tier 2 SPIR-V shader (`gemm_q8_t2.spv`) is already bit-exact
-   (`0 / 32,768` bit-diffs against `backend/ref`) and reads `.pkf`'s `PK_Q8`
-   weights with zero repacking** on both Intel Iris Xe (`891 GMAC/s`, **2×–3.3×
-   faster than the 14-core i9-12900HK CPU**) and NVIDIA GB10 (`9,324 GMAC/s`,
-   **7.7× faster than the 20-core Grace CPU**).
-2. **Tier 1 (`VK_KHR_cooperative_matrix`) is essential on Qualcomm Adreno
-   X2-85** (10× faster than Tier 2: **3,927 GMAC/s** vs 374 GMAC/s), **but**
-   per-block-32 shared-memory dequant (`514 GMAC/s`) destroys the advantage —
-   matching what `tools/ane/CLIMB.md` saw on Apple's Neural Engine, matrix
-   engines want per-row scales (`qb=K`) or FP16 weights rather than block-32
-   rescaling inside the inner loop.
-3. **Real-world driver quirk confirmed immediately:** the exact same
-   `gemm_coop_f16.spv` binary compiled and ran at 3.01 TFMAC/s on NVIDIA GB10,
-   but failed `vkCreateComputePipelines` with `VK_ERROR_UNKNOWN (-13)` on
-   Qualcomm's Windows Adreno driver.
-4. **Init times:** Intel ANV `35.8 ms`, Adreno X2-85 `283 ms`, NVIDIA GB10
-   `372 ms`; all three expose zero-copy `HOST_CACHED` unified memory.
+1. **One 15 KB bit-exact Tier 2 shader (`gemm_q8_t2.spv`) covers Intel, AMD
+   RDNA, and NVIDIA on both Linux and Windows with zero weight repacking.**
+   Across all six tested Intel/AMD/NVIDIA configurations — Intel Iris Xe Linux
+   (`ANV`), Intel Iris Xe / UHD / Xe3 Windows (3 generations), AMD Strix Halo
+   (`RADV`), and NVIDIA GB10 (`580.178`) — the exact same SPIR-V binary produced
+   **`0 / 32,768` bit-diffs against `backend/ref` (`qb=32`, `fmaf`)** while
+   beating every fast CPU by **2×–8×**:
+   - **8.0×–8.3×** faster than 16-core Zen 5 `avx512-vnni` on Strix Halo
+     (**10.07 TMAC/s / 20.15 TOPS**).
+   - **7.7×** faster than 20-core Grace `neon-sve` on NVIDIA GB10 (**9.32 TMAC/s**).
+   - **2.0×–3.2×** faster than 4-core Tiger Lake `avx512-vnni` on Surface Pro 8
+     (**1.18 TMAC/s**) and 14-core Alder Lake `avx2-vnni` on `i9-12900HK`
+     (**891 GMAC/s**).
+2. **A 5 ms startup probe is mandatory — not optional.** Three machines prove
+   why:
+   - **Pi 5 (`V3D 7.1`):** GPU is 5.4×–7.4× slower than CPU and lacks HW FMA.
+   - **Core 3 304 (`desktop-9bulfme`):** Modern 5-core `avx2-vnni` CPU (~290
+     GMAC/s) slightly edges out its tiny 2-Xe-core iGPU (267 GMAC/s).
+   - **Multi-GPU Windows laptops (`razer17`):** `vkEnumeratePhysicalDevices`
+     lists both an RTX 3060 (Vulkan `1.4.341`) and an OEM Intel Iris Xe driver
+     stuck on Vulkan `1.2.201`. The loader must check each device's `apiVersion`
+     before chaining Vulkan 1.3 structs and pick the fastest GPU that beats the
+     CPU by a clear margin (e.g. `>= 1.3×`).
+3. **Even older AMD GCN/Vega iGPUs (`hopper0`, Ryzen 4750G) win 2.6×–2.9× via
+   Tier 3 FP16.** Despite lacking both `dot4x8` and `coop_matrix`, the 11 KB
+   `gemm_fp16_t3.spv` shader hit **915 GFMAC/s (1.83 TFLOPS)** vs `312–348`
+   GMAC/s on the 8-core Zen 2 CPU. Because FP16 is not bit-exact with `PK_Q8`,
+   it belongs behind an opt-in accuracy gate (like ANE/QNN), whereas Tier 2
+   `PK_Q8` satisfies `pktito`'s default bit-exact contract on Intel, AMD, and
+   NVIDIA.
+4. **Qualcomm Snapdragon Windows is split and non-bit-exact:**
+   - Older Snapdragon 7c (`armlet`) has no Vulkan ICD (`vkCreateInstance = -9`).
+   - Snapdragon X2 Elite (`x2elite.local`) ships native Vulkan 1.4 with fast
+     `coop_matrix` (**3,927 GMAC/s** at `qb=K`), **but** its Tier 2 `dot4x8`
+     shader had `15,426 / 32,768` bit-diffs (`max_abs = 1.526e-5`) against
+     `fmaf`, its `qb=32` `coop_matrix` dropped to `514 GMAC/s`, and
+     `gemm_coop_f16.spv` failed pipeline creation with `VK_ERROR_UNKNOWN (-13)`.
+     On Qualcomm laptops, `pktito`'s existing QNN NPU path (`222× RT`) already
+     dominates.
+5. **Lazy `dlopen` / `LoadLibrary` fallback is non-negotiable:** headless Linux
+   servers (`pi16gb`, `hopper0`, `.87.181`) and older Windows ARM (`armlet`)
+   either omit `libvulkan` / ICDs or return `VK_ERROR_INCOMPATIBLE_DRIVER`.
+   Quietly falling back to the CPU handles all of them with zero dependencies.
