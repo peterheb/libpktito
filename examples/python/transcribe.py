@@ -87,6 +87,8 @@ class pk_gpu_info(Structure):
         ("gpu_gmac", c_double),
         ("cpu_gmac", c_double),
         ("exact", c_int),
+        ("asr", c_int),
+        ("diar", c_int),
     ]
 
 

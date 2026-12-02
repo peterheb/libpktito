@@ -51,6 +51,8 @@ struct PkGpuInfo {
     gpu_gmac: f64,
     cpu_gmac: f64,
     exact: c_int,
+    asr: c_int,  // in pk_gpu_describe's answer: auto runs Parakeet's encoder on it
+    diar: c_int, // and the diarizer
 }
 
 // The structs the calls pass, field for field: #[repr(C)] lays them out as

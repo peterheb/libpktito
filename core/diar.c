@@ -1095,6 +1095,12 @@ int pk_diar_gpu(const pk_diar *d, pk_gpu_info *out) {
     return 0;
 }
 
+int pk_diar_gpu_open(pk_diar *d, pk_gpu_info *out) {
+    if (d)
+        diar_ensure_gpu(d);
+    return pk_diar_gpu(d, out);
+}
+
 void pk_diar_reset(pk_diar *d) {
     d->got = 0;
     d->stt = 0;

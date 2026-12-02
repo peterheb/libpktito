@@ -227,6 +227,12 @@ int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
     return 0;
 }
 
+int pk_asr_gpu_open(pk_asr *a, pk_gpu_info *out) {
+    if (a)
+        pk_asr_ensure_gpu(a);
+    return pk_asr_gpu(a, out);
+}
+
 int pk_asr_use_ane(pk_asr *a, const char *path, char *err, size_t errlen) {
 #ifdef PK_ANE
     pk_ane *e = NULL;

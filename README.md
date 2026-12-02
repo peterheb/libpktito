@@ -501,7 +501,12 @@ Control and introspection:
 From C / Rust / Python / Go, `pk_gpu_describe(&info)` reports the machine
 probe for CLI or GUI About dialogs without loading a model, and
 `pk_asr_set_gpu` / `pk_asr_gpu` / `pk_diar_set_gpu` / `pk_diar_gpu` control
-and query each instance. See `gpu/CLIMB.md` for full shader design, accuracy
+and query each instance. `info.asr` and `info.diar` say which of the two
+models a run left to choose puts on the GPU (a unified GPU may take the
+diarizer alone). A transcriber opens its GPU encoder at the first audio it
+hears; `pk_asr_gpu_open` and `pk_diar_gpu_open` open it at once and give the
+same answer, for a program that must say what it runs on, or refuse to
+start, before any audio arrives (`tests/gpucheck`). See `gpu/CLIMB.md` for full shader design, accuracy
 tables, and per-board benchmarks across 10 GPUs.
 
 ## Transcribing a recording

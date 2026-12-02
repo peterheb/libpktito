@@ -22,6 +22,7 @@
 /tests/transcheck
 /tests/growcheck
 /tests/holdcheck
+/tests/gpucheck
 /tests/sentcheck
 /tests/editioncheck
 /tests/fftcheck

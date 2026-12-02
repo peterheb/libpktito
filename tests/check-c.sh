@@ -148,6 +148,16 @@ else
     o=$(PKTITO_GPU=1 ./tests/holdcheck $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
     echo "gpu $(echo "$o" | tail -1)"
   fi
+  # what a transcriber and a diarizer say of the GPU before they hear anything, against the
+  # machine's probe: as the build is, and with PKTITO_GPU=0
+  g=models/parakeet-tdt-0.6b-v2.pkf
+  [ -f $g ] || g=models/parakeet-tdt-0.6b-v3.pkf
+  if [ -f $g ]; then
+    o=$(./tests/gpucheck $g $d) || { echo "$o"; exit 1; }
+    echo "$o" | grep -v '^gpucheck: ok'
+    o=$(PKTITO_GPU=0 ./tests/gpucheck $g $d) || { echo "$o"; exit 1; }
+    echo "$o" | tail -1
+  fi
   f=models/parakeet-tdt-0.6b-v2.pkf
   if [ ! -f $f ]; then echo "conv2.wav: no $f - skipped"
   else

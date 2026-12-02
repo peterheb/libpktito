@@ -208,6 +208,14 @@ else {
         run "tests\holdcheck.exe `"$Diar`" tests\data\conv2.wav"
     }
     $env:PKTITO_GPU = $wasGpu
+    # what a transcriber and a diarizer say of the GPU before they hear anything, against the
+    # machine's probe: as the build is, and with PKTITO_GPU=0
+    if (Test-Path $Model) {
+        run "tests\gpucheck.exe `"$Model`" `"$Diar`""
+        $env:PKTITO_GPU = '0'
+        run "tests\gpucheck.exe `"$Model`" `"$Diar`""
+        $env:PKTITO_GPU = $wasGpu
+    }
     Remove-Item tests\t.txt
     if (-not $V2 -or -not (Test-Path $V2)) { "conv2.wav: no $V2 - skipped" }
     else {

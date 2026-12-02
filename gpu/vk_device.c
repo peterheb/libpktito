@@ -1517,6 +1517,10 @@ static void run_probe_locked(void) {
         g_ctx.pinned_tier = want_tier;
         g_ctx.unified_flags = best_uflags;
         info->status = PK_GPU_ACTIVE;
+        /* what an auto run puts here: the diarizer always, Parakeet as
+         * pk_vk_asr_open decides it (gpu/vk_parakeet.c) */
+        info->diar = 1;
+        info->asr  = !best_unified || (best_uflags & PK_VK_U_ASR) || want_tier != 0;
         if (best_verified) {
             if (best_uflags & PK_VK_U_ASR)
                 snprintf(info->reason, sizeof info->reason, "verified unified GPU");
