@@ -43,6 +43,11 @@ def main():
         action="store_true",
         help="hear dropped speech again, as pktito-c does by default",
     )
+    ap.add_argument(
+        "--gpu",
+        action="store_true",
+        help="measure the GPU path instead of pinning --cpu ref",
+    )
     a = ap.parse_args()
 
     files, refs = [], {}
@@ -54,9 +59,14 @@ def main():
                     path = os.path.join(d, name)
                     files.append(path)
                     refs[path] = text
-    cmd = [a.pktito, "-m", a.model, "--max-chunk", a.max_chunk] + (
-        [] if a.retry else ["--no-retry"]
-    )
+    cmd = [
+        a.pktito,
+        "--gpu" if a.gpu else "--cpu",
+        "-m",
+        a.model,
+        "--max-chunk",
+        a.max_chunk,
+    ] + ([] if a.retry else ["--no-retry"])
     if a.threads:
         cmd += ["-t", str(a.threads)]
     out = {}

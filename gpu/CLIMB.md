@@ -66,23 +66,22 @@ cycling slices, `CLOCK_THREAD_CPUTIME_ID` on POSIX, monotonic wall clock on
 Windows, ~15 ms CPPC boost warmup) and ~20 ms GPU boost warmup:
 
 - **Discrete GPUs (`PK_VK_ADOPT_RATIO_DISCRETE = 1.35`):** dedicated VRAM + TDP;
-  adopted for both models (RTX 5090 ~7.8×, RTX A4000 ~13.1×).
-- **Unified iGPUs — Diarizer (`PK_VK_ADOPT_RATIO_UNIFIED_DIAR = 1.50`):**
-  compact 98–197 MB weights and heavy attention/FFN compute win cleanly across
-  GB10 (3.0–3.7× probe, **2.35×** wall speedup), Strix Halo (1.9–2.7× probe,
-  **1.39×** speedup), and Vega 8 (2.2–2.7× probe, **1.29×** speedup), while
-  declining Radeon 880M and Intel Iris Xe (0.37–0.63× probe).
-- **Unified iGPUs — Parakeet (`k_unified_asr_devs` in `gpu/vk_device.c` + `1.00×` sanity floor):**
-  Parakeet's 0.6–1.2 GB weights share UMA bandwidth and package TDP with CPU
-  mel/decode, and single-GEMM probe ratios overlap across unified chips
-  (Strix Halo 1.8–2.7× loses at **0.87–0.89×**; Vega 8 1.9–2.8× ties at 1.04×;
-  GB10 2.7–3.8× wins at **1.12×** on `test.wav` and **2.81×** on 87 min
-  `long.wav`). Unified Parakeet auto-adoption is therefore driven by a short
-  verified-device table pointing to this file (currently **NVIDIA GB10**),
-  with the runtime probe acting as a correctness + `≥1.00×` floor so the same
-  machine never flips between GPU and CPU across runs. Unlisted unified chips
-  keep Parakeet on CPU and accelerate the diarizer (`--gpu` forces Parakeet
-  on any Vulkan GPU).
+  adopted for both models (RTX 5090 ~7.9×, RTX A4000 ~13.1×, Win11 RTX Spark N1X ~2.6–2.9×).
+- **Verified unified GPUs (`k_unified_devs` in `gpu/vk_device.c`):**
+  on unified memory, shared package TDP and overlapping single-GEMM ratios make
+  runtime ratio thresholds unreliable across runs (e.g. Strix Halo wins the
+  diarizer at **1.39×** and loses Parakeet at **0.87×**, and under 200% CPU
+  load its iGPU throttles from 2.0× down to ~1.05×). Verified chips run only
+  their 64×64×64 mathematical correctness sanity check (~2 ms, skipping both
+  secondary tier probes and the CPU race) so the same machine never flips tiers,
+  batch size, or backend under load:
+  - **NVIDIA GB10 / N1X:** Tier 1, both models (`diar 2.35–2.87×`; `ASR 1.12–3.23× 1m`, `2.81× 87m`).
+  - **AMD Strix Halo (`GFX1151`):** Tier 2, diarizer only (`1.39×`; ASR stays on CPU; verified 30/30 idle + 20/20 under 200% CPU load).
+  - **AMD Vega 8 (`RENOIR`):** Tier 3, diarizer only (`1.29×`; ASR stays on CPU).
+- **Unlisted unified iGPUs (`PK_VK_ADOPT_RATIO_UNIFIED_DIAR = 1.50`):**
+  auto-adopt the diarizer when GPU beats CPU by ≥1.50× (declining Radeon 880M
+  at 0.65×, Intel Iris Xe at 0.52–0.84× idle/loaded, Intel N97 at 0.9×) and
+  keep Parakeet on CPU (`--gpu` forces Parakeet on any Vulkan GPU).
 
 ---
 

@@ -22,9 +22,13 @@ enum {
     PK_VK_PIPES_ALL  = 7
 };
 
+enum {
+    PK_VK_U_DIAR = 1,
+    PK_VK_U_ASR  = 2
+};
+
 #define PK_VK_ADOPT_RATIO_DISCRETE       1.35
 #define PK_VK_ADOPT_RATIO_UNIFIED_DIAR   1.50
-#define PK_VK_ADOPT_RATIO_VERIFIED_FLOOR 1.00
 
 typedef struct {
     VkBuffer       buf;
@@ -146,7 +150,7 @@ typedef struct {
     uint64_t         vram_bytes;
     uint32_t         dev_heap_idx;
     int              is_unified;
-    int              unified_asr_ok;
+    int              unified_flags;
     int              has_mem_budget;
     int              pinned_tier;
     uint32_t         dev_mem_type;

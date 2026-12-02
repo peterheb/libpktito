@@ -456,12 +456,12 @@ Tier 2 if FP16 weights exceed 85% of available VRAM/RAM). Auto-adoption is
 per-model so a GPU is only used where it wins on speed for the model it runs:
 
 - **Discrete GPUs:** adopted for both models when GPU beats CPU by ≥1.35×.
-- **Unified iGPUs:** adopted for the diarizer when GPU beats CPU by ≥1.50×,
-  and for Parakeet only on unified GPUs measured and verified to beat their
-  host CPU in `gpu/CLIMB.md` (currently NVIDIA GB10, with the probe acting as
-  a ≥1.00× sanity floor). Unlisted unified chips where a fast CPU beats or
-  ties the iGPU on Parakeet — such as Strix Halo and Vega 8 — stay on CPU for
-  Parakeet and accelerate the diarizer (pass `--gpu` to force).
+- **Unified iGPUs:** verified unified chips recorded in `gpu/CLIMB.md` run a
+  ~2 ms 64×64×64 correctness check on their verified tier and adopt each model
+  they beat the host CPU on (NVIDIA GB10 / N1X for both models; AMD Strix Halo
+  and Vega 8 for the diarizer only, keeping Parakeet on CPU) with zero timing
+  jitter across runs. Unlisted unified iGPUs auto-adopt the diarizer when GPU
+  beats CPU by ≥1.50× and stay on CPU for Parakeet (pass `--gpu` to force).
 
 Both encoders run end-to-end in a single `vkQueueSubmit` per pass with
 read-only GPU weight caching per `pk_model`:
@@ -477,11 +477,10 @@ read-only GPU weight caching per `pk_model`:
   RTX A4000 (Linux vs 8c Ryzen 7 5700X): `test.wav` drops from `0.541 s`
   (`111×`) to **`0.119 s` (`505×`, 4.55× faster)**; on DGX Spark GB10, an
   87-minute recording drops from `24.2 s` to **`8.6 s` (`2.8×`)**. One-shot CLI
-  invocations pay a ~0.5–0.8 s cold startup for device probe, shader
-  compilation, and weight upload, which amortizes over long recordings
-  (break-even ~2–3 min on GB10), multi-file CLI runs, `pktito-server`, and
-  `pktito-app`; pass `--cpu` for short one-shot clips when cold latency
-  matters more than throughput.
+  invocations pay ~0.35–0.55 s cold startup for Vulkan driver init and weight
+  upload, which amortizes over long recordings (break-even ~1.5–2 min on GB10),
+  multi-file CLI runs, `pktito-server`, and `pktito-app`; pass `--cpu` for
+  short one-shot clips when cold latency matters more than throughput.
 - **Nemotron-3 Diarization (`gpu/vk_diar.c`):** embed LayerNorm, all 31 RoPE
   Transformer layers (full FP32 RoPE FlashAttention), projection, 3-frame
   taps, upsampler, and speaker head; streaming speaker cache, FIFO, and

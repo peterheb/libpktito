@@ -387,9 +387,8 @@ check-c: pktito-c $(TESTS) examples/transcribe
 PYNEMO ?= $(firstword $(wildcard .venv-nemo/bin/python) $(PYTHON))
 SILERO ?= $(firstword $(wildcard $(SRC)/silero-vad-master) $(wildcard $(SRC)/silero-vad))
 PYTESTS := tests/tokcheck tests/segcheck tests/rscheck
-tests/tokcheck: tests/tokcheck.c core/model.o core/os.o core/tokens.o $(BACK_OBJ)
-	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/tokcheck.c core/model.o core/os.o core/tokens.o \
-	  $(BACK_OBJ) $(LDLIBS)
+tests/tokcheck: tests/tokcheck.c libpktito.a
+	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/tokcheck.c libpktito.a $(LDLIBS)
 tests/segcheck: tests/segcheck.c core/segment.o
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/segcheck.c core/segment.o $(LDLIBS)
 tests/rscheck: tests/rscheck.c core/resample.o core/os.o $(BACK_OBJ)
