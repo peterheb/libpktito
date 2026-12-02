@@ -92,7 +92,9 @@ enum {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES                  = 54,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2                             = 1000059000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2                           = 1000059001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2                    = 1000059006,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO = 1000225001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT           = 1000237000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR        = 1000506000,
     VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR                      = 1000506001
 };
@@ -139,10 +141,13 @@ enum {
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT              = 0x00000001u,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT                     = 0x00000800u,
     VK_PIPELINE_STAGE_TRANSFER_BIT                           = 0x00001000u,
+    VK_PIPELINE_STAGE_HOST_BIT                               = 0x00004000u,
     VK_ACCESS_SHADER_READ_BIT                                = 0x00000020u,
     VK_ACCESS_SHADER_WRITE_BIT                               = 0x00000040u,
     VK_ACCESS_TRANSFER_READ_BIT                              = 0x00000800u,
     VK_ACCESS_TRANSFER_WRITE_BIT                             = 0x00001000u,
+    VK_ACCESS_HOST_READ_BIT                                  = 0x00002000u,
+    VK_ACCESS_HOST_WRITE_BIT                                 = 0x00004000u,
     VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT = 0x00000001u,
     VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT      = 0x00000002u,
     VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT        = 0x00000001u
@@ -308,6 +313,19 @@ typedef struct {
     uint32_t     memoryHeapCount;
     VkMemoryHeap memoryHeaps[VK_MAX_MEMORY_HEAPS];
 } VkPhysicalDeviceMemoryProperties;
+
+typedef struct {
+    uint32_t                         sType;
+    void                            *pNext;
+    VkPhysicalDeviceMemoryProperties memoryProperties;
+} VkPhysicalDeviceMemoryProperties2;
+
+typedef struct {
+    uint32_t     sType;
+    void        *pNext;
+    VkDeviceSize heapBudget[VK_MAX_MEMORY_HEAPS];
+    VkDeviceSize heapUsage[VK_MAX_MEMORY_HEAPS];
+} VkPhysicalDeviceMemoryBudgetPropertiesEXT;
 
 typedef struct {
     uint32_t     sType;
@@ -553,6 +571,7 @@ typedef void (VKAPI_PTR *PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, V
 typedef void (VKAPI_PTR *PFN_vkGetPhysicalDeviceFeatures2)(VkPhysicalDevice, VkPhysicalDeviceFeatures2 *);
 typedef void (VKAPI_PTR *PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
 typedef void (VKAPI_PTR *PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
+typedef void (VKAPI_PTR *PFN_vkGetPhysicalDeviceMemoryProperties2)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2 *);
 typedef VkResult (VKAPI_PTR *PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)(VkPhysicalDevice, uint32_t *, VkCooperativeMatrixPropertiesKHR *);
 typedef VkResult (VKAPI_PTR *PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);

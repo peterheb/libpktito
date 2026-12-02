@@ -6,6 +6,9 @@
  * LoadLibraryA and quietly falls back to CPU if absent, broken, or slower than
  * CPU by less than 1.35x).
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "vk_internal.h"
 #include "kernels.h"
 #include "os.h"
@@ -16,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -34,8 +38,6 @@ static void vk_lock(void) {}
 static void vk_unlock(void) {}
 #endif
 
-#define PK_VK_ADOPT_RATIO         1.35
-#define PK_VK_ADOPT_RATIO_UNIFIED 1.75
 #define PK_VK_MIN_VRAM            (256ull * 1024ull * 1024ull)
 
 /* FP32 <-> IEEE-754 binary16 helpers (round-to-nearest-even) */
@@ -135,6 +137,7 @@ static int load_instance_procs(pk_vk_ctx *c) {
     LOAD_INST(c, vkGetPhysicalDeviceFeatures2);
     LOAD_INST(c, vkGetPhysicalDeviceQueueFamilyProperties);
     LOAD_INST(c, vkGetPhysicalDeviceMemoryProperties);
+    LOAD_INST(c, vkGetPhysicalDeviceMemoryProperties2);
     LOAD_INST(c, vkEnumerateDeviceExtensionProperties);
     LOAD_INST(c, vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR);
     LOAD_INST(c, vkCreateDevice);
@@ -291,7 +294,7 @@ void pk_vk_buf_free(pk_vk_ctx *c, pk_vk_buf *b) {
 }
 
 static int vk_copy_sync(pk_vk_ctx *c, VkBuffer src, VkDeviceSize src_off,
-                        VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize size) {
+                        VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize size, int to_host) {
     pk_lock_take(c->q_lock);
     c->vkResetCommandBuffer(c->xfer_cmd, 0);
     VkCommandBufferBeginInfo bi = {0};
@@ -300,6 +303,8 @@ static int vk_copy_sync(pk_vk_ctx *c, VkBuffer src, VkDeviceSize src_off,
     c->vkBeginCommandBuffer(c->xfer_cmd, &bi);
     VkBufferCopy reg = { src_off, dst_off, size };
     c->vkCmdCopyBuffer(c->xfer_cmd, src, dst, 1, &reg);
+    if (to_host)
+        pk_vk_barrier_xfer_to_host(c, c->xfer_cmd);
     c->vkEndCommandBuffer(c->xfer_cmd);
     c->vkResetFences(c->dev, 1, &c->xfer_fen);
     VkSubmitInfo si = {0};
@@ -331,7 +336,7 @@ int pk_vk_buf_upload(pk_vk_ctx *c, pk_vk_buf *dst, const void *src, VkDeviceSize
         VkMappedMemoryRange r = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, stg.mem, 0, VK_WHOLE_SIZE };
         c->vkFlushMappedMemoryRanges(c->dev, 1, &r);
     }
-    int rc = vk_copy_sync(c, stg.buf, 0, dst->buf, dst_off, size);
+    int rc = vk_copy_sync(c, stg.buf, 0, dst->buf, dst_off, size, 0);
     pk_vk_buf_free(c, &stg);
     return rc;
 }
@@ -349,7 +354,7 @@ int pk_vk_buf_download(pk_vk_ctx *c, void *dst, pk_vk_buf *src, VkDeviceSize siz
     pk_vk_buf stg;
     if (pk_vk_buf_alloc(c, &stg, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1) != 0)
         return -1;
-    int rc = vk_copy_sync(c, src->buf, src_off, stg.buf, 0, size);
+    int rc = vk_copy_sync(c, src->buf, src_off, stg.buf, 0, size, 1);
     if (rc == 0) {
         if (!stg.coherent && c->vkInvalidateMappedMemoryRanges) {
             VkMappedMemoryRange r = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, stg.mem, 0, VK_WHOLE_SIZE };
@@ -495,10 +500,30 @@ void pk_vk_barrier_compute_to_xfer(pk_vk_ctx *c, VkCommandBuffer cmd) {
     VkMemoryBarrier mb = {
         VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
         VK_ACCESS_SHADER_WRITE_BIT,
-        VK_ACCESS_TRANSFER_READ_BIT
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
     };
     c->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+void pk_vk_barrier_compute_to_host(pk_vk_ctx *c, VkCommandBuffer cmd) {
+    VkMemoryBarrier mb = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_HOST_READ_BIT
+    };
+    c->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+void pk_vk_barrier_xfer_to_host(pk_vk_ctx *c, VkCommandBuffer cmd) {
+    VkMemoryBarrier mb = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_HOST_READ_BIT
+    };
+    c->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
 static void free_pipes_locked(pk_vk_ctx *c) {
@@ -516,104 +541,147 @@ static void free_pipes_locked(pk_vk_ctx *c) {
     c->pipes.ready = 0;
 }
 
-int pk_vk_ensure_pipes(pk_vk_ctx *c) {
+int pk_vk_ensure_model_pipes(pk_vk_ctx *c, int which, int tier) {
     if (!c || !c->dev) return -1;
     vk_lock();
-    if (c->pipes.ready) {
-        vk_unlock();
-        return 0;
-    }
     int ok = 1;
-    if (c->has_coop_f16 && c->has_fp16) {
+    int all_gemm = (which == PK_VK_PIPES_ALL);
+    if ((all_gemm || tier == PK_VK_TIER_1_W8A16) && c->has_coop_f16 && c->has_fp16 && !c->pipes.gemm_t1.pipe) {
         if (pk_vk_pipe_create(c, &c->pipes.gemm_t1, pk_spv_gemm_w8a16_t1, sizeof pk_spv_gemm_w8a16_t1,
                               4, sizeof(pk_vk_pc_gemm), 32u) != 0)
             ok = 0;
     }
-    if (c->has_dot4x8) {
+    if ((all_gemm || tier == PK_VK_TIER_2_Q8_DOT4X8) && c->has_dot4x8 && !c->pipes.gemm_t2.pipe) {
         if (pk_vk_pipe_create(c, &c->pipes.gemm_t2, pk_spv_gemm_q8_t2, sizeof pk_spv_gemm_q8_t2,
                               5, sizeof(pk_vk_pc_gemm), 0) != 0)
             ok = 0;
     }
-    if (c->has_fp16) {
+    if ((all_gemm || tier == PK_VK_TIER_3_W8A16) && c->has_fp16 && !c->pipes.gemm_t3.pipe) {
         if (pk_vk_pipe_create(c, &c->pipes.gemm_t3, pk_spv_gemm_w8a16_t3, sizeof pk_spv_gemm_w8a16_t3,
                               4, sizeof(pk_vk_pc_gemm), 0) != 0)
             ok = 0;
     }
-    if (ok && pk_vk_pipe_create(c, &c->pipes.layernorm, pk_spv_layernorm, sizeof pk_spv_layernorm,
-                                5, sizeof(pk_vk_pc_ln), 0) != 0) ok = 0;
-    if (ok && pk_vk_pipe_create(c, &c->pipes.quant_cast, pk_spv_quant_cast, sizeof pk_spv_quant_cast,
-                                3, sizeof(pk_vk_pc_qcast), 0) != 0) ok = 0;
-    if (ok && pk_vk_pipe_create(c, &c->pipes.conv3x3s2, pk_spv_conv3x3s2, sizeof pk_spv_conv3x3s2,
-                                3, sizeof(pk_vk_pc_conv2d), 0) != 0) ok = 0;
-    if (ok && pk_vk_pipe_create(c, &c->pipes.conv_glu_dw, pk_spv_conv_glu_dw, sizeof pk_spv_conv_glu_dw,
-                                5, sizeof(pk_vk_pc_gludw), 0) != 0) ok = 0;
-    if (ok && pk_vk_pipe_create(c, &c->pipes.pos_emb, pk_spv_pos_emb, sizeof pk_spv_pos_emb,
-                                2, sizeof(pk_vk_pc_pos), 0) != 0) ok = 0;
-    if (ok && pk_vk_pipe_create(c, &c->pipes.rel_attn, pk_spv_rel_attn, sizeof pk_spv_rel_attn,
-                                6, sizeof(pk_vk_pc_relattn), 0) != 0) ok = 0;
-    if (ok && pk_vk_pipe_create(c, &c->pipes.rope_attn, pk_spv_rope_attn, sizeof pk_spv_rope_attn,
-                                6, sizeof(pk_vk_pc_ropeattn), 0) != 0) ok = 0;
-    if (ok && pk_vk_pipe_create(c, &c->pipes.diar_ops, pk_spv_diar_ops, sizeof pk_spv_diar_ops,
-                                2, sizeof(pk_vk_pc_diarop), 0) != 0) ok = 0;
-    if (ok) c->pipes.ready = 1;
-    else free_pipes_locked(c);
+    if (ok && !c->pipes.layernorm.pipe
+        && pk_vk_pipe_create(c, &c->pipes.layernorm, pk_spv_layernorm, sizeof pk_spv_layernorm,
+                             5, sizeof(pk_vk_pc_ln), 0) != 0) ok = 0;
+    if (ok && !c->pipes.quant_cast.pipe
+        && pk_vk_pipe_create(c, &c->pipes.quant_cast, pk_spv_quant_cast, sizeof pk_spv_quant_cast,
+                             3, sizeof(pk_vk_pc_qcast), 0) != 0) ok = 0;
+    if (which & PK_VK_PIPES_ASR) {
+        if (ok && !c->pipes.conv3x3s2.pipe
+            && pk_vk_pipe_create(c, &c->pipes.conv3x3s2, pk_spv_conv3x3s2, sizeof pk_spv_conv3x3s2,
+                                 3, sizeof(pk_vk_pc_conv2d), 0) != 0) ok = 0;
+        if (ok && !c->pipes.conv_glu_dw.pipe
+            && pk_vk_pipe_create(c, &c->pipes.conv_glu_dw, pk_spv_conv_glu_dw, sizeof pk_spv_conv_glu_dw,
+                                 5, sizeof(pk_vk_pc_gludw), 0) != 0) ok = 0;
+        if (ok && !c->pipes.pos_emb.pipe
+            && pk_vk_pipe_create(c, &c->pipes.pos_emb, pk_spv_pos_emb, sizeof pk_spv_pos_emb,
+                                 2, sizeof(pk_vk_pc_pos), 0) != 0) ok = 0;
+        if (ok && !c->pipes.rel_attn.pipe
+            && pk_vk_pipe_create(c, &c->pipes.rel_attn, pk_spv_rel_attn, sizeof pk_spv_rel_attn,
+                                 6, sizeof(pk_vk_pc_relattn), 0) != 0) ok = 0;
+    }
+    if (which & PK_VK_PIPES_DIAR) {
+        if (ok && !c->pipes.rope_attn.pipe
+            && pk_vk_pipe_create(c, &c->pipes.rope_attn, pk_spv_rope_attn, sizeof pk_spv_rope_attn,
+                                 6, sizeof(pk_vk_pc_ropeattn), 0) != 0) ok = 0;
+        if (ok && !c->pipes.diar_ops.pipe
+            && pk_vk_pipe_create(c, &c->pipes.diar_ops, pk_spv_diar_ops, sizeof pk_spv_diar_ops,
+                                 2, sizeof(pk_vk_pc_diarop), 0) != 0) ok = 0;
+    }
+    if (ok && which == PK_VK_PIPES_ALL) c->pipes.ready = 1;
     vk_unlock();
     return ok ? 0 : -1;
 }
 
+int pk_vk_ensure_pipes(pk_vk_ctx *c) {
+    return pk_vk_ensure_model_pipes(c, PK_VK_PIPES_ALL, 0);
+}
+
 /* ---------------------------------------------------------- CPU baseline --- */
 
+static double thread_cpu_now(void) {
+#if !defined(_WIN32) && defined(CLOCK_THREAD_CPUTIME_ID)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+    return pk_os_now();
+}
+
 typedef struct {
-    float       *out;
     const int8_t *w;
-    const float *ws;
+    const float  *ws;
     const pk_act *act;
-    uint32_t     R, K;
+    uint32_t      R_tot, R_sl, K;
+    double       *best_dt;
 } cpu_probe_job;
 
+/* Load-resilient CPU GEMM probe: each thread runs 6 short micro-GEMMs across
+ * cycling 256-row slices of a 16 MB weight buffer (so large-L2 cores stream
+ * from L3/DRAM like real model layers) and keeps the fastest unpreempted
+ * iteration (timed with CLOCK_THREAD_CPUTIME_ID on POSIX, monotonic wall clock
+ * on Windows). Summing per-thread rates measures true all-core throughput even
+ * when competing processes saturate 100% of CPU cores. */
 static void cpu_probe_item(void *arg, int i, int th) {
     (void)th;
     cpu_probe_job *j = arg;
-    uint32_t r0 = (uint32_t)i * 64u;
-    uint32_t nr = r0 + 64u <= j->R ? 64u : j->R - r0;
-    pk_k_gemm_q8(j->out + r0, j->R, j->w + (size_t)r0 * j->K, j->ws + r0, NULL, nr, j->act, 0);
+    const uint32_t slices = j->R_tot / j->R_sl;
+    float *o = malloc((size_t)j->act->T * j->R_sl * sizeof(float));
+    if (!o) return;
+    double best = 1e30;
+    double w_start = pk_os_now();
+    /* Run at least 6 iterations and >= 15 ms so idle CPPC / DVFS governors
+     * (e.g. amd-pstate, Intel HWP) ramp out of deep idle before we record peak rate. */
+    for (int r = 0; r < 32; r++) {
+        const uint32_t r0 = (((uint32_t)i * 7u + (uint32_t)r * 13u) % slices) * j->R_sl;
+        double t0 = thread_cpu_now();
+        pk_k_gemm_q8(o, j->R_sl, j->w + (size_t)r0 * j->K, j->ws + r0, NULL, j->R_sl, j->act, 0);
+        double dt = thread_cpu_now() - t0;
+        if (r > 0 && dt < best) best = dt;
+        if (r >= 5 && (pk_os_now() - w_start) >= 0.015) break;
+    }
+    j->best_dt[i] = best;
+    free(o);
 }
 
 static double measure_cpu_gmac(void) {
-    const uint32_t R = 4096u, K = 1024u, T = 256u, nb = K / 32u;
-    int8_t *w  = calloc((size_t)R * K, 1);
-    float  *ws = calloc(R, sizeof(float));
+    const uint32_t R_tot = 16384u, R_sl = 256u, K = 1024u, T = 128u, nb = K / 32u;
+    int nth = pk_os_cores();
+    if (nth < 1) nth = 1;
+    int8_t *w  = calloc((size_t)R_tot * K, 1);
+    float  *ws = calloc(R_tot, sizeof(float));
     int8_t *aq = calloc((size_t)T * K, 1);
     float  *ad = calloc((size_t)T * nb, sizeof(float));
-    float  *o  = calloc((size_t)T * R, sizeof(float));
-    if (!w || !ws || !aq || !ad || !o) {
-        free(w); free(ws); free(aq); free(ad); free(o);
+    double *best_dt = calloc((size_t)nth, sizeof(double));
+    if (!w || !ws || !aq || !ad || !best_dt) {
+        free(w); free(ws); free(aq); free(ad); free(best_dt);
         return 100.0;
     }
-    for (size_t i = 0; i < (size_t)R * K; i++) w[i] = (int8_t)((i * 37u) % 251u - 125);
-    for (uint32_t i = 0; i < R; i++) ws[i] = 0.004f;
+    for (size_t i = 0; i < (size_t)R_tot * K; i += 64u) w[i] = (int8_t)((i * 37u) % 251u - 125);
+    for (uint32_t i = 0; i < R_tot; i++) ws[i] = 0.004f;
     for (size_t i = 0; i < (size_t)T * K; i++) aq[i] = (int8_t)((i * 53u) % 251u - 125);
     for (size_t i = 0; i < (size_t)T * nb; i++) ad[i] = 0.01f;
 
-    int nth = pk_os_cores();
     pk_pool *pool = pk_pool_new(nth);
     pk_act act = { aq, ad, K, 32u, T };
-    cpu_probe_job j = { o, w, ws, &act, R, K };
-    int items = (int)((R + 63u) / 64u);
+    cpu_probe_job j = { w, ws, &act, R_tot, R_sl, K, best_dt };
 
     pk_os_throttle was = pk_os_unthrottle();
-    double best = 1e30;
-    for (int r = 0; r < 4; r++) {
-        double t0 = pk_os_now();
-        if (pool) pk_pool_run(pool, cpu_probe_item, &j, items);
-        else      pk_k_gemm_q8(o, R, w, ws, NULL, R, &act, 0);
-        double dt = pk_os_now() - t0;
-        if (r > 0 && dt < best) best = dt;
-    }
+    if (pool) pk_pool_run(pool, cpu_probe_item, &j, nth);
+    else      cpu_probe_item(&j, 0, 0);
     pk_os_rethrottle(was);
+
+    double gmac_one = (double)R_sl * K * T * 1e-9;
+    double total_gmac = 0.0;
+    int ran = pool ? nth : 1;
+    for (int i = 0; i < ran; i++) {
+        if (best_dt[i] > 1e-9 && best_dt[i] < 1e20)
+            total_gmac += gmac_one / best_dt[i];
+    }
     pk_pool_free(pool);
-    free(w); free(ws); free(aq); free(ad); free(o);
-    return ((double)R * K * T * 1e-9) / (best > 1e-9 ? best : 1e-9);
+    free(w); free(ws); free(aq); free(ad); free(best_dt);
+    return total_gmac > 0.0 ? total_gmac : 100.0;
 }
 
 /* ------------------------------------------------ per-device open & probe --- */
@@ -716,6 +784,7 @@ static int open_physical_device(pk_vk_ctx *c, VkPhysicalDevice phys) {
     /* Query properties & features safely guarded by apiVersion */
     int has_13 = (api_maj > 1) || (api_min >= 3);
     int has_coop_ext = has_13 && has_device_ext(c, phys, "VK_KHR_cooperative_matrix");
+    int has_mem_budget = has_device_ext(c, phys, "VK_EXT_memory_budget");
 
     VkPhysicalDeviceVulkan13Properties p13 = {0};
     p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
@@ -819,7 +888,9 @@ static int open_physical_device(pk_vk_ctx *c, VkPhysicalDevice phys) {
     c->subg_size = p11.subgroupSize ? p11.subgroupSize : 32u;
     c->max_ssbo_range = p10.maxStorageBufferRange;
     c->vram_bytes = vram;
+    c->dev_heap_idx = mp.memoryTypes[dev_mt].heapIndex;
     c->is_unified = is_unified;
+    c->has_mem_budget = has_mem_budget;
     c->dev_mem_type = dev_mt;
     c->dev_mem_flags = mp.memoryTypes[dev_mt].propertyFlags;
     c->host_mem_type = host_mt;
@@ -850,6 +921,51 @@ static int open_physical_device(pk_vk_ctx *c, VkPhysicalDevice phys) {
         return -1;
     }
     return 0;
+}
+
+uint64_t pk_vk_avail_bytes(pk_vk_ctx *c) {
+    if (!c || !c->phys) return 0;
+    uint64_t avail = c->vram_bytes;
+    if (c->has_mem_budget && c->vkGetPhysicalDeviceMemoryProperties2
+        && c->dev_heap_idx < VK_MAX_MEMORY_HEAPS) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {0};
+        mb.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2 mp2 = {0};
+        mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        mp2.pNext = &mb;
+        c->vkGetPhysicalDeviceMemoryProperties2(c->phys, &mp2);
+        uint64_t bud = mb.heapBudget[c->dev_heap_idx];
+        uint64_t use = mb.heapUsage[c->dev_heap_idx];
+        if (bud > 0) {
+            uint64_t rem = bud > use ? bud - use : 0;
+            if (rem < avail) avail = rem;
+        }
+    }
+    /* On unified memory, also clamp to actual OS available RAM (e.g. a sibling
+     * CUDA/vLLM worker holding host RAM that Vulkan's heap budget does not count). */
+    if (c->is_unified) {
+#ifdef _WIN32
+        MEMORYSTATUSEX ms;
+        ms.dwLength = sizeof ms;
+        if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > 0 && ms.ullAvailPhys < avail)
+            avail = ms.ullAvailPhys;
+#elif defined(__linux__)
+        FILE *f = fopen("/proc/meminfo", "r");
+        if (f) {
+            char line[128];
+            while (fgets(line, sizeof line, f)) {
+                unsigned long long kb = 0;
+                if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    uint64_t os_avail = (uint64_t)kb * 1024ull;
+                    if (os_avail < avail) avail = os_avail;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+#endif
+    }
+    return avail;
 }
 
 typedef struct {
@@ -989,6 +1105,7 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
             c->vkCmdBindDescriptorSets(c->xfer_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pl, 0, 1, &ds, 0, NULL);
             c->vkCmdPushConstants(c->xfer_cmd, pipe.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
             c->vkCmdDispatch(c->xfer_cmd, 1, 1, 1);
+            pk_vk_barrier_compute_to_host(c, c->xfer_cmd);
             c->vkEndCommandBuffer(c->xfer_cmd);
             c->vkResetFences(c->dev, 1, &c->xfer_fen);
             VkSubmitInfo si = {0};
@@ -1060,9 +1177,10 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
             uint32_t gx = (R + 63u) / 64u, gy = (T + 63u) / 64u;
             double best = 1e30;
             int reps = 1;
-            /* Extra rounds allow idle iGPUs (e.g. Intel Iris Xe GuC) ~15 ms to
-             * boost out of low-power clock; slow GPUs (>20 ms) exit early. */
-            for (int r = 0; r < 8; r++) {
+            double p_start = pk_os_now();
+            /* Run >= 4 rounds and >= 20 ms so cold-clocked GPUs (GB10, Iris Xe GuC,
+             * AMD RDNA P-states) reach steady boost clocks; very slow GPUs (>50 ms) exit early. */
+            for (int r = 0; r < 16; r++) {
                 pk_lock_take(c->q_lock);
                 c->vkResetCommandBuffer(c->xfer_cmd, 0);
                 VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
@@ -1086,13 +1204,15 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
                 pk_lock_give(c->q_lock);
                 if (vr != VK_SUCCESS) { best = 1e30; break; }
                 if (r == 0) {
-                    if (dt < 0.002) reps = 6;
+                    if (dt < 0.0005) reps = 24;
+                    else if (dt < 0.002) reps = 10;
                     else if (dt < 0.008) reps = 4;
                     else if (dt < 0.020) reps = 2;
                     else reps = 1;
                 } else {
                     if (dt < best) best = dt;
-                    if (dt > 0.020) break;
+                    if (r >= 2 && dt > 0.050) break;
+                    if (r >= 4 && (pk_os_now() - p_start) >= 0.020) break;
                 }
             }
             if (best < 1e20 && best > 1e-9)
@@ -1250,12 +1370,11 @@ static void run_probe_locked(void) {
         int    pick_t = PK_VK_TIER_NONE;
         double pick_g = 0.0;
         int    pick_ex = 0;
-        /* Pick whichever tier wins the probe (preferring Tier 2 on ties for half
-         * VRAM and zero FP16 unpack): NVIDIA Ampere/Blackwell Tensor Cores win
-         * on Tier 1 (coop_matrix), while AMD RDNA 3.5 wins by ~2x on Tier 2
-         * (dot4x8). Compact-VRAM GPUs still step down to Tier 2 automatically
-         * in vk_parakeet.c / vk_diar.c if FP16 weights exceed 85% of VRAM. */
-        if (g1 > 0.0 && (g2 <= 0.0 || g1 > g2)) {
+        /* Pick Tier 1 whenever it is within 85% of Tier 2: NVIDIA Tensor Cores
+         * measure 1.0-2.5x of Tier 2 and run faster end-to-end (B=4), whereas
+         * AMD RDNA 3/3.5 measures ~0.53x of Tier 2. The 0.85x deadband prevents
+         * clock jitter on unified Blackwell (GB10) from flipping tiers between runs. */
+        if (g1 > 0.0 && (g2 <= 0.0 || g1 >= g2 * 0.85)) {
             pick_t = PK_VK_TIER_1_W8A16; pick_g = g1; pick_ex = 0;
         } else if (g2 > 0.0) {
             pick_t = PK_VK_TIER_2_Q8_DOT4X8; pick_g = g2; pick_ex = ex2;
@@ -1276,10 +1395,14 @@ static void run_probe_locked(void) {
                      VK_API_VERSION_PATCH(p10.apiVersion),
                      g_ctx.is_unified ? "unified" : "discrete");
         }
-        destroy_device_only(&g_ctx);
+        /* Keep the winning device open on the last iteration to avoid redundant
+         * destroy + recreate on single-GPU machines. */
+        if (i + 1u < nd || (int)i != best_idx)
+            destroy_device_only(&g_ctx);
     }
 
     if (best_idx < 0 || best_tier == PK_VK_TIER_NONE) {
+        destroy_device_only(&g_ctx);
         g_ctx.vkDestroyInstance(g_ctx.inst, NULL); g_ctx.inst = NULL;
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
         snprintf(info->reason, sizeof info->reason, "no compatible Vulkan compute GPU — using CPU");
@@ -1289,6 +1412,7 @@ static void run_probe_locked(void) {
     g_best_phys_idx = best_idx;
     g_best_tier     = best_tier;
     g_best_exact    = best_exact;
+    g_ctx.pinned_tier = want_tier;
 
     snprintf(info->api,    sizeof info->api,    "vulkan");
     snprintf(info->device, sizeof info->device, "%s", best_name);
@@ -1299,18 +1423,26 @@ static void run_probe_locked(void) {
     info->exact    = best_exact;
 
     double ratio = cpu_gmac > 0.0 ? best_gmac / cpu_gmac : 0.0;
-    double adopt = best_unified ? PK_VK_ADOPT_RATIO_UNIFIED : PK_VK_ADOPT_RATIO;
-    if (ratio >= adopt && open_physical_device(&g_ctx, pds[best_idx]) == 0) {
+    double adopt_diar = best_unified ? PK_VK_ADOPT_RATIO_UNIFIED_DIAR : PK_VK_ADOPT_RATIO_DISCRETE;
+    double adopt_asr  = best_unified ? PK_VK_ADOPT_RATIO_UNIFIED_ASR  : PK_VK_ADOPT_RATIO_DISCRETE;
+    if ((ratio >= adopt_diar || want_tier != 0) && (g_ctx.dev || open_physical_device(&g_ctx, pds[best_idx]) == 0)) {
         g_ctx.tier = best_tier;
         g_ctx.exact_t2 = best_exact;
+        g_ctx.pinned_tier = want_tier;
         info->status = PK_GPU_ACTIVE;
-        snprintf(info->reason, sizeof info->reason,
-                 "GPU %.0f vs CPU %.0f GMAC/s (%.1fx)", best_gmac, cpu_gmac, ratio);
+        if (ratio >= adopt_asr || want_tier != 0)
+            snprintf(info->reason, sizeof info->reason,
+                     "GPU %.0f vs CPU %.0f GMAC/s (%.1fx)", best_gmac, cpu_gmac, ratio);
+        else
+            snprintf(info->reason, sizeof info->reason,
+                     "GPU %.0f vs CPU %.0f GMAC/s (%.1fx; diarizer auto, ASR CPU)",
+                     best_gmac, cpu_gmac, ratio);
     } else {
+        destroy_device_only(&g_ctx);
         info->status = PK_GPU_REJECTED;
         snprintf(info->reason, sizeof info->reason,
                  "GPU %.0f vs CPU %.0f GMAC/s (%.2fx < %.2fx — using CPU)",
-                 best_gmac, cpu_gmac, ratio, adopt);
+                 best_gmac, cpu_gmac, ratio, adopt_diar);
     }
 }
 
@@ -1339,6 +1471,7 @@ pk_vk_ctx *pk_vk_acquire(int mode, pk_gpu_info *info_out) {
                 && open_physical_device(&g_ctx, pds[g_best_phys_idx]) == 0) {
                 g_ctx.tier = g_best_tier;
                 g_ctx.exact_t2 = g_best_exact;
+                g_ctx.pinned_tier = env_want_tier();
                 ret = &g_ctx;
             }
         }

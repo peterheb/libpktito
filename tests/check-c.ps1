@@ -125,11 +125,43 @@ foreach ($v in @(@('v2', $V2), @('v3', $V3))) {
     "test.wav: $name transcript in the fast mode is ref's"
     Remove-Item tests\t.json
 }
-cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > tests\t.json"
-$gok = (-not $LASTEXITCODE) -and [bool](Select-String -Path tests\t.json -Pattern '"text":' -Quiet)
-Remove-Item tests\t.json -ErrorAction SilentlyContinue
-if (-not $gok) { 'test.wav: FAIL - default JSON transcript'; exit 1 }
-'test.wav: default (auto GPU/CPU) JSON transcript ok'
+$g = 'tests\gpucheck'
+cmd /c "pktito-c.exe --cpu -m `"$Model`" tests\data\test.wav > $g-cpu.txt"
+$gok = -not $LASTEXITCODE
+foreach ($i in 1, 2, 3) {
+    if ($gok) { cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > $g-def$i.json"; $gok = -not $LASTEXITCODE }
+}
+if ($gok) {
+    $gok = [bool](Select-String -Path "$g-def1.json" -Pattern '"text":' -Quiet) `
+        -and (same "$g-def1.json" "$g-def2.json") -and (same "$g-def1.json" "$g-def3.json")
+}
+if ($gok) {
+    cmd /c "pktito-c.exe -m `"$Model`" tests\data\test.wav > $g-def.txt"
+    $cw = ((Get-Content "$g-cpu.txt" -Raw) -split '\s+') | Where-Object { $_ }
+    $dw = ((Get-Content "$g-def.txt" -Raw) -split '\s+') | Where-Object { $_ }
+    $wdiff = (Compare-Object $cw $dw).Count
+    $gok = ($wdiff -le 8)
+}
+if (-not $gok) { Remove-Item "$g-*" -ErrorAction SilentlyContinue; 'test.wav: FAIL - default transcript unstable or diverged from CPU'; exit 1 }
+"test.wav: default (auto GPU/CPU) stable 3/3 and within CPU ref ($wdiff word diffs)"
+$info = cmd /c "pktito-c.exe info -m `"$Model`" 2> NUL"
+$hasGpu = [bool](($info | Where-Object { $_ -match '^gpu ' -and $_ -notmatch '^gpu\s+none' }))
+if ($hasGpu) {
+    $gok = $true
+    foreach ($i in 1, 2, 3) {
+        if ($gok) { cmd /c "pktito-c.exe --gpu --json -m `"$Model`" tests\data\test.wav > $g-g$i.json"; $gok = -not $LASTEXITCODE }
+    }
+    if ($gok) { $gok = (same "$g-g1.json" "$g-g2.json") -and (same "$g-g1.json" "$g-g3.json") }
+    if ($gok) {
+        cmd /c "pktito-c.exe --gpu -m `"$Model`" tests\data\test.wav > $g-gpu.txt"
+        $gw = ((Get-Content "$g-gpu.txt" -Raw) -split '\s+') | Where-Object { $_ }
+        $gdiff = (Compare-Object $cw $gw).Count
+        $gok = ($gdiff -le 8)
+    }
+    if (-not $gok) { Remove-Item "$g-*" -ErrorAction SilentlyContinue; 'test.wav: FAIL - --gpu transcript unstable or diverged from CPU'; exit 1 }
+    "test.wav: --gpu stable 3/3 and within CPU ref ($gdiff word diffs)"
+}
+Remove-Item "$g-*" -ErrorAction SilentlyContinue
 
 # check-c.sh's minute of two LibriSpeech readers in conversation: the
 # diarizer's stretches of speech, and v2's words with their speakers
@@ -140,6 +172,30 @@ else {
         "conv2.wav: FAIL - the diarizer's stretches differ from tests\data\conv2.speakers.txt"; exit 1
     }
     "conv2.wav: the diarizer's stretches of speech are ref's"
+    if ($hasGpu) {
+        $gd = 'tests\gpudiar'
+        $dok = $true
+        foreach ($i in 1, 2, 3) {
+            if ($dok) { cmd /c "pktito-c.exe --gpu speakers -m `"$Diar`" tests\data\conv2.wav > $gd-$i.txt"; $dok = -not $LASTEXITCODE }
+        }
+        if ($dok) { $dok = (same "$gd-1.txt" "$gd-2.txt") -and (same "$gd-1.txt" "$gd-3.txt") }
+        if ($dok) {
+            $rl = Get-Content tests\data\conv2.speakers.txt | Where-Object { $_.Trim() }
+            $gl = Get-Content "$gd-1.txt" | Where-Object { $_.Trim() }
+            if ($rl.Count -ne $gl.Count) { $dok = $false }
+            else {
+                for ($i = 0; $i -lt $rl.Count; $i++) {
+                    $ra = $rl[$i] -split '\s+'; $ga = $gl[$i] -split '\s+'
+                    if ($ra[2] -ne $ga[2] -or [Math]::Abs([double]$ra[0] - [double]$ga[0]) -gt 0.055 -or [Math]::Abs([double]$ra[1] - [double]$ga[1]) -gt 0.055) {
+                        $dok = $false; break
+                    }
+                }
+            }
+        }
+        Remove-Item "$gd-*" -ErrorAction SilentlyContinue
+        if (-not $dok) { "conv2.wav: FAIL - --gpu diarizer unstable or turn edges > 0.05 s from ref"; exit 1 }
+        "conv2.wav: --gpu diarizer stable 3/3 and turn edges within 0.05 s of ref"
+    }
     # the held run as the recording is heard, against it read whole
     run "tests\holdcheck.exe `"$Diar`" tests\data\conv2.wav"
     Remove-Item tests\t.txt

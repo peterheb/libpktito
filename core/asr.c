@@ -204,9 +204,8 @@ int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
     }
     if (a->gpu)
         return pk_gpu_asr_info(a->gpu, out);
-    pk_gpu_info gi;
-    pk_gpu_probe(&gi);
-    if (out) *out = gi;
+    if (out)
+        pk_gpu_probe(out);
     return 0;
 }
 
@@ -587,6 +586,8 @@ static int lanes_ready(pk_asr *a, int k, size_t most, size_t longest) {
             for (int q = j + 1; q <= a->lanes; q++)
                 w = share(a->nth, j, q) > w ? share(a->nth, j, q) : w;
             a->lane[j] = transcriber(a->m, w);
+            if (a->lane[j])
+                pk_asr_set_gpu(a->lane[j], PK_GPU_MODE_OFF);
         }
         if (!a->lane[j] || reserve(a->lane[j], most) || reserve_pcm(a->lane[j], longest))
             return j;
@@ -612,6 +613,8 @@ static int run_lanes(pk_asr *a, const pk_audio *x, const chunk_list *l, int k, p
         pk_asr *q = j ? a->lane[j] : a;
         q->wide = share(a->nth, j, k);
         q->qb64 = a->qb64;                     /* the caller's mode, in every lane */
+        if (j)
+            pk_asr_set_gpu(q, PK_GPU_MODE_OFF); /* lanes are CPU-only */
         pk_pool_set_active(q->pool, q->wide);
     }
     a->tune = 0;

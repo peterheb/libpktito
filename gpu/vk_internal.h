@@ -16,6 +16,16 @@ enum {
     PK_VK_TIER_3_W8A16     = 3  /* f16vec2 fallback (Vega 8, Vulkan 1.2) */
 };
 
+enum {
+    PK_VK_PIPES_ASR  = 1,
+    PK_VK_PIPES_DIAR = 2,
+    PK_VK_PIPES_ALL  = 7
+};
+
+#define PK_VK_ADOPT_RATIO_DISCRETE      1.35
+#define PK_VK_ADOPT_RATIO_UNIFIED_DIAR  1.50
+#define PK_VK_ADOPT_RATIO_UNIFIED_ASR   2.85
+
 typedef struct {
     VkBuffer       buf;
     VkDeviceMemory mem;
@@ -71,6 +81,7 @@ typedef struct {
     PFN_vkGetPhysicalDeviceFeatures2                      vkGetPhysicalDeviceFeatures2;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties          vkGetPhysicalDeviceQueueFamilyProperties;
     PFN_vkGetPhysicalDeviceMemoryProperties               vkGetPhysicalDeviceMemoryProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties2              vkGetPhysicalDeviceMemoryProperties2;
     PFN_vkEnumerateDeviceExtensionProperties              vkEnumerateDeviceExtensionProperties;
     PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR;
     PFN_vkCreateDevice                                    vkCreateDevice;
@@ -133,7 +144,10 @@ typedef struct {
     uint32_t         subg_size;
     uint32_t         max_ssbo_range;
     uint64_t         vram_bytes;
+    uint32_t         dev_heap_idx;
     int              is_unified;
+    int              has_mem_budget;
+    int              pinned_tier;
     uint32_t         dev_mem_type;
     uint32_t         dev_mem_flags;
     uint32_t         host_mem_type;
@@ -159,6 +173,8 @@ typedef struct {
 void       pk_vk_probe(pk_gpu_info *out);
 pk_vk_ctx *pk_vk_acquire(int mode, pk_gpu_info *info_out);
 int        pk_vk_ensure_pipes(pk_vk_ctx *c);
+int        pk_vk_ensure_model_pipes(pk_vk_ctx *c, int which, int tier);
+uint64_t   pk_vk_avail_bytes(pk_vk_ctx *c);
 
 /* Buffer, descriptor, submit & pipeline helpers */
 int  pk_vk_buf_alloc(pk_vk_ctx *c, pk_vk_buf *b, VkDeviceSize size, VkFlags usage, int host_visible);
@@ -177,6 +193,8 @@ int  pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen);
 void pk_vk_barrier_compute(pk_vk_ctx *c, VkCommandBuffer cmd);
 void pk_vk_barrier_xfer_to_compute(pk_vk_ctx *c, VkCommandBuffer cmd);
 void pk_vk_barrier_compute_to_xfer(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_compute_to_host(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_xfer_to_host(pk_vk_ctx *c, VkCommandBuffer cmd);
 
 /* Exact IEEE-754 binary16 round-to-nearest-even conversion */
 uint16_t pk_f32_to_f16(float x);

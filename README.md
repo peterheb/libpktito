@@ -19,9 +19,11 @@ at its pauses as `./pktito-c` cuts it by default. Every backend computes the
 same bits on every machine.
 
 That is the default build, and what pktito is for: Parakeet exact, with
-nothing to install. Apple's Neural Engine and a Snapdragon's Hexagon NPU
-can run its encoder too, in a build that asks for them (below, "The
-Neural Engine and NPUs").
+nothing to install. On Linux and Windows, a Vulkan GPU that beats the CPU
+for the model it runs accelerates the encoder automatically (pass `--cpu`
+for bit-exact CPU output; below, "Vulkan GPU acceleration"). Apple's Neural
+Engine and a Snapdragon's Hexagon NPU can run its encoder too, in a build
+that asks for them (below, "The Neural Engine and NPUs").
 
 ## What this is
 
@@ -33,8 +35,8 @@ Neural Engine and NPUs").
 | what it does | a recording to punctuated, cased text, every token with its time; long recordings cut at their silences; live input transcribed at its pauses; subtitles                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | audio        | WAV: PCM 8/16/24/32, float 32/64, A-law, mu-law, EXTENSIBLE, RF64, streamed from a pipe; AIFF and AIFF-C: PCM 8 to 32 bits either byte order, float 32/64, A-law, mu-law; any channel count; any rate, brought to 16 kHz                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | NPUs         | opt-in, in a build that asks for one: the encoder on Apple's Neural Engine (`make ANE=1`) or a Snapdragon's Hexagon NPU (`make QNN=1`), in fp16, from model files made for it ("The Neural Engine and NPUs")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| GPUs         | on by default on Linux and Windows (`VULKAN=1`, off on macOS and Android; override with `VULKAN=0/1`): zero-SDK Vulkan compute acceleration for both Parakeet TDT 0.6B and Nemotron-3 Diarization, lazily loaded (`libvulkan.so.1` / `vulkan-1.dll`) with quiet CPU fallback ("Vulkan GPU acceleration")                                                                                                                                                                                                                                                                                                                                                                                                           |
-| dependencies | the C library, libm and pthreads (plus `libdl` on Linux when `VULKAN=1`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| GPUs         | on by default on Linux and Windows (`VULKAN=1`, off on macOS and Android; override with `VULKAN=0/1`): zero-SDK Vulkan compute acceleration for both Parakeet TDT 0.6B and Nemotron-3 Diarization, lazily loaded (`libvulkan.so.1` / `vulkan-1.dll`) with per-model auto-adoption and quiet CPU fallback ("Vulkan GPU acceleration")                                                                                                                                                                                                                                                                                                                                                                               |
+| dependencies | the C library, libm and pthreads (plus `libdl` on Linux when `VULKAN=1`; Vulkan driver loaded lazily at run time if present)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | systems      | Linux, macOS, and Windows 10 and later (built with MSYS2's MinGW-w64 gcc)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ## Try it
@@ -444,15 +446,20 @@ and **no hard Vulkan runtime dependency** (`dlopen("libvulkan.so.1")` /
 `LoadLibraryA("vulkan-1.dll")` at run time). Missing drivers, headless
 servers, insufficient VRAM, or slower GPUs fall back quietly to the CPU.
 
-On first use, a cached micro-benchmark compares every Vulkan physical device
-against the CPU backend across three compute tiers — Tier 1 FP16 cooperative
-matrices (`VK_KHR_cooperative_matrix`), Tier 2 native `PK_Q8` integer dot
-products (`VK_KHR_shader_integer_dot_product`, half VRAM, zero unpack), and
-Tier 3 universal `f16vec2` fallback (Vulkan 1.2) — picking whichever tier wins
-the probe (stepping down automatically from Tier 1 to compact Tier 2 if FP16
-weights exceed 85% of VRAM). The fastest GPU is adopted automatically only when
-it beats the CPU by ≥1.35× (discrete) or ≥1.75× (unified iGPU), so fast laptop
-CPUs paired with small iGPUs stay on CPU.
+On first use, a cached, load-resilient micro-benchmark compares every Vulkan
+physical device against the host CPU across three compute tiers — Tier 1 FP16
+cooperative matrices (`VK_KHR_cooperative_matrix`), Tier 2 native `PK_Q8`
+integer dot products (`VK_KHR_shader_integer_dot_product`, half VRAM, zero
+unpack), and Tier 3 universal `f16vec2` fallback (Vulkan 1.2) — picking Tier 1
+whenever it runs within 85% of Tier 2 (stepping down automatically to compact
+Tier 2 if FP16 weights exceed 85% of available VRAM/RAM). Auto-adoption is
+per-model so a GPU is only used where it wins on speed for the model it runs:
+
+- **Discrete GPUs:** adopted for both models when GPU beats CPU by ≥1.35×.
+- **Unified iGPUs:** adopted for the diarizer when GPU beats CPU by ≥1.50×,
+  and for Parakeet when ≥2.85× (so strong unified chips like GB10 accelerate
+  both, while chips where a fast CPU beats the iGPU on Parakeet — such as
+  Strix Halo — stay on CPU for Parakeet and accelerate the diarizer).
 
 Both encoders run end-to-end in a single `vkQueueSubmit` per pass with
 read-only GPU weight caching per `pk_model`:
@@ -460,13 +467,19 @@ read-only GPU weight caching per `pk_model`:
 - **Parakeet TDT 0.6B (`gpu/vk_parakeet.c`):** 2D subsampling, shared
   sinusoidal positions, and all 24 Conformer layers, with multi-chunk batching
   (`B <= 4`) and overlapped parallel CPU TDT decoding (`core/asr.c`). Across
-  560 recordings (LibriSpeech 200 v2 + 6-language FLEURS v3), all three tiers
-  match or beat CPU `ref` WER (`1.49%` vs `1.51%` on LS200; `4.37%–4.45%` vs
-  `4.42%` on FLEURS v3). On an RTX 5090 (Win11 vs 16c 9950X): `test.wav`
+  560 recordings (LibriSpeech 200 v2 + 6-language FLEURS v3), WER is
+  indistinguishable from CPU `ref` (`1.49%` vs `1.51%` on LS200; `4.37%–4.45%`
+  vs `4.42%` on FLEURS v3). On an RTX 5090 (Win11 vs 16c 9950X): `test.wav`
   (60 s) drops from `0.131 s` (`457×`) to **`0.055 s` (`1,092×`)**, and 5 min
   `long300` drops from `0.301 s` (`1,004×`) to **`0.148 s` (`2,040×`)**; on an
   RTX A4000 (Linux vs 8c Ryzen 7 5700X): `test.wav` drops from `0.541 s`
-  (`111×`) to **`0.119 s` (`505×`, 4.55× faster)**.
+  (`111×`) to **`0.119 s` (`505×`, 4.55× faster)**; on DGX Spark GB10, an
+  87-minute recording drops from `24.2 s` to **`8.6 s` (`2.8×`)**. One-shot CLI
+  invocations pay a ~0.5–0.8 s cold startup for device probe, shader
+  compilation, and weight upload, which amortizes over long recordings
+  (break-even ~2–3 min on GB10), multi-file CLI runs, `pktito-server`, and
+  `pktito-app`; pass `--cpu` for short one-shot clips when cold latency
+  matters more than throughput.
 - **Nemotron-3 Diarization (`gpu/vk_diar.c`):** embed LayerNorm, all 31 RoPE
   Transformer layers (full FP32 RoPE FlashAttention), projection, 3-frame
   taps, upsampler, and speaker head; streaming speaker cache, FIFO, and
@@ -481,7 +494,7 @@ Control and introspection:
 ```sh
 ./pktito-c info                         # shows active or declined GPU, tier, and probe GMAC/s
 ./pktito-c --cpu talk.wav               # force bit-exact CPU ref (or PKTITO_GPU=0)
-./pktito-c --gpu talk.wav               # force GPU even when below auto-adopt threshold (or PKTITO_GPU=2)
+./pktito-c --gpu talk.wav               # force GPU even when below auto-adopt threshold (or PKTITO_GPU=1)
 ```
 
 From C / Rust / Python / Go, `pk_gpu_describe(&info)` reports the machine

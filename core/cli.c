@@ -1857,18 +1857,19 @@ static int transcribe(const opts *o, pk_model *m, const pk_model *dm) {
         printf("}\n");
     } else if (o->json && written)
         putchar('\n');
-    char on[sizeof npu_file + 64] = "", who[96] = "";
-    pk_gpu_info gi;
-    if (npu_name)
-        snprintf(on, sizeof on, ", the encoder on %s (%s)", npu_name, npu_file);
-    else if (pk_asr_gpu(a, &gi))
-        snprintf(on, sizeof on, ", GPU %s (%s, %s)", gi.device, gi.driver, gi.tier);
-    if (dm)
-        snprintf(who, sizeof who, "; who spoke, %.2f s more (%.1fx)", diar_s, diar_s > 0 ? audio_s / diar_s : 0.0);
-    if (o->verbose)
+    if (o->verbose) {
+        char on[sizeof npu_file + 64] = "", who[96] = "";
+        pk_gpu_info gi;
+        if (npu_name)
+            snprintf(on, sizeof on, ", the encoder on %s (%s)", npu_name, npu_file);
+        else if (pk_asr_gpu(a, &gi))
+            snprintf(on, sizeof on, ", GPU %s (%s, %s)", gi.device, gi.driver, gi.tier);
+        if (dm)
+            snprintf(who, sizeof who, "; who spoke, %.2f s more (%.1fx)", diar_s, diar_s > 0 ? audio_s / diar_s : 0.0);
         fprintf(stderr, "pktito-c: %.1f s of audio: transcribed in %.2f s with its VAD (%.1fx "
                 "real time)%s, %s, %d threads%s%s\n", audio_s, asr_s, asr_s > 0 ? audio_s / asr_s : 0.0, who,
                 pk_backend(), pk_asr_threads(a), o->fast ? ", fast mode" : "", on);
+    }
     pk_asr_free(a);
     return refused ? 1 : 0;
 }

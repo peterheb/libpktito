@@ -80,10 +80,30 @@ for v in v2 v3; do f=models/parakeet-tdt-0.6b-$v.pkf
     && echo "test.wav: $v transcript in the fast mode is ref's" \
     || { echo "test.wav: FAIL - $v --fast transcript differs from tests/data/test.$v.fast.json"; exit 1; }
 done
-# default mode (opportunistic GPU when faster, else CPU)
-./pktito-c --json -m "$MODEL" tests/data/test.wav | grep -q '"text":' \
-  && echo "test.wav: default (auto GPU/CPU) JSON transcript ok" \
-  || { echo "test.wav: FAIL - default JSON transcript"; exit 1; }
+# default mode and GPU verification (determinism across repeated runs +
+# bounded word distance from CPU ref; also tests --gpu when a GPU is present)
+g=tests/gpucheck
+./pktito-c --cpu -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-cpu.w \
+  && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def1.json \
+  && grep -q '"text":' $g-def1.json \
+  && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def2.json && cmp -s $g-def1.json $g-def2.json \
+  && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def3.json && cmp -s $g-def1.json $g-def3.json \
+  && ./pktito-c -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-def.w \
+  && wdiff=$(diff -u $g-cpu.w $g-def.w | grep -c '^[+-][^+-]' || true) \
+  && [ "$wdiff" -le 8 ] \
+  && echo "test.wav: default (auto GPU/CPU) stable 3/3 and within CPU ref ($wdiff word lines)" \
+  || { rm -f $g-*; echo "test.wav: FAIL - default transcript unstable or diverged from CPU"; exit 1; }
+if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
+  ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g1.json \
+    && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g2.json && cmp -s $g-g1.json $g-g2.json \
+    && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g3.json && cmp -s $g-g1.json $g-g3.json \
+    && ./pktito-c --gpu -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-gpu.w \
+    && gdiff=$(diff -u $g-cpu.w $g-gpu.w | grep -c '^[+-][^+-]' || true) \
+    && [ "$gdiff" -le 8 ] \
+    && echo "test.wav: --gpu stable 3/3 and within CPU ref ($gdiff word lines)" \
+    || { rm -f $g-*; echo "test.wav: FAIL - --gpu transcript unstable or diverged from CPU"; exit 1; }
+fi
+rm -f $g-*
 # a minute of two LibriSpeech readers in conversation: the diarizer's
 # stretches of speech, and v2's words with their speakers
 d=models/nemotron-3-diarization.pkf
@@ -92,6 +112,20 @@ else
   ./pktito-c --cpu speakers -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.speakers.txt \
     && echo "conv2.wav: the diarizer's stretches of speech are ref's" \
     || { echo "conv2.wav: FAIL - the diarizer's stretches differ from tests/data/conv2.speakers.txt"; exit 1; }
+  if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
+    gd=tests/gpudiar
+    ./pktito-c --gpu speakers -m $d tests/data/conv2.wav > $gd-1.txt \
+      && ./pktito-c --gpu speakers -m $d tests/data/conv2.wav > $gd-2.txt && cmp -s $gd-1.txt $gd-2.txt \
+      && ./pktito-c --gpu speakers -m $d tests/data/conv2.wav > $gd-3.txt && cmp -s $gd-1.txt $gd-3.txt \
+      && awk 'NR==FNR{a[NR]=$1;b[NR]=$2;s[NR]=$3;n=NR;next}
+              {if(FNR>n||$3!=s[FNR]){exit 1}
+               d1=$1-a[FNR]; if(d1<0)d1=-d1; d2=$2-b[FNR]; if(d2<0)d2=-d2;
+               if(d1>0.055||d2>0.055){exit 1}}
+              END{if(FNR!=n)exit 1}' tests/data/conv2.speakers.txt $gd-1.txt \
+      && echo "conv2.wav: --gpu diarizer stable 3/3 and turn edges within 0.05 s of ref" \
+      || { rm -f $gd-*; echo "conv2.wav: FAIL - --gpu diarizer unstable or turn edges > 0.05 s from ref"; exit 1; }
+    rm -f $gd-*
+  fi
   # the held run as the recording is heard, against it read whole
   o=$(./tests/holdcheck $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
   echo "$o" | tail -1

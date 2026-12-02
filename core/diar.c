@@ -1067,9 +1067,8 @@ int pk_diar_gpu(const pk_diar *d, pk_gpu_info *out) {
     }
     if (d->gpu)
         return pk_gpu_diar_info(d->gpu, out);
-    pk_gpu_info gi;
-    pk_gpu_probe(&gi);
-    if (out) *out = gi;
+    if (out)
+        pk_gpu_probe(out);
     return 0;
 }
 

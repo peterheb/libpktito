@@ -39,7 +39,7 @@ static void cache_lock(void) { pthread_mutex_lock(&g_diar_mu); }
 static void cache_unlock(void) { pthread_mutex_unlock(&g_diar_mu); }
 #endif
 
-#define PK_VK_MAX_WBUFS 8
+#define PK_VK_MAX_WBUFS 16
 
 typedef struct {
     uint32_t buf_idx;
@@ -233,8 +233,8 @@ static vk_diar_model *upload_diar_model(pk_vk_ctx *c, const pk_model *m, int tie
 
     if (!ok) { free(fv.data); free(plan); free_diar_model(dm); return NULL; }
 
-    /* Pack weight matrices into <= min(max_ssbo_range, 512 MiB) buffers */
-    uint64_t chunk_cap = 512ull * 1024ull * 1024ull;
+    /* Pack weight matrices into <= min(max_ssbo_range, 128 MiB) buffers */
+    uint64_t chunk_cap = 128ull * 1024ull * 1024ull;
     if (c->max_ssbo_range > 0 && (uint64_t)c->max_ssbo_range < chunk_cap)
         chunk_cap = (uint64_t)c->max_ssbo_range;
     chunk_cap &= ~255ull;
@@ -678,26 +678,29 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
         if (info_out) *info_out = gi;
         return NULL;
     }
-    if (pk_vk_ensure_pipes(c) != 0)
-        return NULL;
 
     int tier = c->tier;
     uint64_t we = estimate_weight_elems(m);
     uint64_t headroom = 128ull * 1024ull * 1024ull;
-    uint64_t cap_vram = (c->vram_bytes / 100ull) * 85ull;
-    if (tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8 && c->pipes.gemm_t2.pipe
+    uint64_t avail = pk_vk_avail_bytes(c);
+    uint64_t cap_vram = (avail / 100ull) * 85ull;
+    if (!c->pinned_tier && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8
         && we * 2ull + headroom > cap_vram && we + headroom <= cap_vram) {
         tier = PK_VK_TIER_2_Q8_DOT4X8;
         snprintf(gi.tier, sizeof gi.tier, "%s", c->exact_t2 ? "tier2-q8 (dot4x8, exact)" : "tier2-q8 (dot4x8)");
         gi.exact = c->exact_t2;
     }
 
+    if (pk_vk_ensure_model_pipes(c, PK_VK_PIPES_DIAR, tier) != 0)
+        return NULL;
+
     vk_diar_model *dm = get_diar_model(c, m, tier);
-    if (!dm && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8 && c->pipes.gemm_t2.pipe) {
+    if (!dm && !c->pinned_tier && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8) {
         tier = PK_VK_TIER_2_Q8_DOT4X8;
         snprintf(gi.tier, sizeof gi.tier, "%s", c->exact_t2 ? "tier2-q8 (dot4x8, exact)" : "tier2-q8 (dot4x8)");
         gi.exact = c->exact_t2;
-        dm = get_diar_model(c, m, tier);
+        if (pk_vk_ensure_model_pipes(c, PK_VK_PIPES_DIAR, tier) == 0)
+            dm = get_diar_model(c, m, tier);
     }
     if (!dm) return NULL;
 
@@ -712,10 +715,10 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = c->qfam;
 
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 };
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 };
     VkDescriptorPoolCreateInfo dpci = {0};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 128;
+    dpci.maxSets = 256;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
 
@@ -879,6 +882,9 @@ int pk_vk_diar_step(pk_vk_diar *g, const float *in, uint32_t T, float *prob_out)
         pk_vk_barrier_compute_to_xfer(c, cmd);
         VkBufferCopy reg = { 0, 0, out_bytes };
         c->vkCmdCopyBuffer(cmd, g->b_v.buf, g->b_out.buf, 1, &reg);
+        pk_vk_barrier_xfer_to_host(c, cmd);
+    } else {
+        pk_vk_barrier_compute_to_host(c, cmd);
     }
     c->vkEndCommandBuffer(cmd);
 

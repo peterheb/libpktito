@@ -15,13 +15,13 @@
 
 static int env_gpu_mode(void) {
     const char *e = getenv("PKTITO_GPU");
-    if (!e || !*e)
+    if (!e || !*e || !strcmp(e, "auto"))
         return PK_GPU_MODE_AUTO;
     if (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "false") || !strcmp(e, "no") || !strcmp(e, "cpu"))
         return PK_GPU_MODE_OFF;
-    if (!strcmp(e, "2") || !strcmp(e, "force") || !strcmp(e, "on") || !strcmp(e, "1") || !strcmp(e, "true")
-        || !strcmp(e, "yes") || !strcmp(e, "vulkan"))
-        return !strcmp(e, "2") || !strcmp(e, "force") ? PK_GPU_MODE_FORCE : PK_GPU_MODE_AUTO;
+    if (!strcmp(e, "1") || !strcmp(e, "2") || !strcmp(e, "force") || !strcmp(e, "on")
+        || !strcmp(e, "true") || !strcmp(e, "yes") || !strcmp(e, "vulkan"))
+        return PK_GPU_MODE_FORCE;
     return PK_GPU_MODE_AUTO;
 }
 

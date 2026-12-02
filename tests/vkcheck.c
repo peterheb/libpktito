@@ -116,6 +116,7 @@ static int run_one(vk_runner *r, const pk_vk_pipe *p, uint32_t n_bufs, const VkB
     c->vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &ds, 0, NULL);
     c->vkCmdPushConstants(r->cmd, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, p->pc_size, pc);
     c->vkCmdDispatch(r->cmd, gx, gy, gz);
+    pk_vk_barrier_compute_to_host(c, r->cmd);
     c->vkEndCommandBuffer(r->cmd);
     return pk_vk_submit_sync(c, r->cmd, r->fen);
 }

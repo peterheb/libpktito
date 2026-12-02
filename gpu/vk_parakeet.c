@@ -37,7 +37,7 @@ static void cache_lock(void) { pthread_mutex_lock(&g_asr_mu); }
 static void cache_unlock(void) { pthread_mutex_unlock(&g_asr_mu); }
 #endif
 
-#define PK_VK_MAX_WBUFS 8
+#define PK_VK_MAX_WBUFS 16
 
 typedef struct {
     uint32_t buf_idx;
@@ -237,8 +237,9 @@ static vk_asr_model *upload_asr_model(pk_vk_ctx *c, const pk_model *m, int tier)
 
     if (!ok) { free(fv.data); free(plan); free_asr_model(am); return NULL; }
 
-    /* Pack matrices into <= min(max_ssbo_range, 512 MiB) weight chunks */
-    uint64_t chunk_cap = 512ull * 1024ull * 1024ull;
+    /* Pack matrices into <= min(max_ssbo_range, 128 MiB) weight chunks to reduce
+     * contiguous allocation pressure on fragmented unified memory. */
+    uint64_t chunk_cap = 128ull * 1024ull * 1024ull;
     if (c->max_ssbo_range > 0 && (uint64_t)c->max_ssbo_range < chunk_cap)
         chunk_cap = (uint64_t)c->max_ssbo_range;
     chunk_cap &= ~255ull;
@@ -715,28 +716,50 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
         if (info_out) *info_out = gi;
         return NULL;
     }
-    if (pk_vk_ensure_pipes(c) != 0)
-        return NULL;
+
+    /* Per-model auto-adoption: on unified iGPUs, Parakeet's 0.6-1.2 GB weights
+     * share DRAM bandwidth and package TDP with CPU mel/decode, so it requires
+     * a higher probe margin than the smaller Nemotron diarizer. */
+    if (mode == PK_GPU_MODE_AUTO && !c->pinned_tier) {
+        double ratio = gi.cpu_gmac > 0.0 ? gi.gpu_gmac / gi.cpu_gmac : 0.0;
+        double adopt_asr = c->is_unified ? PK_VK_ADOPT_RATIO_UNIFIED_ASR : PK_VK_ADOPT_RATIO_DISCRETE;
+        if (ratio < adopt_asr) {
+            if (info_out) {
+                *info_out = gi;
+                info_out->status = PK_GPU_REJECTED;
+                snprintf(info_out->reason, sizeof info_out->reason,
+                         "GPU %.0f vs CPU %.0f GMAC/s (%.2fx < %.2fx — using CPU)",
+                         gi.gpu_gmac, gi.cpu_gmac, ratio, adopt_asr);
+            }
+            return NULL;
+        }
+    }
 
     int tier = c->tier;
     uint64_t we = estimate_weight_elems(m);
-    uint64_t headroom = 220ull * 1024ull * 1024ull;
-    uint64_t cap_vram = (c->vram_bytes / 100ull) * 85ull;
-    /* If FP16 weights exceed VRAM budget, step down to compact Tier 2 PK_Q8 (half VRAM) */
-    if (tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8 && c->pipes.gemm_t2.pipe
+    uint64_t headroom = 256ull * 1024ull * 1024ull;
+    uint64_t avail = pk_vk_avail_bytes(c);
+    uint64_t cap_vram = (avail / 100ull) * 85ull;
+    /* If FP16 weights exceed available memory budget (and tier isn't explicitly
+     * pinned), step down deterministically to compact Tier 2 PK_Q8 (half memory). */
+    if (!c->pinned_tier && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8
         && we * 2ull + headroom > cap_vram && we + headroom <= cap_vram) {
         tier = PK_VK_TIER_2_Q8_DOT4X8;
         snprintf(gi.tier, sizeof gi.tier, "%s", c->exact_t2 ? "tier2-q8 (dot4x8, exact)" : "tier2-q8 (dot4x8)");
         gi.exact = c->exact_t2;
     }
 
+    if (pk_vk_ensure_model_pipes(c, PK_VK_PIPES_ASR, tier) != 0)
+        return NULL;
+
     vk_asr_model *am = get_asr_model(c, m, tier);
-    if (!am && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8 && c->pipes.gemm_t2.pipe) {
+    if (!am && !c->pinned_tier && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8) {
         /* OOM on FP16 upload — retry with compact Tier 2 PK_Q8 */
         tier = PK_VK_TIER_2_Q8_DOT4X8;
         snprintf(gi.tier, sizeof gi.tier, "%s", c->exact_t2 ? "tier2-q8 (dot4x8, exact)" : "tier2-q8 (dot4x8)");
         gi.exact = c->exact_t2;
-        am = get_asr_model(c, m, tier);
+        if (pk_vk_ensure_model_pipes(c, PK_VK_PIPES_ASR, tier) == 0)
+            am = get_asr_model(c, m, tier);
     }
     if (!am) return NULL;
 
@@ -751,10 +774,10 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = c->qfam;
 
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 };
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024 };
     VkDescriptorPoolCreateInfo dpci = {0};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 128;
+    dpci.maxSets = 256;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
 
@@ -979,6 +1002,9 @@ int pk_vk_asr_encode_batch(pk_vk_asr *g, uint32_t B, const float *const *feats,
         pk_vk_barrier_compute_to_xfer(c, cmd);
         VkBufferCopy reg = { 0, 0, total_out_bytes };
         c->vkCmdCopyBuffer(cmd, g->b_x.buf, g->b_out.buf, 1, &reg);
+        pk_vk_barrier_xfer_to_host(c, cmd);
+    } else {
+        pk_vk_barrier_compute_to_host(c, cmd);
     }
     c->vkEndCommandBuffer(cmd);
 

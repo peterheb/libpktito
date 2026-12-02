@@ -27,15 +27,18 @@ allows.
    documented too (docs/DIARIZATION.md, "From frames to words").
 
    **The CPU path is the reference.** Every default build has a CPU path
-   that gives `ref`'s exact bits on every machine. Because its output is
-   exact, a check can compare bytes, and any change shows up right away.
-   The other paths are measured against it.
+   that gives `ref`'s exact bits on every machine (`--cpu` or `PKTITO_GPU=0`).
+   Because its output is exact, a check can compare bytes, and any change shows
+   up right away. The other paths are measured against it.
 
    Paths that are faster or use less power but aren't exact are strongly
-   encouraged, like the fast mode (`--fast`) and the NPU encoders (`npu/`,
-   built with `ANE=1` or `QNN=1`). Each one is opt-in, and how far it is
-   from the CPU path is measured and written down (README, "Why int8";
-   tools/ane/CLIMB.md; tools/qnn/CLIMB.md).
+   encouraged, like the fast mode (`--fast`), the NPU encoders (`npu/`, built
+   with `ANE=1` or `QNN=1`), and the Vulkan GPU encoders (`gpu/`, on by default
+   on Linux and Windows via `VULKAN=1`). An accelerated path may be the default
+   where its distance from the CPU is measured and recorded, it is stable run
+   to run, and it does not lose on speed for the model it runs (README,
+   "Why int8", "Vulkan GPU acceleration"; `gpu/CLIMB.md`; `tools/ane/CLIMB.md`;
+   `tools/qnn/CLIMB.md`).
 
 2. **Can a learner follow it?** The tree reads top down: core/encoder.c and
    core/decoder.c are the model, core/mel.c the features, backend/ref the
@@ -52,9 +55,13 @@ allows.
    language's model.
 5. **Does it need anything?** The C library, libm and pthreads. No network,
    no allocation the caller cannot bound. Conversion is offline Python whose
-   only dependency is numpy. An NPU's runtime (Core ML with ANE=1, QNN,
-   loaded at run time, with QNN=1) is opt-in twice over: a build asks for
-   it, and a run is given an encoder.
+   only dependency is numpy. On Linux and Windows, `gpu/` loads the system
+   Vulkan loader (`libvulkan.so.1` / `vulkan-1.dll`) lazily at run time with
+   no build-time Vulkan SDK and falls back quietly to CPU if absent, broken,
+   or not faster for the model (`VULKAN=0` compiles it out; off by default on
+   macOS and Android). An NPU's runtime (Core ML with ANE=1, QNN, loaded at
+   run time, with QNN=1) is opt-in twice over: a build asks for it, and a run
+   is given an encoder.
 
 ## Code
 
@@ -74,7 +81,11 @@ allows.
   float kernels in zmm - each to ref's bits, like every kernel.
 - npu/ is the encoder on an NPU, not a backend: Core ML's (ane.m) and
   QNN's (qnn.c), compiled only with ANE=1 or QNN=1, and reached from core/
-  only under `#ifdef PK_ANE` and `PK_QNN`. models.json is the catalog of
+  only under `#ifdef PK_ANE` and `PK_QNN`. gpu/ is the encoder on a GPU
+  (Vulkan today via `vk_device.c`, `vk_parakeet.c`, `vk_diar.c`, behind
+  `gpu/gpu.h`), compiled by default on Linux and Windows (`VULKAN=1`, `0` on
+  macOS and Android), lazily opening the system Vulkan loader at run time.
+  models.json is the catalog of
   model files and the hardware each edition runs on, pktito-app's as well
   as pktito-c's: tools/catalog.py writes core/catalog.c from it, and
   tests/editions.tsv holds core/editions.c's choice to the app's.
@@ -114,6 +125,9 @@ allows.
 - `make check-sanitize` for any change to core/model.c or core/wav.c.
 - A change to npu/ runs check-c with ANE=1 or QNN=1, and
   `make check-ffi ENCODER=`, on a machine with that NPU.
+- A change to gpu/ runs `make check-c` (including `tests/vkcheck` and the
+  GPU stability/distance checks) on a machine with Vulkan, and verifies
+  `python3 gpu/gen_spv.py --check` when any `gpu/shaders/*.comp` changes.
 - `scripts/fmt.sh --check` before every commit: prettier, ruff, cargo fmt
   and gofmt at their defaults, as in the app and the server.
 
