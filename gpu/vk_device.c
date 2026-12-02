@@ -1250,10 +1250,12 @@ static void run_probe_locked(void) {
         int    pick_t = PK_VK_TIER_NONE;
         double pick_g = 0.0;
         int    pick_ex = 0;
-        /* Prefer Tier 2 (dot4x8, half VRAM, zero FP16 unpack, lower DRAM traffic)
-         * unless Tier 1 (coop_matrix) is substantially faster (> 1.6x, e.g. Ampere
-         * RTX 3060 / A4000 where Tensor Cores are ~2x faster than dot4x8). */
-        if (g1 > 0.0 && (g2 <= 0.0 || g1 > g2 * 1.60)) {
+        /* Pick whichever tier wins the probe (preferring Tier 2 on ties for half
+         * VRAM and zero FP16 unpack): NVIDIA Ampere/Blackwell Tensor Cores win
+         * on Tier 1 (coop_matrix), while AMD RDNA 3.5 wins by ~2x on Tier 2
+         * (dot4x8). Compact-VRAM GPUs still step down to Tier 2 automatically
+         * in vk_parakeet.c / vk_diar.c if FP16 weights exceed 85% of VRAM. */
+        if (g1 > 0.0 && (g2 <= 0.0 || g1 > g2)) {
             pick_t = PK_VK_TIER_1_W8A16; pick_g = g1; pick_ex = 0;
         } else if (g2 > 0.0) {
             pick_t = PK_VK_TIER_2_Q8_DOT4X8; pick_g = g2; pick_ex = ex2;

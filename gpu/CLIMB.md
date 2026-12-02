@@ -30,40 +30,35 @@ room for a future zero-runtime-DLL direct CUDA Driver API backend in `gpu/`).
 
 ## Compute Tiers & Selection Policy
 
-| Tier | Shader | Weight Format | VRAM (Parakeet / Diar) | Requirements |
-|---|---|---|---|---|
-| **Tier 1** | `gemm_f16_t1.comp` | FP16 unpacked `[R][K]` | ~1,160 MB / ~197 MB | `VK_KHR_cooperative_matrix` (16×16×16 FP16→FP32) + `float16` |
-| **Tier 2** | `gemm_q8_t2.comp` | Native `.pkf` `PK_Q8` (16-row panels) | ~580 MB / ~98.5 MB | `VK_KHR_shader_integer_dot_product` (`dotPacked4x8EXT`) |
-| **Tier 3** | `gemm_f16_t3.comp` | FP16 transposed `[K][R]` (`f16vec2`) | ~1,160 MB / ~197 MB | Vulkan 1.2 + `storageBuffer16BitAccess` + `shaderFloat16` |
+| Tier       | Shader             | Weight Format                         | VRAM (Parakeet / Diar) | Requirements                                                 |
+| ---------- | ------------------ | ------------------------------------- | ---------------------- | ------------------------------------------------------------ |
+| **Tier 1** | `gemm_f16_t1.comp` | FP16 unpacked `[R][K]`                | ~1,160 MB / ~197 MB    | `VK_KHR_cooperative_matrix` (16×16×16 FP16→FP32) + `float16` |
+| **Tier 2** | `gemm_q8_t2.comp`  | Native `.pkf` `PK_Q8` (16-row panels) | ~580 MB / ~98.5 MB     | `VK_KHR_shader_integer_dot_product` (`dotPacked4x8EXT`)      |
+| **Tier 3** | `gemm_f16_t3.comp` | FP16 transposed `[K][R]` (`f16vec2`)  | ~1,160 MB / ~197 MB    | Vulkan 1.2 + `storageBuffer16BitAccess` + `shaderFloat16`    |
 
-### Why Tier 2 Beats Tier 1 on Modern GPUs
+### Tier 1 vs Tier 2 Crossover (`B=1` vs Batched `B=4`)
 
-Micro-benchmarks alone can show Tier 1 (`coop_matrix` Tensor Cores / WMMA)
-ahead of Tier 2 (`dot4x8`), but on real Parakeet workloads **Tier 2 beat
-Tier 1 end-to-end on all four T1+T2 GPUs measured**:
+At single-chunk `B=1` (`T <= 383`), Parakeet is partly weight-bandwidth-bound
+so Tier 2 (`PK_Q8`, 580 MB, half DRAM weight reads) narrowly edged Tier 1
+(`FP16`, 1.16 GB) on Blackwell. Once `B <= 4` batching (`T <= 1,500`) shifts
+Parakeet into the compute-bound regime, **Tier 1 (`coop_matrix`) wins cleanly
+on every NVIDIA GPU** while **Tier 2 (`dot4x8`) wins decisively on AMD
+RDNA 3.5** (where `g1` probes at ~0.55× of `g2`):
 
-- RTX 5090 (`test.wav`, B=1): Tier 2 **0.063 s (946×)** vs Tier 1 0.068 s (885×)
-- DGX Spark GB10 (`test.wav`, B=1): Tier 2 **0.114 s (528×)** vs Tier 1 0.121 s (498×)
-- Strix Halo `evo1` (`test.wav`, B=1): Tier 2 **0.116 s (518×)** vs Tier 1 0.163 s (368×)
-- Radeon 880M `vivobook` (`test.wav`, B=1): Tier 2 **0.471 s (128×)** vs Tier 1 0.794 s (75.5×)
+- RTX 5090 (`long300`, `B=4`): Tier 1 **0.148 s (2,040×)** vs Tier 2 0.171 s (1,766×)
+- RTX A4000 (`test.wav` / `long300`, `B=4`): Tier 1 **0.119 s (505×) / 0.524 s (577×)** vs Tier 2 0.157 s (383×) / 0.596 s (507×)
+- DGX Spark GB10 (`test.wav`, `B=4`): Tier 1 **0.103 s (584×)** vs Tier 2 0.110 s (546×)
+- Strix Halo `evo1` (`test.wav` / `conv2`): Tier 2 **0.115 s (520×) / 0.059 s (1,016×)** vs Tier 1 0.172 s / 0.077 s
 
-Three reasons:
-1. Tier 2 reads **half the weight bytes** from DRAM (580 MB vs 1.16 GB) and
-   uploads `.pkf` panels verbatim with zero CPU FP16 unpack cost.
-2. Tier 2 writes outputs directly from registers, avoiding Tier 1's 8-barrier
-   `sEpi` staging epilogue for bias / residual / SiLU / GELU fusion.
-3. Tier 2's integer accumulation matched `backend/ref` with **0 bit-diffs**
-   across all 9 GPUs and achieved the best corpus WER on both LS200 and FLEURS.
-
-`gpu/vk_device.c` therefore prefers Tier 2 unless Tier 1 exceeds `1.60×`
-Tier 2's probe throughput (preserving Tier 1 on Ampere GPUs like RTX 3060 /
-A4000 where FP16 Tensor Cores outpace `dot4x8` by ~2×). If FP16 weights would
-exceed 85% of available VRAM, both `vk_parakeet.c` and `vk_diar.c` also step
-down automatically to compact Tier 2.
+`gpu/vk_device.c` therefore picks whichever tier wins the probe (`g1 > g2`,
+preferring Tier 2 on ties). If FP16 weights would exceed 85% of available
+VRAM, both `vk_parakeet.c` and `vk_diar.c` step down automatically to compact
+Tier 2.
 
 ### Calibrated Auto-Adoption Thresholds
 
 Measured on `test.wav` across discrete and unified GPUs:
+
 - **Discrete GPUs (`PK_VK_ADOPT_RATIO = 1.35`):** dedicated VRAM + TDP;
   RTX 5090 probes at `7.2–9.8×` and beats 16c 9950X by `1.76×–3.1×`.
 - **Unified iGPUs (`PK_VK_ADOPT_RATIO_UNIFIED = 1.75`):** share DRAM bandwidth
@@ -123,23 +118,24 @@ Measured on `test.wav` across discrete and unified GPUs:
 
 ---
 
-## Shader Verification (`tests/vkcheck`, 9/9 GPUs)
+## Shader Verification (`tests/vkcheck`, 10/10 GPUs)
 
 Every compute shader (including uneven `B=3` batching `T = {37, 19, 7}` for
 `conv_glu_dw` and `rel_attn`, NaN/Inf/edge quantization blocks, and `R=16`
-diarizer `head_out` GEMM) passed against `backend/ref` on 9 live GPUs:
+diarizer `head_out` GEMM) passed against `backend/ref` on 10 live GPUs:
 
-| Host | GPU | OS / Driver | Tiers | `vkcheck` |
-|---|---|---|---|---|
-| `FIFTY90` | NVIDIA GeForce RTX 5090 | Win11 / Vulkan 1.4.351 (discrete) | T1, T2, T3 | 80/80 ok |
-| `DGX Spark` | NVIDIA GB10 | Linux / Vulkan 1.4.312 (unified) | T1, T2, T3 | 80/80 ok |
-| `evo1` | AMD Radeon Graphics (Strix Halo GFX1151) | Linux / Vulkan 1.4.318 (unified) | T1, T2, T3 | 80/80 ok |
-| `vivobook` | AMD Radeon 880M | Win11 / Vulkan 1.3.302 (unified) | T1, T2, T3 | 80/80 ok |
-| `hopper0` | AMD Radeon Graphics (Vega 8 RENOIR) | Linux / Vulkan 1.4.335 (unified) | T3 | 64/64 ok |
-| `storage1` | Intel Iris Xe Graphics | Linux / Vulkan 1.4.335 (unified) | T2, T3 | 72/72 ok |
-| `surface8` | Intel Iris Xe Graphics | Win11 / Vulkan 1.4.323 (unified) | T2, T3 | 72/72 ok |
-| `desktop-9bulfme` | Intel UHD (Core 3 304) | Win11 / Vulkan 1.4.356 (unified) | T2, T3 | 72/72 ok |
-| `nucboxg5` | Intel UHD Graphics (N97) | Win11 / Vulkan 1.3.224 (unified) | T2, T3 | 72/72 ok |
+| Host              | GPU                                      | OS / Driver                       | Tiers      | `vkcheck` |
+| ----------------- | ---------------------------------------- | --------------------------------- | ---------- | --------- |
+| `FIFTY90`         | NVIDIA GeForce RTX 5090                  | Win11 / Vulkan 1.4.351 (discrete) | T1, T2, T3 | 80/80 ok  |
+| `worker1`         | NVIDIA RTX A4000                         | Linux / Vulkan 1.4.312 (discrete) | T1, T2, T3 | 80/80 ok  |
+| `DGX Spark`       | NVIDIA GB10                              | Linux / Vulkan 1.4.312 (unified)  | T1, T2, T3 | 80/80 ok  |
+| `evo1`            | AMD Radeon Graphics (Strix Halo GFX1151) | Linux / Vulkan 1.4.318 (unified)  | T1, T2, T3 | 80/80 ok  |
+| `vivobook`        | AMD Radeon 880M                          | Win11 / Vulkan 1.3.302 (unified)  | T1, T2, T3 | 80/80 ok  |
+| `hopper0`         | AMD Radeon Graphics (Vega 8 RENOIR)      | Linux / Vulkan 1.4.335 (unified)  | T3         | 64/64 ok  |
+| `storage1`        | Intel Iris Xe Graphics                   | Linux / Vulkan 1.4.335 (unified)  | T2, T3     | 72/72 ok  |
+| `surface8`        | Intel Iris Xe Graphics                   | Win11 / Vulkan 1.4.323 (unified)  | T2, T3     | 72/72 ok  |
+| `desktop-9bulfme` | Intel UHD (Core 3 304)                   | Win11 / Vulkan 1.4.356 (unified)  | T2, T3     | 72/72 ok  |
+| `nucboxg5`        | Intel UHD Graphics (N97)                 | Win11 / Vulkan 1.3.224 (unified)  | T2, T3     | 72/72 ok  |
 
 ---
 
@@ -147,16 +143,16 @@ diarizer `head_out` GEMM) passed against `backend/ref` on 9 live GPUs:
 
 ### Parakeet TDT 0.6B — Full 560-Recording Corpus WER (RTX 5090)
 
-| Corpus | Backend / Tier | WER | Errors / Words | Differ vs NeMo f32 | WER vs NeMo f32 |
-|---|---|---|---|---|---|
-| **LibriSpeech 200** (`v2`, 26.5 min) | CPU `ref` (bit-exact) | 1.51% | 64 / 4,226 | 4 / 200 | 0.07% |
-| **LibriSpeech 200** (`v2`, 26.5 min) | Vulkan **T1** (`coop_matrix` f16) | **1.49%** | 63 / 4,226 | 5 / 200 | **0.05%** |
-| **LibriSpeech 200** (`v2`, 26.5 min) | Vulkan **T2** (`dot4x8` q8) | **1.49%** | 63 / 4,226 | 4 / 200 | **0.05%** |
-| **LibriSpeech 200** (`v2`, 26.5 min) | Vulkan **T3** (`f16vec2`) | **1.49%** | 63 / 4,226 | 4 / 200 | **0.05%** |
-| **FLEURS 6-lang** (`v3`, 70.2 min) | CPU `ref` (bit-exact) | 4.42% | 338 / 7,649 | 45 / 360 | 0.35% |
-| **FLEURS 6-lang** (`v3`, 70.2 min) | Vulkan **T1** (`coop_matrix` f16) | 4.45% | 340 / 7,649 | 46 / 360 | 0.42% |
-| **FLEURS 6-lang** (`v3`, 70.2 min) | Vulkan **T2** (`dot4x8` q8) | **4.37%** | 334 / 7,649 | 44 / 360 | 0.45% |
-| **FLEURS 6-lang** (`v3`, 70.2 min) | Vulkan **T3** (`f16vec2`) | 4.43% | 339 / 7,649 | 42 / 360 | 0.39% |
+| Corpus                               | Backend / Tier                    | WER       | Errors / Words | Differ vs NeMo f32 | WER vs NeMo f32 |
+| ------------------------------------ | --------------------------------- | --------- | -------------- | ------------------ | --------------- |
+| **LibriSpeech 200** (`v2`, 26.5 min) | CPU `ref` (bit-exact)             | 1.51%     | 64 / 4,226     | 4 / 200            | 0.07%           |
+| **LibriSpeech 200** (`v2`, 26.5 min) | Vulkan **T1** (`coop_matrix` f16) | **1.49%** | 63 / 4,226     | 5 / 200            | **0.05%**       |
+| **LibriSpeech 200** (`v2`, 26.5 min) | Vulkan **T2** (`dot4x8` q8)       | **1.49%** | 63 / 4,226     | 4 / 200            | **0.05%**       |
+| **LibriSpeech 200** (`v2`, 26.5 min) | Vulkan **T3** (`f16vec2`)         | **1.49%** | 63 / 4,226     | 4 / 200            | **0.05%**       |
+| **FLEURS 6-lang** (`v3`, 70.2 min)   | CPU `ref` (bit-exact)             | 4.42%     | 338 / 7,649    | 45 / 360           | 0.35%           |
+| **FLEURS 6-lang** (`v3`, 70.2 min)   | Vulkan **T1** (`coop_matrix` f16) | 4.45%     | 340 / 7,649    | 46 / 360           | 0.42%           |
+| **FLEURS 6-lang** (`v3`, 70.2 min)   | Vulkan **T2** (`dot4x8` q8)       | **4.37%** | 334 / 7,649    | 44 / 360           | 0.45%           |
+| **FLEURS 6-lang** (`v3`, 70.2 min)   | Vulkan **T3** (`f16vec2`)         | 4.43%     | 339 / 7,649    | 42 / 360           | 0.39%           |
 
 Encoder cosine similarity vs CPU `ref` on `test.wav`: mean `0.99988–0.99990`, 0 NaNs across all 3 tiers.
 
@@ -173,22 +169,26 @@ Encoder cosine similarity vs CPU `ref` on `test.wav`: mean `0.99988–0.99990`, 
 
 ### Parakeet TDT 0.6B (`parakeet-tdt-0.6b-v2`)
 
-| Board | Host CPU | Tier / Auto | Clip | CPU Time (×RT) | Vulkan GPU Time (×RT) | GPU vs CPU |
-|---|---|---|---|---|---|---|
-| **RTX 5090** (Win11) | 16c 9950X AVX-512 VNNI | T2 / auto (`B=4`) | `test.wav` (60 s) | 0.131 s (457×) | **0.054 s (1,103×)** | **2.42×** |
-| **RTX 5090** (Win11) | 16c 9950X AVX-512 VNNI | T2 / auto (`B=4`) | `long300` (302.5 s) | 0.301 s (1,004×) | **0.171 s (1,766×)** | **1.76×** |
-| **DGX Spark GB10** (Linux) | 20c Grace SVE+I8MM | T2 / auto (`B=4`) | `test.wav` (60 s) | 0.115 s (520×) | **0.110 s (546×)** | **1.05×** |
-| **Strix Halo `evo1`** (Linux) | 16c Zen 5 AVX-512 VNNI | T2 / auto (`B=4`) | `test.wav` (60 s) | 0.102 s (587×) | 0.115 s (520×) | 0.89× |
-| **Vega 8 `hopper0`** (Linux) | 8c Zen 2 AVX2 | T3 / auto (`B=1`) | `test.wav` (60 s) | 0.829 s (72.3×) | **0.800 s (75.0×)** | **1.04×** |
-| **Intel N97 `nucboxg5`** (Win11) | 4c Alder Lake-N VNNI | T2 / `--gpu` (`B=1`) | `test.wav` (60 s) | 4.158 s (14.4×) | **3.757 s (16.0×)** | **1.11×** |
-| **Radeon 880M `vivobook`** (Win11) | 10c Zen 5 AVX-512 VNNI | T2 / declined (1.4× < 1.75×) | `test.wav` (60 s) | **0.350 s (171×)** | 0.542 s (`--gpu`, 111×) | auto → CPU |
+| Board                              | Host CPU               | Tier / Auto                  | Clip                | CPU Time (×RT)     | Vulkan GPU Time (×RT)              | GPU vs CPU |
+| ---------------------------------- | ---------------------- | ---------------------------- | ------------------- | ------------------ | ---------------------------------- | ---------- |
+| **RTX 5090** (Win11)               | 16c 9950X AVX-512 VNNI | T1 / auto (`B=4`)            | `test.wav` (60 s)   | 0.131 s (457×)     | **0.055 s (1,092×)** (T2: 0.054 s) | **2.38×**  |
+| **RTX 5090** (Win11)               | 16c 9950X AVX-512 VNNI | T1 / auto (`B=4`)            | `long300` (302.5 s) | 0.301 s (1,004×)   | **0.148 s (2,040×)** (T2: 0.171 s) | **2.03×**  |
+| **RTX A4000** (Linux)              | 8c Ryzen 7 5700X AVX2  | T1 / auto (`B=4`)            | `test.wav` (60 s)   | 0.541 s (111×)     | **0.119 s (505×)** (T2: 0.157 s)   | **4.55×**  |
+| **RTX A4000** (Linux)              | 8c Ryzen 7 5700X AVX2  | T1 / auto (`B=4`)            | `long300` (302.5 s) | 0.739 s (409×)     | **0.524 s (577×)** (T2: 0.596 s)   | **1.41×**  |
+| **DGX Spark GB10** (Linux)         | 20c Grace SVE+I8MM     | T1 / auto (`B=4`)            | `test.wav` (60 s)   | 0.115 s (520×)     | **0.103 s (584×)** (T2: 0.110 s)   | **1.12×**  |
+| **Strix Halo `evo1`** (Linux)      | 16c Zen 5 AVX-512 VNNI | T2 / auto (`B=4`)            | `test.wav` (60 s)   | 0.102 s (587×)     | 0.115 s (520×)                     | 0.89×      |
+| **Vega 8 `hopper0`** (Linux)       | 8c Zen 2 AVX2          | T3 / auto (`B=1`)            | `test.wav` (60 s)   | 0.829 s (72.3×)    | **0.800 s (75.0×)**                | **1.04×**  |
+| **Intel N97 `nucboxg5`** (Win11)   | 4c Alder Lake-N VNNI   | T2 / `--gpu` (`B=1`)         | `test.wav` (60 s)   | 4.158 s (14.4×)    | **3.757 s (16.0×)**                | **1.11×**  |
+| **Radeon 880M `vivobook`** (Win11) | 10c Zen 5 AVX-512 VNNI | T2 / declined (1.4× < 1.75×) | `test.wav` (60 s)   | **0.350 s (171×)** | 0.542 s (`--gpu`, 111×)            | auto → CPU |
 
 ### Nemotron-3 Diarization (`nemotron-3-diarization.pkf`)
 
-| Board | Host CPU | Tier | Clip | CPU Time (×RT) | Vulkan GPU Time (×RT) | GPU vs CPU |
-|---|---|---|---|---|---|---|
-| **RTX 5090** (Win11) | 16c 9950X AVX-512 VNNI | T2 | `conv2.wav` (60 s) | 0.107 s (563×) | **0.036 s (1,650×)** | **2.97×** |
-| **RTX 5090** (Win11) | 16c 9950X AVX-512 VNNI | T2 | `long300` (302.5 s) | 0.560 s (540×) | **0.183 s (1,657×)** | **3.06×** |
-| **DGX Spark GB10** (Linux) | 10c Grace X925 SVE | T2 | `conv2.wav` (60 s) | 0.137 s (437×) | **0.059 s (1,025×)** | **2.35×** |
-| **Strix Halo `evo1`** (Linux) | 16c Zen 5 AVX-512 VNNI | T2 | `conv2.wav` (60 s) | 0.082 s (732×) | **0.059 s (1,016×)** | **1.39×** |
-| **Vega 8 `hopper0`** (Linux) | 8c Zen 2 AVX2 | T3 | `conv2.wav` (60 s) | 0.455 s (132×) | **0.354 s (169×)** | **1.29×** |
+| Board                         | Host CPU               | Tier    | Clip                | CPU Time (×RT) | Vulkan GPU Time (×RT)                       | GPU vs CPU     |
+| ----------------------------- | ---------------------- | ------- | ------------------- | -------------- | ------------------------------------------- | -------------- |
+| **RTX 5090** (Win11)          | 16c 9950X AVX-512 VNNI | T1 / T2 | `conv2.wav` (60 s)  | 0.107 s (563×) | **0.040 s (1,493×)** / **0.036 s (1,650×)** | **2.68–2.97×** |
+| **RTX 5090** (Win11)          | 16c 9950X AVX-512 VNNI | T1 / T2 | `long300` (302.5 s) | 0.560 s (540×) | **0.187 s (1,621×)** / **0.183 s (1,657×)** | **3.00–3.06×** |
+| **RTX A4000** (Linux)         | 8c Ryzen 7 5700X AVX2  | T1 / T2 | `conv2.wav` (60 s)  | 0.331 s (181×) | **0.071 s (844×)** / **0.073 s (821×)**     | **4.66×**      |
+| **RTX A4000** (Linux)         | 8c Ryzen 7 5700X AVX2  | T2      | `long300` (302.5 s) | 1.832 s (165×) | **0.427 s (708×)**                          | **4.29×**      |
+| **DGX Spark GB10** (Linux)    | 10c Grace X925 SVE     | T1 / T2 | `conv2.wav` (60 s)  | 0.137 s (437×) | **0.059 s (1,016–1,025×)**                  | **2.35×**      |
+| **Strix Halo `evo1`** (Linux) | 16c Zen 5 AVX-512 VNNI | T2      | `conv2.wav` (60 s)  | 0.082 s (732×) | **0.059 s (1,016×)**                        | **1.39×**      |
+| **Vega 8 `hopper0`** (Linux)  | 8c Zen 2 AVX2          | T3      | `conv2.wav` (60 s)  | 0.455 s (132×) | **0.354 s (169×)**                          | **1.29×**      |

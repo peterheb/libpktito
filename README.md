@@ -448,9 +448,10 @@ On first use, a cached micro-benchmark compares every Vulkan physical device
 against the CPU backend across three compute tiers — Tier 1 FP16 cooperative
 matrices (`VK_KHR_cooperative_matrix`), Tier 2 native `PK_Q8` integer dot
 products (`VK_KHR_shader_integer_dot_product`, half VRAM, zero unpack), and
-Tier 3 universal `f16vec2` fallback (Vulkan 1.2) — preferring Tier 2 unless
-Tier 1 is >1.6× faster. The fastest GPU is adopted automatically only when it
-beats the CPU by ≥1.35× (discrete) or ≥1.75× (unified iGPU), so fast laptop
+Tier 3 universal `f16vec2` fallback (Vulkan 1.2) — picking whichever tier wins
+the probe (stepping down automatically from Tier 1 to compact Tier 2 if FP16
+weights exceed 85% of VRAM). The fastest GPU is adopted automatically only when
+it beats the CPU by ≥1.35× (discrete) or ≥1.75× (unified iGPU), so fast laptop
 CPUs paired with small iGPUs stay on CPU.
 
 Both encoders run end-to-end in a single `vkQueueSubmit` per pass with
@@ -462,15 +463,18 @@ read-only GPU weight caching per `pk_model`:
   560 recordings (LibriSpeech 200 v2 + 6-language FLEURS v3), all three tiers
   match or beat CPU `ref` WER (`1.49%` vs `1.51%` on LS200; `4.37%–4.45%` vs
   `4.42%` on FLEURS v3). On an RTX 5090 (Win11 vs 16c 9950X): `test.wav`
-  (60 s) drops from `0.131 s` (`457×`) to **`0.054 s` (`1,103×`)**, and 5 min
-  `long300` drops from `0.301 s` (`1,004×`) to **`0.171 s` (`1,766×`)**.
+  (60 s) drops from `0.131 s` (`457×`) to **`0.055 s` (`1,092×`)**, and 5 min
+  `long300` drops from `0.301 s` (`1,004×`) to **`0.148 s` (`2,040×`)**; on an
+  RTX A4000 (Linux vs 8c Ryzen 7 5700X): `test.wav` drops from `0.541 s`
+  (`111×`) to **`0.119 s` (`505×`, 4.55× faster)**.
 - **Nemotron-3 Diarization (`gpu/vk_diar.c`):** embed LayerNorm, all 31 RoPE
   Transformer layers (full FP32 RoPE FlashAttention), projection, 3-frame
   taps, upsampler, and speaker head; streaming speaker cache, FIFO, and
   `core/hold.c` stay untouched. On `conv2.wav` (60 s): RTX 5090 **`0.036 s`
-  (`1,650×`, 3.0× faster than 9950X)**, DGX Spark GB10 **`0.059 s`
-  (`1,025×`, 2.3× faster than Grace X925)**, Strix Halo **`0.059 s`
-  (`1,016×`, 1.4× faster)**, Vega 8 **`0.354 s` (`169×`, 1.3× faster)**.
+  (`1,650×`, 3.0× faster than 9950X)**, RTX A4000 **`0.071 s` (`844×`, 4.66×
+  faster than Ryzen 7 5700X)**, DGX Spark GB10 **`0.059 s` (`1,025×`, 2.35×
+  faster)**, Strix Halo **`0.059 s` (`1,016×`, 1.39× faster)**, Vega 8
+  **`0.354 s` (`169×`, 1.29× faster)**.
 
 Control and introspection:
 
@@ -484,7 +488,7 @@ From C / Rust / Python / Go, `pk_gpu_describe(&info)` reports the machine
 probe for CLI or GUI About dialogs without loading a model, and
 `pk_asr_set_gpu` / `pk_asr_gpu` / `pk_diar_set_gpu` / `pk_diar_gpu` control
 and query each instance. See `gpu/CLIMB.md` for full shader design, accuracy
-tables, and per-board benchmarks across 9 GPUs.
+tables, and per-board benchmarks across 10 GPUs.
 
 ## Transcribing a recording
 
