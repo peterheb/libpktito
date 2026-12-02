@@ -159,7 +159,7 @@ $(foreach b,$(BACKENDS),$(eval backend/$(b)/kernels.o backend/$(b)/kernels.pic.o
 backend/kernels.o backend/kernels.pic.o: CFLAGS += $(HAVE)
 
 # make ANE=1 (macOS 15 or later): the encoder on the Neural Engine through
-# Core ML, for a transcriber given a compiled model (--npu, pk_asr_use_encoder):
+# Core ML, for a transcriber given a compiled model (--npu, --encoder, pk_asr_use_encoder):
 # npu/ane.h, tools/ane/encoder.py
 ifeq ($(ANE),1)
   LIB_OBJ += npu/ane.o
@@ -173,8 +173,8 @@ npu/ane.pic.o: npu/ane.m npu/ane.h
 
 # make QNN=1 QNN_SDK=<Qualcomm's AI Runtime SDK> (Android or Windows on a
 # Snapdragon): the encoder on the Hexagon NPU through QNN, for a
-# transcriber given a graph (--npu, pk_asr_use_encoder) or asked to build
-# one (--qnn, pk_asr_use_qnn): npu/qnn.h. QNN's libraries are loaded at
+# transcriber given a graph (--npu, --encoder, pk_asr_use_encoder) or asked to
+# build one (--npu with none beside the model, pk_asr_use_qnn): npu/qnn.h. QNN's libraries are loaded at
 # run time, so only npu/qnn.o sees the SDK's headers, and the SDK's own
 # files (Qualcomm's license: in an application, not on their own) stay out
 # of this tree.
@@ -476,7 +476,7 @@ check-math: tests/mathcheck
 # library or the archive: each whose language is here must print test.wav's
 # transcript as ./pktito-c --no-context --no-retry does, as check-c holds
 # examples/transcribe to it, and one whose language is not is skipped with a
-# line (examples/check.sh). With ENCODER, an NPU's (--npu), the CLI and
+# line (examples/check.sh). With ENCODER, an NPU's (--encoder), the CLI and
 # every example run on it, examples/transcribe too.
 # Apart from check, since they are examples of the wiring, not the library:
 # a language missing or changed on a board is no reason to hold up a commit.

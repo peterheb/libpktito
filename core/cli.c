@@ -140,13 +140,21 @@ static const char *usage =
     "                      a diarizer's\n"
     "  -t, --threads N     threads (default: one per core)\n"
     "      --fast          up to 7% faster; transcripts may differ slightly\n"
-    "      --cpu           run the encoder on the CPU even if a fast GPU is present\n"
-    "      --gpu           use a compatible GPU even if the startup probe chose CPU\n"
-    "      --npu FILE      the encoder on an NPU: a Core ML model (.mlmodelc) on the\n"
-    "                      Neural Engine (a build with ANE=1), or a QNN graph (.qnn)\n"
-    "                      on a Snapdragon (QNN=1); a slim model's is found beside it\n"
-    "      --qnn           with QNN=1, the NPU's graph built here from the whole\n"
-    "                      model, in a minute or two, and kept in $PKTITO_QNN_CACHE\n"
+    "      --cpu, --gpu, --npu\n"
+    "                      where the encoder runs, and nowhere else: pktito-c says\n"
+    "                      why and stops where it cannot. Without one it chooses:\n"
+    "                      an NPU's edition that is all here, else a GPU its probe\n"
+    "                      finds faster than the CPU, else the CPU (-v says which)\n"
+    "                        --cpu  the CPU: the same transcript on every machine\n"
+    "                        --gpu  a GPU, through Vulkan (Linux and Windows)\n"
+    "                        --npu  the Neural Engine (a build with ANE=1) or a\n"
+    "                               Snapdragon's NPU (QNN=1), its encoder the one\n"
+    "                               beside the model (pktito-c models); with QNN=1\n"
+    "                               and none there, the graph is built here from\n"
+    "                               the whole model, in a minute or two, and kept\n"
+    "                               in $PKTITO_QNN_CACHE\n"
+    "      --encoder FILE  with --npu (which it implies), the NPU's encoder by\n"
+    "                      name: a Core ML model (.mlmodelc) or a QNN graph (.qnn)\n"
     "      --max-chunk S   longest chunk, in seconds (30.72); longer audio is cut\n"
     "                      at pauses\n"
     "      --no-retry      don't retranscribe speech that gave no words\n"
@@ -165,12 +173,16 @@ static const char *usage =
 
 enum { SUBS_SRT = 1, SUBS_VTT = 2 };
 
+/* Where the encoder runs when the command line says: --cpu, --gpu, --npu.
+ * One at most, and it is that or pktito-c stops, never another quietly. */
+enum { DEV_CPU = 1, DEV_GPU, DEV_NPU };
+
 typedef struct {
-    const char *cmd, *in, *npu;
+    const char *cmd, *in, *npu;      /* npu: --encoder's file */
     const char *models[2];           /* -m's, a recognizer's and a diarizer's, in any order */
     const char **ins;                /* every input file; in is the first */
-    int nmodels, nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, qnn, all;   /* subs: SUBS_SRT or SUBS_VTT */
-    int speakers, gpu;               /* gpu: 0=default/env, -1=--cpu, 1=--gpu */
+    int nmodels, nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, all;   /* subs: SUBS_SRT or SUBS_VTT */
+    int speakers, dev;               /* dev: 0, pktito-c's choice, or DEV_CPU, DEV_GPU, DEV_NPU */
     double max_chunk, pause_ms;
 } opts;
 
@@ -234,11 +246,14 @@ static void parse(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--vtt")) o->subs = SUBS_VTT;
         else if (!strcmp(a, "--stream")) o->stream = 1;
         else if (!strcmp(a, "--fast")) o->fast = 1;
-        else if (!strcmp(a, "--cpu")) o->gpu = -1;
-        else if (!strcmp(a, "--gpu")) o->gpu = 1;
-        else if (!strcmp(a, "--npu")) { if (!v) die("%s wants an encoder: a .mlmodelc or a .qnn", a); o->npu = v; i++; }
+        else if (!strcmp(a, "--cpu") || !strcmp(a, "--gpu") || !strcmp(a, "--npu")) {
+            const int d = a[2] == 'c' ? DEV_CPU : a[2] == 'g' ? DEV_GPU : DEV_NPU;
+            if (o->dev && o->dev != d) die("one of --cpu, --gpu and --npu");
+            o->dev = d;
+        }
+        else if (!strcmp(a, "--encoder")) { if (!v) die("%s wants an NPU's encoder: a .mlmodelc or a .qnn", a); o->npu = v; i++; }
         else if (!strcmp(a, "--all")) o->all = 1;
-        else if (!strcmp(a, "--qnn")) o->qnn = 1;
+        else if (!strcmp(a, "--qnn")) die("--qnn is --npu now, which builds the graph where none is beside the model");
         else if (!strcmp(a, "--no-retry")) o->no_retry = 1;
         else if (!strcmp(a, "--no-hold")) o->no_hold = 1;
         else if (!strcmp(a, "--no-context")) o->no_context = 1;
@@ -251,6 +266,10 @@ static void parse(int argc, char **argv, opts *o) {
         else o->ins[o->nin++] = a;
     }
     o->in = o->nin ? o->ins[0] : NULL;
+    if (o->npu && o->dev && o->dev != DEV_NPU)
+        die("--encoder names an NPU's encoder: with --npu, not %s", o->dev == DEV_CPU ? "--cpu" : "--gpu");
+    if (o->npu)
+        o->dev = DEV_NPU;
     const char *subs = o->subs == SUBS_VTT ? "--vtt" : "--srt";
     if (o->json && o->subs)
         die("--json or %s, not both", subs);
@@ -385,6 +404,8 @@ static int named_only(const ed_model *m, char *why, size_t cap) {
  * pktito-c takes unasked in its edition for this machine where that
  * edition is all there (a slim file and its encoder), else its whole .pkf,
  * the CPU's; one model, or -m says which */
+static int want_dev;    /* the command line's --cpu, --gpu or --npu, for find_model */
+
 static const char *find_model(const char *argv0, char *found, size_t cap) {
     char dir[4096], p[4608], slim_alone[4608] = "", skipped[4608 + 64] = "";
     for (int d = 0; d < 2; d++) {
@@ -403,8 +424,9 @@ static const char *find_model(const char *argv0, char *found, size_t cap) {
             }
             snprintf(p, sizeof p, "%s%s-slim.pkf", dir, m->name);
             if (file_size(p) >= 0) {
+                /* --cpu and --gpu run the whole model's encoder, which a slim file has not */
                 const ed_edition *e = ed_choose(m, device(), can_run, 0);
-                if (e->kind != ED_CPU && edition_here(e, dir) == 2)
+                if (e->kind != ED_CPU && edition_here(e, dir) == 2 && want_dev != DEV_CPU && want_dev != DEV_GPU)
                     snprintf(pick, sizeof pick, "%s", p);
                 else
                     snprintf(slim_alone, sizeof slim_alone, "%s", p);
@@ -482,70 +504,104 @@ static pk_model *find_diarizer(const char *what, const char *argv0) {
     return m;
 }
 
-/* A slim model's encoder, beside it: its edition's for this machine, as
- * pktito-c models names it, a preview model's too, as it was named */
-static const char *slim_encoder(const pk_model *m, char *out, size_t cap) {
-    const ed_model *cm = ed_find(pk_model_name(m));
-    const ed_edition *e = cm ? ed_choose(cm, device(), can_run, 1) : NULL;
-    if (!e || e->kind == ED_CPU)
-        die("%s is a slim model file, which runs only on an NPU, and this pktito-c runs none here: the whole "
-            "model runs on the CPU (pktito-c models)", model_path);
-    char name[512];
-    encoder_name(e, name, sizeof name);
-    const char *slash = last_slash(model_path);
-    snprintf(out, cap, "%.*s%s", slash ? (int)(slash - model_path + 1) : 0, model_path, name);
-    if (!encoder_here(e, out))
-        die("%s runs with its encoder for %s, %s, beside it, or one given with --npu (pktito-c models says "
-            "where to get it)", model_path, e->about, name);
-    return out;
-}
-
 /* Where the encoder runs, for -v and bench: NULL for the CPU, else the NPU,
  * and in npu_file the encoder it was given */
 static const char *npu_name;
 static char npu_file[4608];
 
-/* A transcriber for m, its encoder on the NPU where --npu names one, or the
- * model is slim and its edition's sits beside it; the VAD alone (encodes
- * 0) takes none */
+/* The NPU's encoder for m beside it, by its edition's name for this
+ * machine: 1 and its path in out where it is there, 0 where it is not or
+ * this pktito-c runs no NPU here (*e then NULL or the CPU's edition) */
+static int edition_encoder(const pk_model *m, char *out, size_t cap, const ed_edition **e) {
+    const ed_model *cm = ed_find(pk_model_name(m));
+    *e = cm ? ed_choose(cm, device(), can_run, 1) : NULL;
+    if (!*e || (*e)->kind == ED_CPU)
+        return 0;
+    char name[512];
+    encoder_name(*e, name, sizeof name);
+    const char *slash = last_slash(model_path);
+    snprintf(out, cap, "%.*s%s", slash ? (int)(slash - model_path + 1) : 0, model_path, name);
+    return encoder_here(*e, out);
+}
+
+/* A transcriber for m, its encoder where the command line says (--cpu,
+ * --gpu, --npu: there, or pktito-c stops with the reason), else where
+ * pktito-c chooses: on the NPU for a slim model with its edition's encoder
+ * beside it, else on a GPU the library's probe adopts, else on the CPU.
+ * The VAD alone (encodes 0) takes none. */
 static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     pk_asr *a = pk_asr_new(m, o->threads);
     if (!a)
         die("out of memory");
     pk_asr_set_fast_mode(a, o->fast);
-    if (o->gpu < 0)
-        pk_asr_set_gpu(a, 0);
-    else if (o->gpu > 0)
-        pk_asr_set_gpu(a, 2);
     char err[512], here[4608];
+    const int whole = pk_model_has_encoder(m);
+    if (o->dev == DEV_CPU || o->dev == DEV_GPU) {
+        const char *flag = o->dev == DEV_CPU ? "--cpu" : "--gpu";
+        if (encodes && !whole)
+            die("%s: %s is a slim model file, whose only encoder is an NPU's: the whole model runs on the CPU "
+                "and a GPU (pktito-c models)", flag, model_path);
+        pk_asr_set_gpu(a, o->dev == DEV_CPU ? 0 : 2);
+        pk_gpu_info gi;
+        if (encodes && o->dev == DEV_GPU && !pk_asr_gpu_open(a, &gi))
+            die("--gpu: no GPU runs the encoder here: %s", gi.reason[0] ? gi.reason : "none found");
+        return a;
+    }
+    if (!encodes)
+        return a;
     const char *npu = o->npu;
-    if (encodes && !npu && !o->qnn && !pk_model_has_encoder(m))
-        npu = slim_encoder(m, here, sizeof here);
-    if (encodes && npu) {
+    const ed_edition *e = NULL;
+    int build = 0;              /* --npu with QNN=1 and no graph beside the model: built here */
+    if (!npu && (o->dev == DEV_NPU || !whole)) {
+        if (edition_encoder(m, here, sizeof here, &e))
+            npu = here;
+        else if (!e || e->kind == ED_CPU) {
+            if (o->dev == DEV_NPU)
+                die("--npu: this pktito-c runs no NPU here for %s (a build with ANE=1 on a Mac, QNN=1 on a "
+                    "Snapdragon; pktito-c models)", model_path);
+            die("%s is a slim model file, which runs only on an NPU, and this pktito-c runs none here: the "
+                "whole model runs on the CPU (pktito-c models)", model_path);
+        }
+#ifdef PK_QNN
+        else if (o->dev == DEV_NPU && whole && e->kind == ED_QNN)
+            build = 1;
+#endif
+        else
+            die("%s runs on %s with its encoder, %s, beside it, or one named with --encoder (pktito-c models "
+                "says where to get it)", model_path, e->about, last_slash(here) ? last_slash(here) + 1 : here);
+    }
+    if (npu) {
         if (pk_asr_use_encoder(a, npu, err, sizeof err))
             die("%s: %s", npu, err);
         const size_t n = strlen(npu);
         npu_name = n > 4 && !strcmp(npu + n - 4, ".qnn") ? "the Hexagon NPU" : "Apple's Neural Engine";
         snprintf(npu_file, sizeof npu_file, "%s", npu);
     }
-    if (encodes && o->qnn) {
+    if (build) {
         const char *cache = utf8_getenv("PKTITO_QNN_CACHE");
         if (pk_asr_use_qnn(a, 1, cache, err, sizeof err))
-            die("--qnn: %s", err);
+            die("--npu: %s", err);
         npu_name = "the Hexagon NPU";
-        snprintf(npu_file, sizeof npu_file, "%s", cache ? cache : "--qnn's graph");
+        snprintf(npu_file, sizeof npu_file, "%s", cache ? cache : "the graph built here");
     }
     return a;
 }
 
+/* The diarizer where the command line says: --cpu its CPU, --gpu a GPU or
+ * pktito-c stops. It has no NPU's encoder: with --npu it is the CPU's, so
+ * that a named device leaves nothing to a probe. */
 static pk_diar *diar_new(const opts *o, const pk_model *dm) {
     pk_diar *dz = pk_diar_new(dm, o->threads);
     if (!dz)
         die("out of memory");
-    if (o->gpu < 0)
+    if (o->dev == DEV_CPU || o->dev == DEV_NPU)
         pk_diar_set_gpu(dz, 0);
-    else if (o->gpu > 0)
+    else if (o->dev == DEV_GPU) {
+        pk_gpu_info gi;
         pk_diar_set_gpu(dz, 2);
+        if (!pk_diar_gpu_open(dz, &gi))
+            die("--gpu: no GPU runs the diarizer here: %s", gi.reason[0] ? gi.reason : "none found");
+    }
     return dz;
 }
 
@@ -2579,6 +2635,7 @@ int main(int argc, char **argv) {
     if (!(argv = utf8_args(&argc, argv)))
         die("cannot read the command line");
     parse(argc, argv, &o);
+    want_dev = o.dev;
     if (!strcmp(o.cmd, "models")) {
         const int rc = models(&o, argv[0]);
         free(o.ins);

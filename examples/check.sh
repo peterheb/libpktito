@@ -2,13 +2,13 @@
 # make check-ffi: each example whose language is here, built and run on
 # test.wav, its transcript held to ./pktito-c's without the context and the
 # retry, as check-c holds examples/transcribe's; one whose language is not
-# here is skipped with a line. With ENCODER, an NPU's, the CLI (--npu) and
+# here is skipped with a line. With ENCODER, an NPU's, the CLI (--encoder) and
 # every example, examples/transcribe too, run their encoder on it. Run from
 # the top of the tree:
 # examples/check.sh MODEL PYTHON [ENCODER]
 model=$1 python=$2 encoder=$3 wav=tests/data/test.wav
 # the examples write a chunk a line, the CLI a sentence: the words held in order
-want=$(./pktito-c --no-context --no-retry -m "$model" ${encoder:+--npu "$encoder"} "$wav") || exit 1
+want=$(./pktito-c --no-context --no-retry -m "$model" ${encoder:+--encoder "$encoder"} "$wav") || exit 1
 want=$(printf '%s\n' "$want" | tr -s '\n' ' ')
 status=0
 

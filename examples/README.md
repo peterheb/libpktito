@@ -118,7 +118,7 @@ and the same three arguments for the others. What differs from the CPU's:
 
 `make check-ffi ANE=1 MODEL=models/parakeet-tdt-0.6b-v2-slim.pkf
 ENCODER=models/parakeet-tdt-0.6b-v2-encoder.mlmodelc` holds every example,
-examples/transcribe with them, to `./pktito-c --npu`'s transcript. Each
+examples/transcribe with them, to `./pktito-c --encoder`'s transcript. Each
 gave it on an M4 Mac mini (macOS 26.4, the Command Line Tools' clang 21)
 on 2026-11-08: Apple's python3 3.9.6, Go 1.27.3, Rust 1.99.1, and Node
 26.13.0 with koffi 3.3.4.
@@ -161,7 +161,7 @@ What differs from the Mac's:
 MODEL=models/parakeet-tdt-0.6b-v2-slim.pkf
 ENCODER=models/parakeet-tdt-0.6b-v2-x1e80100.qnn` holds them the same way,
 with the top of the tree on PATH for C, Go and Rust. Each gave
-`./pktito-c --npu`'s transcript on a Snapdragon X Elite X1E-78-100
+`./pktito-c --encoder`'s transcript on a Snapdragon X Elite X1E-78-100
 (Windows 11 build 26300, MSYS2's CLANGARM64 clang 23.1.5, QAIRT
 2.51.0.260929) on 2026-11-08: python.org's embeddable Python 3.15.2, Go
 1.27.3, Rust 1.99.1 (aarch64-pc-windows-gnullvm), and Node 26.13.0 with

@@ -378,10 +378,11 @@ for v3), and the encoder made for that hardware. `./pktito-c models` says
 which edition this machine and this build run, and prints the commands
 that fetch it; `--all` lists every edition and what each runs on, from
 models.json, the catalog pktito-app builds from too. An edition
-models.json calls a preview is never chosen, and runs where `--npu` names
-its encoder. With a slim model in
+models.json calls a preview is never chosen, and runs where `--encoder`
+names its encoder. With a slim model in
 models/ and its encoder beside it, `./pktito-c talk.wav` needs nothing
-more; `--npu FILE` names an encoder, and `-v` says where it ran. A QNN
+more; `--npu` says the NPU or nothing (pktito-c stops where it cannot),
+`--encoder FILE` names an encoder, and `-v` says where it ran. A QNN
 graph runs on its own chip and on another of the same Hexagon with at
 least its VTCM: a Snapdragon X1E-78-100 runs the X1E80100's. In the library,
 `pk_asr_use_encoder(a, path, err, errlen)` (core/pktito.h); examples/README.md
@@ -494,9 +495,17 @@ Control and introspection:
 
 ```sh
 ./pktito-c info                         # shows active or declined GPU, tier, and probe GMAC/s
-./pktito-c --cpu talk.wav               # force bit-exact CPU ref (or PKTITO_GPU=0)
-./pktito-c --gpu talk.wav               # force GPU even when below auto-adopt threshold (or PKTITO_GPU=1)
+./pktito-c --cpu talk.wav               # the CPU: ref's bits on every machine
+./pktito-c --gpu talk.wav               # the GPU, even one the probe found slower; stops if there is none
 ```
+
+`--cpu`, `--gpu` and `--npu` each name where the encoder runs, one at most,
+and mean that device or nothing: pktito-c says why and exits 1 where it
+cannot, and never runs another quietly. Without one it chooses (an NPU's
+edition that is all here, else a GPU the probe adopts, else the CPU) and
+`-v` says which. `PKTITO_GPU=0` and `PKTITO_GPU=1` set the mode a
+transcriber starts in for a program with no such flag (the checks' test
+programs, an app); there `1` runs on the CPU where no GPU is found.
 
 From C / Rust / Python / Go, `pk_gpu_describe(&info)` reports the machine
 probe for CLI or GUI About dialogs without loading a model, and
@@ -1450,7 +1459,7 @@ make check-sanitize          # the model file and WAV/AIFF parsers under ASan an
 make check-tsan              # the pool under ThreadSanitizer
 make check-math              # every float through exp, sigmoid, tanh and log
 make check-ffi               # the examples in other languages, where they are installed
-make check-ffi ANE=1 MODEL=... ENCODER=...   # and on an NPU, against ./pktito-c --npu
+make check-ffi ANE=1 MODEL=... ENCODER=...   # and on an NPU, against ./pktito-c --encoder
 make remote HOST=user@board  # rsync, build, check-c and bench there
 scripts/fmt.sh --check       # every language but C in its formatter's form, before each commit
 ```

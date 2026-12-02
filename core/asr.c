@@ -309,7 +309,7 @@ int pk_asr_use_encoder(pk_asr *a, const char *path, char *err, size_t errlen) {
     if (ends_with(p, n, ".qnn")) {
         /* a graph that isn't there would have pk_asr_use_qnn compile one
          * from the whole model and write it there, 714 MB in a minute or
-         * two: what --qnn asks for, and not what naming a file does */
+         * two: what --npu asks for with no graph beside the model, and not what naming a file does */
         FILE *f = pk_os_fopen(p, "rb");
         if (!f)
             return refuse(err, errlen, "no such file");

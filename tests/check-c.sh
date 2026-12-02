@@ -87,6 +87,12 @@ has_gpu=0
 if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
   has_gpu=1
 fi
+# --cpu, --gpu and --npu: one at most, and each that device or exit 1 with the reason, never
+# another device quietly. A build with no GPU path, or a machine with no GPU, refuses --gpu
+o=$(./pktito-c --cpu --gpu -m "$MODEL" tests/data/test.wav 2>&1) && { echo "pktito-c: FAIL - --cpu --gpu ran"; exit 1; }
+[ "$has_gpu" = 1 ] || { o=$(./pktito-c --gpu -m "$MODEL" tests/data/test.wav 2>&1) && { echo "pktito-c: FAIL - --gpu ran with no GPU"; exit 1; }
+  echo "$o" | grep -q '^pktito-c: --gpu: no GPU runs the encoder here' || { echo "pktito-c: FAIL - --gpu with no GPU said: $o"; exit 1; }; }
+echo "pktito-c: --cpu, --gpu and --npu name one device, and --gpu stops where there is no GPU$([ "$has_gpu" = 1 ] && echo " (one is here: not tried)")"
 def_n=3
 [ "$has_gpu" = 1 ] && def_n=10
 ./pktito-c --cpu -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-cpu.w \
@@ -150,12 +156,12 @@ else
   fi
   # what a transcriber and a diarizer say of the GPU before they hear anything, against the
   # machine's probe: as the build is, and with PKTITO_GPU=0
-  g=models/parakeet-tdt-0.6b-v2.pkf
-  [ -f $g ] || g=models/parakeet-tdt-0.6b-v3.pkf
-  if [ -f $g ]; then
-    o=$(./tests/gpucheck $g $d) || { echo "$o"; exit 1; }
+  pm=models/parakeet-tdt-0.6b-v2.pkf
+  [ -f $pm ] || pm=models/parakeet-tdt-0.6b-v3.pkf
+  if [ -f $pm ]; then
+    o=$(./tests/gpucheck $pm $d) || { echo "$o"; exit 1; }
     echo "$o" | grep -v '^gpucheck: ok'
-    o=$(PKTITO_GPU=0 ./tests/gpucheck $g $d) || { echo "$o"; exit 1; }
+    o=$(PKTITO_GPU=0 ./tests/gpucheck $pm $d) || { echo "$o"; exit 1; }
     echo "$o" | tail -1
   fi
   f=models/parakeet-tdt-0.6b-v2.pkf
