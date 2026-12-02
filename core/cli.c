@@ -140,6 +140,8 @@ static const char *usage =
     "                      a diarizer's\n"
     "  -t, --threads N     threads (default: one per core)\n"
     "      --fast          up to 7% faster; transcripts may differ slightly\n"
+    "      --cpu           run the encoder on the CPU even if a fast GPU is present\n"
+    "      --gpu           use a compatible GPU even if the startup probe chose CPU\n"
     "      --npu FILE      the encoder on an NPU: a Core ML model (.mlmodelc) on the\n"
     "                      Neural Engine (a build with ANE=1), or a QNN graph (.qnn)\n"
     "                      on a Snapdragon (QNN=1); a slim model's is found beside it\n"
@@ -168,7 +170,7 @@ typedef struct {
     const char *models[2];           /* -m's, a recognizer's and a diarizer's, in any order */
     const char **ins;                /* every input file; in is the first */
     int nmodels, nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, qnn, all;   /* subs: SUBS_SRT or SUBS_VTT */
-    int speakers;
+    int speakers, gpu;               /* gpu: 0=default/env, -1=--cpu, 1=--gpu */
     double max_chunk, pause_ms;
 } opts;
 
@@ -232,6 +234,8 @@ static void parse(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--vtt")) o->subs = SUBS_VTT;
         else if (!strcmp(a, "--stream")) o->stream = 1;
         else if (!strcmp(a, "--fast")) o->fast = 1;
+        else if (!strcmp(a, "--cpu")) o->gpu = -1;
+        else if (!strcmp(a, "--gpu")) o->gpu = 1;
         else if (!strcmp(a, "--npu")) { if (!v) die("%s wants an encoder: a .mlmodelc or a .qnn", a); o->npu = v; i++; }
         else if (!strcmp(a, "--all")) o->all = 1;
         else if (!strcmp(a, "--qnn")) o->qnn = 1;
@@ -509,6 +513,10 @@ static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     if (!a)
         die("out of memory");
     pk_asr_set_fast_mode(a, o->fast);
+    if (o->gpu < 0)
+        pk_asr_set_gpu(a, 0);
+    else if (o->gpu > 0)
+        pk_asr_set_gpu(a, 2);
     char err[512], here[4608];
     const char *npu = o->npu;
     if (encodes && !npu && !o->qnn && !pk_model_has_encoder(m))
@@ -528,6 +536,17 @@ static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
         snprintf(npu_file, sizeof npu_file, "%s", cache ? cache : "--qnn's graph");
     }
     return a;
+}
+
+static pk_diar *diar_new(const opts *o, const pk_model *dm) {
+    pk_diar *dz = pk_diar_new(dm, o->threads);
+    if (!dz)
+        die("out of memory");
+    if (o->gpu < 0)
+        pk_diar_set_gpu(dz, 0);
+    else if (o->gpu > 0)
+        pk_diar_set_gpu(dz, 2);
+    return dz;
 }
 
 /* A transcription's -1: memory run out, or, in a slim model, which has no
@@ -913,6 +932,41 @@ static void json_str(const char *s) {
  * machine, what the -v line on stderr says. Without -v the document is the
  * same on every machine and every run, so that a transcript compares byte
  * for byte, as check-c compares test.wav's. */
+static const char *gpu_status_str(pk_gpu_status s) {
+    switch (s) {
+    case PK_GPU_ACTIVE:   return "active";
+    case PK_GPU_REJECTED: return "rejected";
+    case PK_GPU_NONE:     return "none";
+    default:              return "off";
+    }
+}
+
+static void json_gpu(sbuf *b, const pk_gpu_info *gi) {
+    sb_printf(b, ", \"gpu\": {\"status\": ");
+    sb_str(b, gpu_status_str(gi->status));
+    if (gi->api[0]) {
+        sb_printf(b, ", \"api\": ");
+        sb_str(b, gi->api);
+    }
+    if (gi->device[0]) {
+        sb_printf(b, ", \"device\": ");
+        sb_str(b, gi->device);
+    }
+    if (gi->driver[0]) {
+        sb_printf(b, ", \"driver\": ");
+        sb_str(b, gi->driver);
+    }
+    if (gi->tier[0]) {
+        sb_printf(b, ", \"tier\": ");
+        sb_str(b, gi->tier);
+    }
+    if (gi->reason[0]) {
+        sb_printf(b, ", \"reason\": ");
+        sb_str(b, gi->reason);
+    }
+    sb_printf(b, "}");
+}
+
 static void json_run(sbuf *b, const pk_asr *a, int top, double audio_s, double asr_s, double diar_s) {
     sb_printf(b, "{\"transcription\": %.3f", asr_s);
     if (diar_s >= 0)
@@ -929,6 +983,9 @@ static void json_run(sbuf *b, const pk_asr *a, int top, double audio_s, double a
             sb_printf(b, ", \"npu\": ");
             sb_str(b, npu_file);
         }
+        pk_gpu_info gi;
+        pk_asr_gpu(a, &gi);
+        json_gpu(b, &gi);
     }
     sb_printf(b, "}");
 }
@@ -1696,9 +1753,7 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
     rows_buf rb = { 0 };
     double diar_s = 0;
     if (dm) {    /* freed before the recognizer runs: 34 MB at -t 4 (x86-64) */
-        pk_diar *dz = pk_diar_new(dm, o->threads);
-        if (!dz)
-            die("out of memory");
+        pk_diar *dz = diar_new(o, dm);
         diar_s = diarize(dz, dm, &x, &f, path, &rb, !o->no_hold);
         pk_diar_free(dz);
         *diar_total += diar_s;
@@ -1803,8 +1858,11 @@ static int transcribe(const opts *o, pk_model *m, const pk_model *dm) {
     } else if (o->json && written)
         putchar('\n');
     char on[sizeof npu_file + 64] = "", who[96] = "";
+    pk_gpu_info gi;
     if (npu_name)
         snprintf(on, sizeof on, ", the encoder on %s (%s)", npu_name, npu_file);
+    else if (pk_asr_gpu(a, &gi))
+        snprintf(on, sizeof on, ", GPU %s (%s, %s)", gi.device, gi.driver, gi.tier);
     if (dm)
         snprintf(who, sizeof who, "; who spoke, %.2f s more (%.1fx)", diar_s, diar_s > 0 ? audio_s / diar_s : 0.0);
     if (o->verbose)
@@ -2084,8 +2142,11 @@ static int bench(const opts *o, pk_model *m) {
 #endif
     printf("model     %s\n", pk_model_name(m));
     printf("backend   %s, %d threads\n", pk_backend(), pk_asr_threads(a));
+    pk_gpu_info gi;
     if (npu_name)
         printf("encoder   %s: %s\n", npu_name, npu_file);
+    else if (pk_asr_gpu(a, &gi))
+        printf("gpu       %s (%s, %s; %s)\n", gi.device, gi.driver, gi.tier, gi.reason);
     if (o->fast)
         printf("mode      fast: the encoder's activations in blocks of 64\n");
     printf("compiler  %s\n", pk_compiler());
@@ -2108,9 +2169,7 @@ static int bench_diar(const opts *o, const pk_model *dm) {
     const int rate = pk_model_rate(dm);
     float *all = whole_audio(o->in, rate, o, &n);
     const pk_audio x = pk_audio_floats(all, n);
-    pk_diar *dz = pk_diar_new(dm, o->threads);
-    if (!dz)
-        die("out of memory");
+    pk_diar *dz = diar_new(o, dm);
     double best = 1e30, took[5];
     rows_buf rb = { 0 };
     for (int rep = 0; rep < 5; rep++) {
@@ -2132,6 +2191,9 @@ static int bench_diar(const opts *o, const pk_model *dm) {
 #endif
     printf("model     %s\n", pk_model_name(dm));
     printf("backend   %s, %d threads\n", pk_backend(), pk_diar_threads(dz));
+    pk_gpu_info gi;
+    if (pk_diar_gpu(dz, &gi))
+        printf("gpu       %s (%s, %s; %s)\n", gi.device, gi.driver, gi.tier, gi.reason);
     printf("compiler  %s\n", pk_compiler());
     printf("audio     %.1f s, %zu rows of %d speakers\n", audio, rb.n, pk_model_speakers(dm));
     printf("best of 5 %.3f s  %.1fx real time\n", best, audio / best);
@@ -2167,9 +2229,7 @@ static int diar_probs(const opts *o, const pk_model *dm) {
     const int rate = pk_model_rate(dm);
     file_audio f;
     const pk_audio x = open_audio(o->in, rate, o, &f, 0);
-    pk_diar *dz = pk_diar_new(dm, o->threads);
-    if (!dz)
-        die("out of memory");
+    pk_diar *dz = diar_new(o, dm);
     row_printer rp = { (size_t)pk_model_speakers(dm), llround(pk_model_frame_seconds(dm) * rate), rate };
     if (o->no_hold)
         hear(dz, &x, &f, o->in, print_rows, &rp);
@@ -2199,9 +2259,7 @@ static int speakers(const opts *o, const pk_model *dm) {
     const size_t n = (size_t)x.n;
     if (!n)
         die("%s: no audio in it", o->in);
-    pk_diar *dz = pk_diar_new(dm, o->threads);
-    if (!dz)
-        die("out of memory");
+    pk_diar *dz = diar_new(o, dm);
     rows_buf rb;
     const double secs = diarize(dz, dm, &x, &f, o->in, &rb, !o->no_hold);
     close_audio(&f);
@@ -2253,16 +2311,25 @@ static int speakers(const opts *o, const pk_model *dm) {
             sb_str(&b, pk_backend());
             sb_printf(&b, ", \"compiler\": ");
             sb_str(&b, pk_compiler());
-            sb_printf(&b, ", \"threads\": %d}", pk_diar_threads(dz));
+            sb_printf(&b, ", \"threads\": %d", pk_diar_threads(dz));
+            pk_gpu_info gi;
+            pk_diar_gpu(dz, &gi);
+            json_gpu(&b, &gi);
+            sb_printf(&b, "}");
         }
         sb_printf(&b, "\n}\n");
         fwrite(b.s, 1, b.n, stdout);
         free(b.s);
     }
-    if (o->verbose)
+    if (o->verbose) {
+        pk_gpu_info gi;
+        char on[320] = "";
+        if (pk_diar_gpu(dz, &gi))
+            snprintf(on, sizeof on, ", GPU %.127s (%.63s, %.63s)", gi.device, gi.driver, gi.tier);
         fprintf(stderr, "pktito-c: %.1f s of audio: %d speakers heard in %.2f s (%.1fx real time), %s, %d "
-                "threads\n", (double)n / rate, heard, secs, secs > 0 ? (double)n / rate / secs : 0.0,
-                pk_backend(), pk_diar_threads(dz));
+                "threads%s\n", (double)n / rate, heard, secs, secs > 0 ? (double)n / rate / secs : 0.0,
+                pk_backend(), pk_diar_threads(dz), on);
+    }
     free(sp.s);
     free(seg);
     free(rb.p);
@@ -2468,6 +2535,14 @@ static int info(pk_model *m) {
     char picks[256];                        /* what the pick timed, where a backend competed */
     if (pk_k_picks(picks, sizeof picks))
         printf("probe     %s\n", picks);
+    pk_gpu_info gi;
+    pk_gpu_describe(&gi);
+    if (gi.status == PK_GPU_ACTIVE)
+        printf("gpu       %s (%s, %s; %s)\n", gi.device, gi.driver, gi.tier, gi.reason);
+    else if (gi.status == PK_GPU_REJECTED)
+        printf("gpu       %s — not used (%s)\n", gi.device, gi.reason);
+    else
+        printf("gpu       none (%s)\n", gi.reason);
     printf("compiler  %s\n", pk_compiler());
     const char *k, *v;
     for (int i = 0; pk_model_meta_at(m, i, &k, &v) == 0; i++) {

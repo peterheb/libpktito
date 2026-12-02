@@ -12,6 +12,7 @@
  * no such check: every byte is a valid one.
  */
 #include "model.h"
+#include "gpu.h"
 #include "kernels.h"
 #include "os.h"
 #include "pkf.h"
@@ -869,6 +870,7 @@ pk_model *pk_model_from_bytes(const void *bytes, size_t n, char *err, size_t err
 void pk_model_free(pk_model *m) {
     if (!m)
         return;
+    pk_gpu_model_release(m);
     free(m->window);
     free(m->rev);
     free(m->mel_lo);

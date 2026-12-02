@@ -46,6 +46,7 @@
  * gives ref's. The rotation, the means and the cache's cut are plain loops
  * here, the same bits on every machine under -ffp-contract=off.
  */
+#include "gpu.h"
 #include "kernels.h"
 #include "mel.h"
 #include "model.h"
@@ -57,6 +58,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -98,6 +100,9 @@ struct pk_diar {
      * narrow side's; `wide` the threads the passes run on; `ran` once a
      * step has. */
     int fast, wide, tune, ran;
+    int                 gpu_mode;
+    int                 gpu_tried;
+    struct pk_gpu_diar *gpu;
     double took[2][TUNE_STEPS / 2 * TUNE_LAYERS];
     uint32_t ntook[2];
     uint32_t S, S16, D, F, H, dk, P, U, f;
@@ -862,6 +867,7 @@ void pk_diar_free(pk_diar *d) {
     if (!d)
         return;
     pk_pool_free(d->pool);
+    pk_gpu_diar_free(d->gpu);
     free(d->tws);
     free(d->mem);
     free(d);
@@ -909,6 +915,7 @@ pk_diar *pk_diar_new(const pk_model *m, int threads) {
     d->wide = d->nth;
     d->fast = threads > 0 ? d->nth : pk_os_cores_but_slowest();
     d->tune = d->fast > 1 && d->fast < d->nth ? TUNE_STEPS : 0;     /* a lone core is not raced (layers) */
+    d->gpu_mode = pk_gpu_default_mode();
     d->tws = calloc((size_t)d->nth, sizeof *d->tws);
     if (!d->tws) {
         pk_diar_free(d);
@@ -998,6 +1005,38 @@ pk_diar *pk_diar_new(const pk_model *m, int threads) {
 
 int pk_diar_threads(const pk_diar *d) { return d->wide; }
 int pk_diar_settled(const pk_diar *d) { return d->tune == 0; }
+
+int pk_diar_set_gpu(pk_diar *d, int mode) {
+    if (!d || mode < 0 || mode > 2) return -1;
+    if (d->gpu_mode != mode) {
+        pk_gpu_diar_free(d->gpu);
+        d->gpu = NULL;
+        d->gpu_tried = 0;
+        d->gpu_mode = mode;
+    }
+    return 0;
+}
+
+int pk_diar_gpu(const pk_diar *d, pk_gpu_info *out) {
+    if (!d) {
+        if (out) pk_gpu_probe(out);
+        return 0;
+    }
+    if (d->gpu_mode == PK_GPU_MODE_OFF) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_OFF;
+            snprintf(out->reason, sizeof out->reason, "disabled (--cpu or PKTITO_GPU=0)");
+        }
+        return 0;
+    }
+    if (d->gpu)
+        return pk_gpu_diar_info(d->gpu, out);
+    pk_gpu_info gi;
+    pk_gpu_probe(&gi);
+    if (out) *out = gi;
+    return 0;
+}
 
 void pk_diar_reset(pk_diar *d) {
     d->got = 0;

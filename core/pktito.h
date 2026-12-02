@@ -456,6 +456,43 @@ const char *pk_compiler(void);
  * loads it as a shared library, whose header may be another's. */
 const char *pk_version(void);
 
+/* ------------------------------------------------------------------ GPU --- */
+
+/* Opportunistic GPU acceleration (Vulkan on Linux and Windows by default;
+ * compiled out on macOS or with VULKAN=0). A lazy, cached ~5 ms probe checks
+ * every physical GPU against the CPU backend and adopts the fastest GPU only
+ * when it beats the CPU by >= 1.35x; missing drivers, headless servers, or
+ * slower GPUs quietly fall back to the CPU. */
+typedef enum {
+    PK_GPU_OFF      = 0,  /* built without GPU support, or disabled (--cpu / PKTITO_GPU=0) */
+    PK_GPU_NONE     = 1,  /* no compatible GPU / Vulkan ICD found */
+    PK_GPU_REJECTED = 2,  /* GPU found, but probe kept CPU (e.g. Pi 5, Core 3 304) */
+    PK_GPU_ACTIVE   = 3   /* GPU selected and active */
+} pk_gpu_status;
+
+typedef struct {
+    pk_gpu_status status;
+    char          api[16];     /* "vulkan", (future: "cuda"), or "" */
+    char          device[128]; /* e.g. "NVIDIA GeForce RTX 5090" */
+    char          driver[64];  /* e.g. "Vulkan 1.4.351 (discrete)" */
+    char          tier[64];    /* e.g. "tier1-w8a16 (coop_matrix)" */
+    char          reason[160]; /* human-readable summary for CLI & GUI About dialogs */
+    double        gpu_gmac;
+    double        cpu_gmac;
+    int           exact;       /* 1 if bit-exact with backend/ref, 0 if W8A16/FP16 */
+} pk_gpu_info;
+
+/* Machine-level GPU probe result (lazy, cached once per process; safe to call
+ * before any model is loaded, e.g. for CLI `info` or GUI About dialogs). */
+void pk_gpu_describe(pk_gpu_info *out);
+
+/* Per-transcriber GPU mode & status query:
+ *   mode: 0 = off (force bit-exact CPU), 1 = auto (default), 2 = force GPU.
+ * pk_asr_gpu returns 1 if this instance runs its encoder on GPU, 0 if on CPU
+ * or an explicit NPU, and fills *out (if non-NULL). */
+int pk_asr_set_gpu(pk_asr *a, int mode);
+int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out);
+
 /* ------------------------------------------------------------------ VAD --- */
 
 /* Silero VAD, as vadito runs it: one stream's state. A new or reset
@@ -676,6 +713,8 @@ pk_diar *pk_diar_new(const pk_model *m, int threads);
 void     pk_diar_free(pk_diar *d);
 int      pk_diar_threads(const pk_diar *d);
 int      pk_diar_settled(const pk_diar *d);
+int      pk_diar_set_gpu(pk_diar *d, int mode);
+int      pk_diar_gpu(const pk_diar *d, pk_gpu_info *out);
 
 /* Rows [row, row + n) of a recording's probabilities, p[n][S], S =
  * pk_model_speakers: p[i S + s] is speaker s's in row row + i. The rows

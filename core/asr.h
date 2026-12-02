@@ -62,6 +62,11 @@ struct pk_asr {
     /* The encoder on Qualcomm's NPU, where the caller asked for it
      * (pk_asr_use_qnn; make QNN=1): npu/qnn.h */
     struct pk_qnn *qnn;
+    /* Opportunistic GPU encoder (gpu/gpu.h): mode 0=off, 1=auto, 2=force;
+     * opened lazily on first encode unless disabled or an NPU is set. */
+    int                gpu_mode;
+    int                gpu_tried;
+    struct pk_gpu_asr *gpu;
     /* A recording's chunks several at once (core/asr.c, run_lanes): at
      * most `lanes`, lane j > 0 a transcriber of its own on this one's
      * model, made the first time a run needs it, lane 0 this one; `drive`

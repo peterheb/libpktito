@@ -5,6 +5,7 @@
  * MB of it at Parakeet 0.6B's widths, most of it the encoder's activations.
  */
 #include "asr.h"
+#include "gpu.h"
 #include "kernels.h"
 #include "mel.h"
 #include "os.h"
@@ -134,6 +135,7 @@ static pk_asr *transcriber(const pk_model *m, int threads) {
     a->wide = a->nth;
     a->fast = threads > 0 ? a->nth : pk_os_fast_cores();
     a->tune = a->fast > 0 && a->fast < a->nth ? PK_TUNE_AT : 0;
+    a->gpu_mode = pk_gpu_default_mode();
     return a;
 }
 
@@ -156,6 +158,47 @@ pk_asr *pk_asr_new(const pk_model *m, int threads) {
 int pk_asr_threads(const pk_asr *a) { return a->wide; }
 
 void pk_asr_set_fast_mode(pk_asr *a, int on) { a->qb64 = on != 0; }
+
+int pk_asr_set_gpu(pk_asr *a, int mode) {
+    if (!a) return -1;
+    if (mode < 0 || mode > 2) return -1;
+    if (a->gpu_mode != mode) {
+        pk_gpu_asr_free(a->gpu);
+        a->gpu = NULL;
+        a->gpu_tried = 0;
+        a->gpu_mode = mode;
+    }
+    return 0;
+}
+
+int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
+    if (!a) {
+        if (out) pk_gpu_probe(out);
+        return 0;
+    }
+    if (a->ane || a->qnn) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_OFF;
+            snprintf(out->reason, sizeof out->reason, "using explicit NPU encoder");
+        }
+        return 0;
+    }
+    if (a->gpu_mode == PK_GPU_MODE_OFF) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_OFF;
+            snprintf(out->reason, sizeof out->reason, "disabled (--cpu or PKTITO_GPU=0)");
+        }
+        return 0;
+    }
+    if (a->gpu)
+        return pk_gpu_asr_info(a->gpu, out);
+    pk_gpu_info gi;
+    pk_gpu_probe(&gi);
+    if (out) *out = gi;
+    return 0;
+}
 
 int pk_asr_use_ane(pk_asr *a, const char *path, char *err, size_t errlen) {
 #ifdef PK_ANE
@@ -275,6 +318,7 @@ void pk_asr_free(pk_asr *a) {
 #ifdef PK_QNN
     pk_qnn_free(a->qnn);
 #endif
+    pk_gpu_asr_free(a->gpu);
     free(a->tws);
     free(a->mem);
     free(a->dh);

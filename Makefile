@@ -148,10 +148,10 @@ ifeq ($(PROFILE),1)
   CFLAGS += -DPK_PROFILE
 endif
 
-INC := -Icore -Ibackend -Inpu
+INC := -Icore -Ibackend -Inpu -Igpu
 LIB_SRC := core/model.c core/os.c core/pool.c core/passes.c core/mel.c core/encoder.c core/diar.c core/speakers.c core/hold.c core/decoder.c \
            core/tokens.c core/asr.c core/transcribe.c core/vad.c core/segment.c core/wav.c core/resample.c core/captions.c core/sentences.c \
-           core/language.c
+           core/language.c gpu/gpu.c
 BACK_OBJ := $(foreach b,$(BACKENDS) ref,backend/$(b)/kernels.o) backend/kernels.o
 LIB_OBJ := $(LIB_SRC:.c=.o) $(BACK_OBJ)
 HAVE := $(foreach b,$(BACKENDS),-DPK_HAVE_$(subst -,_,$(b)))
@@ -198,11 +198,25 @@ npu/qnn.o: npu/qnn.c
 npu/qnn.pic.o: npu/qnn.c
 	$(QNN_CC) $(PIC) -c $< -o $@
 
-# The objects hold the options they were compiled with (-DPK_ANE, -DPK_QNN):
-# build.opts names them, rewritten only when they change, so that a build
-# with others compiles its objects again rather than link the last build's
-# (a plain build after a QNN=1 one: undefined pk_qnn_*)
-BUILD_OPTS := ANE=$(ANE) QNN=$(QNN)
+# Opportunistic Vulkan GPU acceleration (gpu/): on by default on Linux and
+# Windows, off by default on macOS (ANE + SME2) and Android cross-builds.
+# Zero build-time Vulkan SDK dependencies (uses gpu/vk_min.h) and lazy runtime
+# dlopen/LoadLibraryA loading. Override with VULKAN=0 or VULKAN=1.
+IS_ANDROID := $(findstring android,$(shell $(CC) -dumpmachine 2>/dev/null))
+VULKAN ?= $(if $(or $(filter Darwin,$(UNAME_S)),$(IS_ANDROID)),0,1)
+ifeq ($(VULKAN),1)
+  LIB_OBJ += gpu/vk_device.o gpu/vk_parakeet.o gpu/vk_diar.o
+  CFLAGS  += -DPK_VULKAN
+  ifeq ($(filter MINGW% MSYS% UCRT% CLANG% Darwin,$(UNAME_S)),)
+    LDLIBS += -ldl
+  endif
+endif
+
+# The objects hold the options they were compiled with (-DPK_ANE, -DPK_QNN,
+# -DPK_VULKAN): build.opts names them, rewritten only when they change, so
+# that a build with others compiles its objects again rather than link the
+# last build's.
+BUILD_OPTS := ANE=$(ANE) QNN=$(QNN) VULKAN=$(VULKAN)
 build.opts: FORCE
 	@[ "$$(cat $@ 2> /dev/null)" = "$(BUILD_OPTS)" ] || echo "$(BUILD_OPTS)" > $@
 FORCE:
@@ -500,8 +514,8 @@ FUZZ_ONE = ASAN_OPTIONS=detect_leaks=1$${ASAN_OPTIONS:+:$$ASAN_OPTIONS} $(FUZZ_D
 $(FUZZ_DIR):
 	mkdir -p $@
 
-$(FUZZ_DIR)/pkf_bytes: tests/fuzz/pkf_bytes.c $(FUZZ_HDRS) core/model.c core/tokens.c $(FUZZ_REF) | $(FUZZ_DIR)
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ tests/fuzz/pkf_bytes.c core/model.c core/tokens.c $(FUZZ_REF) $(LDLIBS)
+$(FUZZ_DIR)/pkf_bytes: tests/fuzz/pkf_bytes.c $(FUZZ_HDRS) core/model.c core/tokens.c gpu/gpu.c $(FUZZ_REF) | $(FUZZ_DIR)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -Igpu -o $@ tests/fuzz/pkf_bytes.c core/model.c core/tokens.c gpu/gpu.c $(FUZZ_REF) $(LDLIBS)
 
 # wav_bytes includes core/wav.c, to reach its parser without a path
 $(FUZZ_DIR)/wav_bytes: tests/fuzz/wav_bytes.c $(FUZZ_HDRS) core/wav.c core/os.c | $(FUZZ_DIR)
@@ -565,11 +579,14 @@ NDK ?=
 adb:
 	@NDK="$(NDK)" TESTS="$(TESTS)" MODEL="$(MODEL)" BENCH="$(BENCH)" BACKEND="$(BACKEND)" sh tests/adb.sh
 
-.PHONY: FORCE models shared check-c check-sanitize check-math check-ffi fuzz fuzz-corpus fuzz-smoke fuzz-run fuzz-max fuzz-replay remote adb clean benches
+shaders:
+	$(PYTHON) gpu/gen_spv.py
+
+.PHONY: FORCE models shared shaders check-c check-sanitize check-math check-ffi fuzz fuzz-corpus fuzz-smoke fuzz-run fuzz-max fuzz-replay remote adb clean benches
 
 clean:
 	rm -f pktito-c pktito libpktito.a libpktito.so libpktito.dylib libpktito.dll examples/transcribe build.opts
-	rm -f core/*.o core/*.d npu/*.o npu/*.d backend/*.o backend/*.d backend/*/*.o backend/*/*.d tests/*.o tests/*.d $(TESTS) $(PYTESTS) $(BENCHES)
+	rm -f core/*.o core/*.d npu/*.o npu/*.d gpu/*.o gpu/*.d backend/*.o backend/*.d backend/*/*.o backend/*/*.d tests/*.o tests/*.d $(TESTS) $(PYTESTS) $(BENCHES)
 	rm -f tests/*-san tests/pktito-tsan tests/tsan-*.o tests/ane-san.o tests/*.tmp tests/pkfcheck.wav tests/pkfcheck.json
 	rm -rf tests/*.dSYM tests/pathcheck-* build/android-*
 	rm -f $(FUZZ_BINS) $(FUZZ_DIR)/seeds   # not the corpora a campaign grew
