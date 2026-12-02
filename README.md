@@ -33,7 +33,8 @@ Neural Engine and NPUs").
 | what it does | a recording to punctuated, cased text, every token with its time; long recordings cut at their silences; live input transcribed at its pauses; subtitles                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | audio        | WAV: PCM 8/16/24/32, float 32/64, A-law, mu-law, EXTENSIBLE, RF64, streamed from a pipe; AIFF and AIFF-C: PCM 8 to 32 bits either byte order, float 32/64, A-law, mu-law; any channel count; any rate, brought to 16 kHz                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | NPUs         | opt-in, in a build that asks for one: the encoder on Apple's Neural Engine (`make ANE=1`) or a Snapdragon's Hexagon NPU (`make QNN=1`), in fp16, from model files made for it ("The Neural Engine and NPUs")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| dependencies | the C library, libm and pthreads                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| GPUs         | on by default on Linux and Windows (`VULKAN=1`, off on macOS and Android; override with `VULKAN=0/1`): zero-SDK Vulkan compute acceleration for both Parakeet TDT 0.6B and Nemotron-3 Diarization, lazily loaded (`libvulkan.so.1` / `vulkan-1.dll`) with quiet CPU fallback ("Vulkan GPU acceleration")                                                                                                                                                                                                                                                                                                                                                                                                           |
+| dependencies | the C library, libm and pthreads (plus `libdl` on Linux when `VULKAN=1`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | systems      | Linux, macOS, and Windows 10 and later (built with MSYS2's MinGW-w64 gcc)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ## Try it
@@ -431,6 +432,59 @@ know three of the keys QAIRT 2.51 asks it for. They are harmless, and
 stdout is the transcript alone. A run first loads the graph onto the
 NPU, 1.2 s; then test.wav's minute takes 0.52 s (tools/qnn/CLIMB.md,
 2026-11-08).
+
+## Vulkan GPU acceleration
+
+On Linux and Windows, `make` builds opportunistic Vulkan compute acceleration
+into `libpktito` by default (`VULKAN=1`; off by default on macOS, which uses
+SME2 and ANE, and on Android cross-builds; override with `VULKAN=0` or
+`VULKAN=1`). It requires **no Vulkan SDK at build time** (embedded SPIR-V
+shaders in `gpu/shaders_spv.h` and minimal ABI declarations in `gpu/vk_min.h`)
+and **no hard Vulkan runtime dependency** (`dlopen("libvulkan.so.1")` /
+`LoadLibraryA("vulkan-1.dll")` at run time). Missing drivers, headless
+servers, insufficient VRAM, or slower GPUs fall back quietly to the CPU.
+
+On first use, a cached micro-benchmark compares every Vulkan physical device
+against the CPU backend across three compute tiers — Tier 1 FP16 cooperative
+matrices (`VK_KHR_cooperative_matrix`), Tier 2 native `PK_Q8` integer dot
+products (`VK_KHR_shader_integer_dot_product`, half VRAM, zero unpack), and
+Tier 3 universal `f16vec2` fallback (Vulkan 1.2) — preferring Tier 2 unless
+Tier 1 is >1.6× faster. The fastest GPU is adopted automatically only when it
+beats the CPU by ≥1.35× (discrete) or ≥1.75× (unified iGPU), so fast laptop
+CPUs paired with small iGPUs stay on CPU.
+
+Both encoders run end-to-end in a single `vkQueueSubmit` per pass with
+read-only GPU weight caching per `pk_model`:
+
+- **Parakeet TDT 0.6B (`gpu/vk_parakeet.c`):** 2D subsampling, shared
+  sinusoidal positions, and all 24 Conformer layers, with multi-chunk batching
+  (`B <= 4`) and overlapped parallel CPU TDT decoding (`core/asr.c`). Across
+  560 recordings (LibriSpeech 200 v2 + 6-language FLEURS v3), all three tiers
+  match or beat CPU `ref` WER (`1.49%` vs `1.51%` on LS200; `4.37%–4.45%` vs
+  `4.42%` on FLEURS v3). On an RTX 5090 (Win11 vs 16c 9950X): `test.wav`
+  (60 s) drops from `0.131 s` (`457×`) to **`0.054 s` (`1,103×`)**, and 5 min
+  `long300` drops from `0.301 s` (`1,004×`) to **`0.171 s` (`1,766×`)**.
+- **Nemotron-3 Diarization (`gpu/vk_diar.c`):** embed LayerNorm, all 31 RoPE
+  Transformer layers (full FP32 RoPE FlashAttention), projection, 3-frame
+  taps, upsampler, and speaker head; streaming speaker cache, FIFO, and
+  `core/hold.c` stay untouched. On `conv2.wav` (60 s): RTX 5090 **`0.036 s`
+  (`1,650×`, 3.0× faster than 9950X)**, DGX Spark GB10 **`0.059 s`
+  (`1,025×`, 2.3× faster than Grace X925)**, Strix Halo **`0.059 s`
+  (`1,016×`, 1.4× faster)**, Vega 8 **`0.354 s` (`169×`, 1.3× faster)**.
+
+Control and introspection:
+
+```sh
+./pktito-c info                         # shows active or declined GPU, tier, and probe GMAC/s
+./pktito-c --cpu talk.wav               # force bit-exact CPU ref (or PKTITO_GPU=0)
+./pktito-c --gpu talk.wav               # force GPU even when below auto-adopt threshold (or PKTITO_GPU=2)
+```
+
+From C / Rust / Python / Go, `pk_gpu_describe(&info)` reports the machine
+probe for CLI or GUI About dialogs without loading a model, and
+`pk_asr_set_gpu` / `pk_asr_gpu` / `pk_diar_set_gpu` / `pk_diar_gpu` control
+and query each instance. See `gpu/CLIMB.md` for full shader design, accuracy
+tables, and per-board benchmarks across 9 GPUs.
 
 ## Transcribing a recording
 
@@ -1410,6 +1464,10 @@ backend/     the seam (kernels.h, and kernels.c, which picks the backend that
              CLIMB.md beside each tuned backend
 npu/         the encoder on an NPU, in a build that asks for one: Core ML's
              (ane.m, make ANE=1) and QNN's (qnn.c, make QNN=1)
+gpu/         opportunistic Vulkan GPU backend (vk_device.c, vk_parakeet.c,
+             vk_diar.c, shaders/*.comp -> shaders_spv.h, zero-SDK vk_min.h)
+             behind the API-agnostic gpu.h facade; gpu/CLIMB.md records the
+             benchmarks and optimization steps
 tools/       the converter, the float64 reference, the corpora, the
              quantization experiment; ane/, the Core ML encoder's maker and
              checks; ane/ and qnn/, the NPUs' CLIMB.md records; catalog.py,

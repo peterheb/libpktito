@@ -25,6 +25,7 @@ from ctypes import (
     POINTER,
     Structure,
     byref,
+    c_char,
     c_char_p,
     c_double,
     c_float,
@@ -75,6 +76,20 @@ class pk_tok(Structure):
     _fields_ = [("id", c_int32), ("frame", c_int32), ("dur", c_int32)]
 
 
+class pk_gpu_info(Structure):
+    _fields_ = [
+        ("status", c_int),
+        ("api", c_char * 16),
+        ("device", c_char * 128),
+        ("driver", c_char * 64),
+        ("tier", c_char * 64),
+        ("reason", c_char * 160),
+        ("gpu_gmac", c_double),
+        ("cpu_gmac", c_double),
+        ("exact", c_int),
+    ]
+
+
 # A recording as the library reads it, a stretch at a time through `read`;
 # pk_audio_floats makes one over samples in memory, which must outlive it.
 class pk_audio(Structure):
@@ -122,6 +137,11 @@ def load():
         ("pk_asr_use_encoder", c_int, [c_void_p, c_char_p, c_char_p, c_size_t]),
         ("pk_asr_run", c_long, [c_void_p, floats, c_size_t, POINTER(POINTER(pk_tok))]),
         ("pk_asr_free", None, [c_void_p]),
+        ("pk_gpu_describe", None, [POINTER(pk_gpu_info)]),
+        ("pk_asr_set_gpu", c_int, [c_void_p, c_int]),
+        ("pk_asr_gpu", c_int, [c_void_p, POINTER(pk_gpu_info)]),
+        ("pk_diar_set_gpu", c_int, [c_void_p, c_int]),
+        ("pk_diar_gpu", c_int, [c_void_p, POINTER(pk_gpu_info)]),
         (
             "pk_text",
             c_size_t,
