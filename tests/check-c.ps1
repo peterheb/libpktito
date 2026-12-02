@@ -46,9 +46,12 @@ run 'tests\langcheck.exe'
 run 'tests\editioncheck.exe tests\editions.tsv'
 run 'tests\editioncheck.exe tests\editions-rules.tsv'
 run 'tests\chunkcheck.exe'
+$wasGpu = $env:PKTITO_GPU
+$env:PKTITO_GPU = '0'
 run "tests\transcheck.exe `"$Model`" tests\data\test.wav"
 run "tests\growcheck.exe `"$Model`" tests\data\test.wav"
 run "tests\sentcheck.exe `"$Model`" tests\data\test.wav"
+$env:PKTITO_GPU = $wasGpu
 
 cmd /c "pktito-c.exe -m $tiny --json tests\pkfcheck.wav > tests\pkfcheck.json"
 $r = $LASTEXITCODE
@@ -196,8 +199,15 @@ else {
         if (-not $dok) { "conv2.wav: FAIL - --gpu diarizer unstable or turn edges > 0.05 s from ref"; exit 1 }
         "conv2.wav: --gpu diarizer stable 3/3 and turn edges within 0.05 s of ref"
     }
-    # the held run as the recording is heard, against it read whole
+    # the held run as the recording is heard, against it read whole (CPU ref, plus GPU when present)
+    $wasGpu = $env:PKTITO_GPU
+    $env:PKTITO_GPU = '0'
     run "tests\holdcheck.exe `"$Diar`" tests\data\conv2.wav"
+    if ($hasGpu) {
+        $env:PKTITO_GPU = '1'
+        run "tests\holdcheck.exe `"$Diar`" tests\data\conv2.wav"
+    }
+    $env:PKTITO_GPU = $wasGpu
     Remove-Item tests\t.txt
     if (-not $V2 -or -not (Test-Path $V2)) { "conv2.wav: no $V2 - skipped" }
     else {
@@ -232,8 +242,8 @@ else {
         cmd /c "tests\streamcheck.exe tests\data\conv2.wav 48000 $q-48k.wav $q-16k.wav"
         $ok = -not $LASTEXITCODE
         foreach ($w in 'tests\data\conv2.wav', "$q-48k.wav") {
-            if ($ok) { cmd /c "pktito-c.exe --speakers --json -m `"$V2`" -m `"$Diar`" - < $w > $q-a.json"; $ok = -not $LASTEXITCODE }
-            if ($ok) { cmd /c "type $w | pktito-c.exe --speakers --json -m `"$V2`" -m `"$Diar`" - > $q-b.json"; $ok = -not $LASTEXITCODE }
+            if ($ok) { cmd /c "pktito-c.exe --cpu --speakers --json -m `"$V2`" -m `"$Diar`" - < $w > $q-a.json"; $ok = -not $LASTEXITCODE }
+            if ($ok) { cmd /c "type $w | pktito-c.exe --cpu --speakers --json -m `"$V2`" -m `"$Diar`" - > $q-b.json"; $ok = -not $LASTEXITCODE }
             $ok = $ok -and (same "$q-a.json" "$q-b.json")
         }
         Remove-Item "$q-48k.wav", "$q-16k.wav", "$q-a.json", "$q-b.json" -ErrorAction SilentlyContinue
@@ -247,8 +257,8 @@ $s = 'tests\streamcheck'
 foreach ($hz in 8000, 48000) {
     cmd /c "tests\streamcheck.exe tests\data\test.wav $hz $s-in.wav $s-16k.wav"
     $ok = -not $LASTEXITCODE
-    if ($ok) { cmd /c "pktito-c.exe --stream --json -m `"$Model`" $s-in.wav > $s-in.json"; $ok = -not $LASTEXITCODE }
-    if ($ok) { cmd /c "pktito-c.exe --stream --json -m `"$Model`" $s-16k.wav > $s-16k.json"; $ok = -not $LASTEXITCODE }
+    if ($ok) { cmd /c "pktito-c.exe --cpu --stream --json -m `"$Model`" $s-in.wav > $s-in.json"; $ok = -not $LASTEXITCODE }
+    if ($ok) { cmd /c "pktito-c.exe --cpu --stream --json -m `"$Model`" $s-16k.wav > $s-16k.json"; $ok = -not $LASTEXITCODE }
     $ok = $ok -and ((Get-Item "$s-in.json").Length -gt 0) -and (same "$s-in.json" "$s-16k.json")
     if (-not $ok) { "pktito-c --stream: FAIL at $hz Hz - not the lines of the same samples resampled first"; exit 1 }
     "pktito-c --stream: test.wav at $hz Hz, resampled as it streams, as resampled first"
@@ -261,12 +271,17 @@ $p = 'tests\pipecheck'
 cmd /c "tests\streamcheck.exe tests\data\test.wav 48000 $p-48k.wav $p-16k.wav"
 $ok = -not $LASTEXITCODE
 foreach ($w in 'tests\data\test.wav', "$p-48k.wav") {
-    if ($ok) { cmd /c "pktito-c.exe --json -m `"$Model`" - < $w > $p-a.json"; $ok = -not $LASTEXITCODE }
-    if ($ok) { cmd /c "type $w | pktito-c.exe --json -m `"$Model`" - > $p-b.json"; $ok = -not $LASTEXITCODE }
+    if ($ok) { cmd /c "pktito-c.exe --cpu --json -m `"$Model`" - < $w > $p-a.json"; $ok = -not $LASTEXITCODE }
+    if ($ok) { cmd /c "type $w | pktito-c.exe --cpu --json -m `"$Model`" - > $p-b.json"; $ok = -not $LASTEXITCODE }
+    $ok = $ok -and (same "$p-a.json" "$p-b.json")
+}
+if ($ok -and $hasGpu) {
+    cmd /c "pktito-c.exe --json -m `"$Model`" - < tests\data\test.wav > $p-a.json"; $ok = -not $LASTEXITCODE
+    if ($ok) { cmd /c "type tests\data\test.wav | pktito-c.exe --json -m `"$Model`" - > $p-b.json"; $ok = -not $LASTEXITCODE }
     $ok = $ok -and (same "$p-a.json" "$p-b.json")
 }
 if ($ok) {
-    $v = cmd /c "type tests\data\test.wav | pktito-c.exe -v -m `"$Model`" - 2>&1 > NUL"
+    $v = cmd /c "type tests\data\test.wav | pktito-c.exe --cpu -v -m `"$Model`" - 2>&1 > NUL"
     $ok = ($v -join ' ') -match 'transcribed as it is read'
 }
 Remove-Item "$p-48k.wav", "$p-16k.wav", "$p-a.json", "$p-b.json" -ErrorAction SilentlyContinue
@@ -277,8 +292,11 @@ if (-not $ok) { "pktito-c -: FAIL - a pipe's lines are not the file's, or it was
 # ends (examples/transcribe writes the C runtime's CR LF) and less the two
 # times it puts before a chunk's text, then joined: the example writes a
 # chunk a line, the CLI a sentence. -cne, since -ne ignores case.
+$wasGpu = $env:PKTITO_GPU
+$env:PKTITO_GPU = '0'
 $ex = cmd /c "examples\transcribe.exe `"$Model`" tests\data\test.wav" | ForEach-Object { ($_ -split ' ', 3)[2] }
-$cli = cmd /c "pktito-c.exe --no-context --no-retry -m `"$Model`" tests\data\test.wav"
+$cli = cmd /c "pktito-c.exe --cpu --no-context --no-retry -m `"$Model`" tests\data\test.wav"
+$env:PKTITO_GPU = $wasGpu
 if ((($ex -join ' ') -replace ' +', ' ') -cne (($cli -join ' ') -replace ' +', ' ')) { "examples/transcribe: FAIL - not the CLI's transcript"; exit 1 }
 "examples/transcribe: the CLI's transcript without the context and the retry, through the library alone"
 'check-c: all passed'

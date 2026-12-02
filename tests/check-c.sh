@@ -27,9 +27,9 @@ run ./tests/langcheck
 run ./tests/editioncheck tests/editions.tsv
 run ./tests/editioncheck tests/editions-rules.tsv
 run ./tests/chunkcheck
-run ./tests/transcheck "$MODEL" tests/data/test.wav
-run ./tests/growcheck "$MODEL" tests/data/test.wav
-run ./tests/sentcheck "$MODEL" tests/data/test.wav
+run env PKTITO_GPU=0 ./tests/transcheck "$MODEL" tests/data/test.wav
+run env PKTITO_GPU=0 ./tests/growcheck "$MODEL" tests/data/test.wav
+run env PKTITO_GPU=0 ./tests/sentcheck "$MODEL" tests/data/test.wav
 
 ./pktito-c -m $TINY --json tests/pkfcheck.wav > tests/pkfcheck.json \
   && ./pktito-c -m $TINY --srt tests/pkfcheck.wav > /dev/null \
@@ -141,9 +141,13 @@ else
       || { rm -f $gd-*; echo "conv2.wav: FAIL - --gpu diarizer unstable or turn edges > 0.05 s from ref"; exit 1; }
     rm -f $gd-*
   fi
-  # the held run as the recording is heard, against it read whole
-  o=$(./tests/holdcheck $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
+  # the held run as the recording is heard, against it read whole (CPU ref, plus GPU when present)
+  o=$(PKTITO_GPU=0 ./tests/holdcheck $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
   echo "$o" | tail -1
+  if [ "$has_gpu" = 1 ]; then
+    o=$(PKTITO_GPU=1 ./tests/holdcheck $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
+    echo "gpu $(echo "$o" | tail -1)"
+  fi
   f=models/parakeet-tdt-0.6b-v2.pkf
   if [ ! -f $f ]; then echo "conv2.wav: no $f - skipped"
   else
@@ -163,8 +167,8 @@ else
     q=tests/spkpipe
     ./tests/streamcheck tests/data/conv2.wav 48000 $q-48k.wav $q-16k.wav; r=$?
     for w in tests/data/conv2.wav $q-48k.wav; do
-      [ $r = 0 ] && ./pktito-c --speakers --json -m $f -m $d - < $w > $q-a.json \
-        && cat $w | ./pktito-c --speakers --json -m $f -m $d - > $q-b.json && cmp -s $q-a.json $q-b.json; r=$?
+      [ $r = 0 ] && ./pktito-c --cpu --speakers --json -m $f -m $d - < $w > $q-a.json \
+        && cat $w | ./pktito-c --cpu --speakers --json -m $f -m $d - > $q-b.json && cmp -s $q-a.json $q-b.json; r=$?
     done
     rm -f $q-48k.wav $q-16k.wav $q-a.json $q-b.json
     [ $r = 0 ] && echo "conv2.wav: --speakers down a pipe at 16 and 48 kHz, as the file reads" \
@@ -177,8 +181,8 @@ fi
 s=tests/streamcheck
 for hz in 8000 48000; do
   ./tests/streamcheck tests/data/test.wav $hz $s-in.wav $s-16k.wav \
-    && ./pktito-c --stream --json -m "$MODEL" $s-in.wav > $s-in.json && [ -s $s-in.json ] \
-    && ./pktito-c --stream --json -m "$MODEL" $s-16k.wav | cmp -s - $s-in.json \
+    && ./pktito-c --cpu --stream --json -m "$MODEL" $s-in.wav > $s-in.json && [ -s $s-in.json ] \
+    && ./pktito-c --cpu --stream --json -m "$MODEL" $s-16k.wav | cmp -s - $s-in.json \
     && echo "pktito-c --stream: test.wav at $hz Hz, resampled as it streams, as resampled first" \
     || { echo "pktito-c --stream: FAIL at $hz Hz - not the lines of the same samples resampled first"; exit 1; }
 done
@@ -189,16 +193,20 @@ rm -f $s-in.wav $s-16k.wav $s-in.json
 p=tests/pipecheck
 ./tests/streamcheck tests/data/test.wav 48000 $p-48k.wav $p-16k.wav; r=$?
 for w in tests/data/test.wav $p-48k.wav; do
-  [ $r = 0 ] && ./pktito-c --json -m "$MODEL" - < $w > $p-a.json \
-    && cat $w | ./pktito-c --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
+  [ $r = 0 ] && ./pktito-c --cpu --json -m "$MODEL" - < $w > $p-a.json \
+    && cat $w | ./pktito-c --cpu --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
 done
-[ $r = 0 ] && cat tests/data/test.wav | ./pktito-c -v -m "$MODEL" - 2>&1 >/dev/null | grep -q 'transcribed as it is read'; r=$?
+if [ $r = 0 ] && [ "$has_gpu" = 1 ]; then
+  ./pktito-c --json -m "$MODEL" - < tests/data/test.wav > $p-a.json \
+    && cat tests/data/test.wav | ./pktito-c --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
+fi
+[ $r = 0 ] && cat tests/data/test.wav | ./pktito-c --cpu -v -m "$MODEL" - 2>&1 >/dev/null | grep -q 'transcribed as it is read'; r=$?
 rm -f $p-48k.wav $p-16k.wav $p-a.json $p-b.json
 [ $r = 0 ] && echo "pktito-c -: a pipe at 16 and 48 kHz, transcribed as it is read, as the file reads" \
   || { echo "pktito-c -: FAIL - a pipe's lines are not the file's, or it was not transcribed as it was read"; exit 1; }
 # the example writes a chunk a line, the CLI a sentence: the words held in order
-./examples/transcribe "$MODEL" tests/data/test.wav | tr -d '\r' | cut -d' ' -f3- | tr -s '\n' ' ' > tests/example.out
-./pktito-c --no-context --no-retry -m "$MODEL" tests/data/test.wav | tr -s '\n' ' ' | cmp -s - tests/example.out \
+PKTITO_GPU=0 ./examples/transcribe "$MODEL" tests/data/test.wav | tr -d '\r' | cut -d' ' -f3- | tr -s '\n' ' ' > tests/example.out
+./pktito-c --cpu --no-context --no-retry -m "$MODEL" tests/data/test.wav | tr -s '\n' ' ' | cmp -s - tests/example.out \
   && echo "examples/transcribe: the CLI's transcript without the context and the retry, through the library alone" \
   || { echo "examples/transcribe: FAIL - not the CLI's transcript"; exit 1; }
 rm -f tests/example.out

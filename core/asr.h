@@ -67,6 +67,7 @@ struct pk_asr {
     int                gpu_mode;
     int                gpu_tried;
     struct pk_gpu_asr *gpu;
+    pk_gpu_info        gpu_info;
     /* Batched GPU encoder slots (asr.c, gpu_chunks): up to 4 chunks per submit,
      * double-buffered encoder outputs + 4 lightweight decoder workers for
      * overlapped parallel CPU decoding behind the next GPU batch. */
@@ -119,7 +120,8 @@ struct pk_asr {
 };
 
 /* Lazy-open GPU encoder for this transcriber (returns 1 if GPU is active). */
-int pk_asr_ensure_gpu(pk_asr *a);
+int  pk_asr_ensure_gpu(pk_asr *a);
+void pk_asr_drop_gpu(pk_asr *a, const char *reason);
 
 /* The encoder over T0 feature frames in a->feat: a->x holds the output,
  * Te frames, which it returns. */

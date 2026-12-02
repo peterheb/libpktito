@@ -103,6 +103,7 @@ struct pk_diar {
     int                 gpu_mode;
     int                 gpu_tried;
     struct pk_gpu_diar *gpu;
+    pk_gpu_info         gpu_info;
     double took[2][TUNE_STEPS / 2 * TUNE_LAYERS];
     uint32_t ntook[2];
     uint32_t S, S16, D, F, H, dk, P, U, f;
@@ -567,21 +568,38 @@ static int diar_ensure_gpu(pk_diar *d) {
         return 0;
     if (!d->gpu_tried) {
         d->gpu_tried = 1;
-        d->gpu = pk_gpu_diar_open(d->m, d->gpu_mode, NULL);
+        d->gpu = pk_gpu_diar_open(d->m, d->gpu_mode, &d->gpu_info);
     }
     return d->gpu != NULL;
+}
+
+static void diar_drop_gpu(pk_diar *d, const char *reason) {
+    if (!d) return;
+    if (d->gpu) {
+        pk_gpu_diar_info(d->gpu, &d->gpu_info);
+        pk_gpu_diar_free(d->gpu);
+        d->gpu = NULL;
+    }
+    d->gpu_tried = 1;
+    d->gpu_info.status = PK_GPU_REJECTED;
+    snprintf(d->gpu_info.reason, sizeof d->gpu_info.reason, "%s",
+             reason ? reason : "GPU diarizer failed — fell back to CPU");
 }
 
 /* The step's T stacked frames in d->in to each 10 ms frame's speaker
  * probabilities, d->prob[U T][S] */
 static void forward(pk_diar *d, uint32_t T) {
     float *gpu_p = NULL;
-    if (diar_ensure_gpu(d) && pk_gpu_diar_step(d->gpu, d->in, T, d->prob) == 0) {
-        if (!getenv("PKTITO_VK_CHECK"))
-            return;
-        const size_t n = (size_t)d->U * T * d->S;
-        if ((gpu_p = malloc(n * sizeof *gpu_p)))
-            memcpy(gpu_p, d->prob, n * sizeof *gpu_p);
+    if (diar_ensure_gpu(d)) {
+        if (pk_gpu_diar_step(d->gpu, d->in, T, d->prob) == 0) {
+            if (!getenv("PKTITO_VK_CHECK"))
+                return;
+            const size_t n = (size_t)d->U * T * d->S;
+            if ((gpu_p = malloc(n * sizeof *gpu_p)))
+                memcpy(gpu_p, d->prob, n * sizeof *gpu_p);
+        } else {
+            diar_drop_gpu(d, "GPU diarizer step failed — fell back to CPU");
+        }
     }
     const pk_diarw *w = d->w;
     PROF(PK_P_NORM, norm(d, d->x, d->in, T, w->embed_nw, w->embed_nb));
@@ -1047,6 +1065,7 @@ int pk_diar_set_gpu(pk_diar *d, int mode) {
         pk_gpu_diar_free(d->gpu);
         d->gpu = NULL;
         d->gpu_tried = 0;
+        memset(&d->gpu_info, 0, sizeof d->gpu_info);
         d->gpu_mode = mode;
     }
     return 0;
@@ -1067,6 +1086,10 @@ int pk_diar_gpu(const pk_diar *d, pk_gpu_info *out) {
     }
     if (d->gpu)
         return pk_gpu_diar_info(d->gpu, out);
+    if (d->gpu_tried) {
+        if (out) *out = d->gpu_info;
+        return 0;
+    }
     if (out)
         pk_gpu_probe(out);
     return 0;

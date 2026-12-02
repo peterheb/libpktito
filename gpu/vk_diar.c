@@ -262,8 +262,10 @@ static vk_diar_model *upload_diar_model(pk_vk_ctx *c, const pk_model *m, int tie
         plan[i].dst->w_off = (uint32_t)(chunk_sz[cur] / off_div);
         chunk_sz[cur] += sz;
     }
-    chunk_hi[cur] = n_mats;
-    dm->n_wbufs = cur + 1u;
+    if (ok) {
+        chunk_hi[cur] = n_mats;
+        dm->n_wbufs = cur + 1u;
+    }
 
     /* Upload float parameter buffer */
     if (ok) {
@@ -667,10 +669,25 @@ static uint64_t estimate_weight_elems(const pk_model *m) {
 }
 
 pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
-    if (!diar_model_supported(m)) return NULL;
-    /* In AUTO mode, skip synthetic tiny test models (CPU finishes in <0.1 ms). */
-    if (mode == PK_GPU_MODE_AUTO && m->d_model < 256u)
+    if (!diar_model_supported(m)) {
+        if (info_out) {
+            memset(info_out, 0, sizeof *info_out);
+            info_out->status = PK_GPU_REJECTED;
+            snprintf(info_out->reason, sizeof info_out->reason,
+                     "diarizer geometry not supported on GPU — using CPU");
+        }
         return NULL;
+    }
+    /* In AUTO mode, skip synthetic tiny test models (CPU finishes in <0.1 ms). */
+    if (mode == PK_GPU_MODE_AUTO && m->d_model < 256u) {
+        if (info_out) {
+            memset(info_out, 0, sizeof *info_out);
+            info_out->status = PK_GPU_REJECTED;
+            snprintf(info_out->reason, sizeof info_out->reason,
+                     "tiny model runs on CPU");
+        }
+        return NULL;
+    }
 
     pk_gpu_info gi;
     pk_vk_ctx *c = pk_vk_acquire(mode, &gi);
@@ -684,15 +701,33 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
     uint64_t headroom = 128ull * 1024ull * 1024ull;
     uint64_t avail = pk_vk_avail_bytes(c);
     uint64_t cap_vram = (avail / 100ull) * 85ull;
-    if (!c->pinned_tier && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8
-        && we * 2ull + headroom > cap_vram && we + headroom <= cap_vram) {
-        tier = PK_VK_TIER_2_Q8_DOT4X8;
-        snprintf(gi.tier, sizeof gi.tier, "%s", c->exact_t2 ? "tier2-q8 (dot4x8, exact)" : "tier2-q8 (dot4x8)");
-        gi.exact = c->exact_t2;
+    uint64_t need = (tier == PK_VK_TIER_2_Q8_DOT4X8) ? we + headroom : we * 2ull + headroom;
+    if (need > cap_vram) {
+        if (!c->pinned_tier && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8
+            && we + headroom <= cap_vram) {
+            tier = PK_VK_TIER_2_Q8_DOT4X8;
+            snprintf(gi.tier, sizeof gi.tier, "%s", c->exact_t2 ? "tier2-q8 (dot4x8, exact)" : "tier2-q8 (dot4x8)");
+            gi.exact = c->exact_t2;
+        } else {
+            if (info_out) {
+                *info_out = gi;
+                info_out->status = PK_GPU_REJECTED;
+                snprintf(info_out->reason, sizeof info_out->reason,
+                         "insufficient GPU memory — using CPU");
+            }
+            return NULL;
+        }
     }
 
-    if (pk_vk_ensure_model_pipes(c, PK_VK_PIPES_DIAR, tier) != 0)
+    if (pk_vk_ensure_model_pipes(c, PK_VK_PIPES_DIAR, tier) != 0) {
+        if (info_out) {
+            *info_out = gi;
+            info_out->status = PK_GPU_REJECTED;
+            snprintf(info_out->reason, sizeof info_out->reason,
+                     "GPU pipeline compile failed — using CPU");
+        }
         return NULL;
+    }
 
     vk_diar_model *dm = get_diar_model(c, m, tier);
     if (!dm && !c->pinned_tier && tier != PK_VK_TIER_2_Q8_DOT4X8 && c->has_dot4x8) {
@@ -702,7 +737,15 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
         if (pk_vk_ensure_model_pipes(c, PK_VK_PIPES_DIAR, tier) == 0)
             dm = get_diar_model(c, m, tier);
     }
-    if (!dm) return NULL;
+    if (!dm) {
+        if (info_out) {
+            *info_out = gi;
+            info_out->status = PK_GPU_REJECTED;
+            snprintf(info_out->reason, sizeof info_out->reason,
+                     "GPU weight upload failed — using CPU");
+        }
+        return NULL;
+    }
 
     pk_vk_diar *g = calloc(1, sizeof *g);
     if (!g) { put_diar_model(dm); return NULL; }

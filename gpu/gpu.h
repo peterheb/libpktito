@@ -25,7 +25,11 @@ enum {
     PK_GPU_MODE_FORCE = 2
 };
 
-/* Default mode from PKTITO_GPU env var (0=off, 1=auto, 2=force). */
+/* Default mode from PKTITO_GPU env var:
+ *   0|off|false|no|cpu -> PK_GPU_MODE_OFF
+ *   unset|auto         -> PK_GPU_MODE_AUTO
+ *   1|2|on|true|yes|force|vulkan -> PK_GPU_MODE_FORCE
+ * (In the C API pk_asr_set_gpu / pk_diar_set_gpu, 0=off, 1=auto, 2=force.) */
 int pk_gpu_default_mode(void);
 
 /* Drop any cached GPU weights owned by model m (called from pk_model_free). */

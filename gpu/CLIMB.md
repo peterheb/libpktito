@@ -117,7 +117,12 @@ o1a, o1b` registers cut `rel_attn` time by **3.4×–3.6×**:
    - RTX 5090 `test.wav`: `0.063 s (956×) → 0.055 s (1,092×)`
    - RTX 5090 `long300`: `0.261 s (1,161×) → 0.148 s (2,040×)` (Tier 1)
    - DGX Spark GB10 `test.wav`: `0.112 s (B=1) → 0.103 s (584×)`
-   - Compact unified iGPUs (`unified && gpu_gmac < 4000`) stay at `B=1`.
+   - Compact unified iGPUs (`unified && gpu_gmac < 4000`, e.g. Vega 8 840, Iris Xe
+     850, N97 145) saturate their 8–24 EUs/CUs at `B=1`, whereas 40–170 SM/CU GPUs
+     (RTX A4000 7,859, Strix Halo 10,500, GB10 14,000, RTX 5090 47,828) benefit from
+     `B=4`. `gpu_pick_batch` caps length spread at `3×` (`nmin * 3u >= nmax`) as
+     simple padding hygiene so short tail chunks aren't padded into $O(T_{\max}^2)$
+     attention beside a much longer chunk.
 
 ### `2026-12-02` — ARM64 coherency, load-resilient probe & determinism hardening
 

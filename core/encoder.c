@@ -465,6 +465,8 @@ uint32_t pk_encode(pk_asr *a, uint32_t T0) {
         const uint32_t Te = pk_gpu_asr_encode(a->gpu, a->feat, T0, a->x);
         if (Te && !getenv("PKTITO_VK_CHECK"))
             return Te;
+        if (!Te)
+            pk_asr_drop_gpu(a, "GPU encode failed — fell back to CPU");
         if (Te && (gpu_x = malloc((size_t)Te * D * sizeof *gpu_x)))
             memcpy(gpu_x, a->x, (size_t)Te * D * sizeof *gpu_x);
     }

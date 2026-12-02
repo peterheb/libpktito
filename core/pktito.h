@@ -459,10 +459,11 @@ const char *pk_version(void);
 /* ------------------------------------------------------------------ GPU --- */
 
 /* Opportunistic GPU acceleration (Vulkan on Linux and Windows by default;
- * compiled out on macOS or with VULKAN=0). A lazy, cached probe benchmarks
- * every physical GPU against the CPU backend and adopts the fastest GPU only
- * when it beats the CPU by >= 1.35x (discrete) or >= 1.75x (unified); missing
- * drivers, headless servers, or slower GPUs quietly fall back to the CPU. */
+ * compiled out on macOS or with VULKAN=0). A lazy, cached probe adopts
+ * discrete GPUs that beat the CPU by >= 1.35x, verified unified GPUs from
+ * gpu/CLIMB.md (after a quick correctness check), and unlisted unified GPUs
+ * for the diarizer when >= 1.50x; missing drivers, headless servers, or slower
+ * GPUs quietly fall back to the CPU. */
 typedef enum {
     PK_GPU_OFF      = 0,  /* built without GPU support, or disabled (--cpu / PKTITO_GPU=0) */
     PK_GPU_NONE     = 1,  /* no compatible GPU / Vulkan ICD found */

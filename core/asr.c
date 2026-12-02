@@ -164,9 +164,22 @@ int pk_asr_ensure_gpu(pk_asr *a) {
         return 0;
     if (!a->gpu_tried) {
         a->gpu_tried = 1;
-        a->gpu = pk_gpu_asr_open(a->m, a->gpu_mode, NULL);
+        a->gpu = pk_gpu_asr_open(a->m, a->gpu_mode, &a->gpu_info);
     }
     return a->gpu != NULL;
+}
+
+void pk_asr_drop_gpu(pk_asr *a, const char *reason) {
+    if (!a) return;
+    if (a->gpu) {
+        pk_gpu_asr_info(a->gpu, &a->gpu_info);
+        pk_gpu_asr_free(a->gpu);
+        a->gpu = NULL;
+    }
+    a->gpu_tried = 1;
+    a->gpu_info.status = PK_GPU_REJECTED;
+    snprintf(a->gpu_info.reason, sizeof a->gpu_info.reason, "%s",
+             reason ? reason : "GPU encode failed — fell back to CPU");
 }
 
 int pk_asr_set_gpu(pk_asr *a, int mode) {
@@ -176,6 +189,7 @@ int pk_asr_set_gpu(pk_asr *a, int mode) {
         pk_gpu_asr_free(a->gpu);
         a->gpu = NULL;
         a->gpu_tried = 0;
+        memset(&a->gpu_info, 0, sizeof a->gpu_info);
         a->gpu_mode = mode;
     }
     return 0;
@@ -204,6 +218,10 @@ int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
     }
     if (a->gpu)
         return pk_gpu_asr_info(a->gpu, out);
+    if (a->gpu_tried) {
+        if (out) *out = a->gpu_info;
+        return 0;
+    }
     if (out)
         pk_gpu_probe(out);
     return 0;
@@ -814,6 +832,9 @@ static int gpu_mel_batch(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t a
 
 static int gpu_encode_fallback(pk_asr *a, uint32_t B, const uint32_t *T0s,
                                float *const *dst_x, long *Tes) {
+    /* Permanently drop GPU on this transcriber once an encode fails so later
+     * batches stay on CPU and pk_asr_gpu() reflects the fallback cleanly. */
+    pk_asr_drop_gpu(a, "GPU encode failed — fell back to CPU");
     const size_t M = a->m->n_mels, D = a->m->d_model;
     for (uint32_t b = 0; b < B; b++) {
         if (T0s[b] == 0) {
@@ -836,6 +857,8 @@ static int gpu_encode_try(pk_asr *a, uint32_t B, const uint32_t *T0s,
         Tes[0] = 0;
         return 0;
     }
+    if (!a->gpu)
+        return -1;
     const float *feats[PK_GPU_ASR_MAX_BATCH] = { 0 };
     for (uint32_t b = 0; b < B; b++)
         feats[b] = a->gpu_feat[b];

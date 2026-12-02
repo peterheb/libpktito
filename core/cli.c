@@ -1860,15 +1860,18 @@ static int transcribe(const opts *o, pk_model *m, const pk_model *dm) {
     if (o->verbose) {
         char on[sizeof npu_file + 64] = "", who[96] = "";
         pk_gpu_info gi;
+        int on_gpu = 0;
         if (npu_name)
             snprintf(on, sizeof on, ", the encoder on %s (%s)", npu_name, npu_file);
-        else if (pk_asr_gpu(a, &gi))
+        else if (pk_asr_gpu(a, &gi)) {
+            on_gpu = 1;
             snprintf(on, sizeof on, ", GPU %s (%s, %s)", gi.device, gi.driver, gi.tier);
+        }
         if (dm)
             snprintf(who, sizeof who, "; who spoke, %.2f s more (%.1fx)", diar_s, diar_s > 0 ? audio_s / diar_s : 0.0);
         fprintf(stderr, "pktito-c: %.1f s of audio: transcribed in %.2f s with its VAD (%.1fx "
                 "real time)%s, %s, %d threads%s%s\n", audio_s, asr_s, asr_s > 0 ? audio_s / asr_s : 0.0, who,
-                pk_backend(), pk_asr_threads(a), o->fast ? ", fast mode" : "", on);
+                pk_backend(), pk_asr_threads(a), (o->fast && !on_gpu && !npu_name) ? ", fast mode" : "", on);
     }
     pk_asr_free(a);
     return refused ? 1 : 0;
@@ -2144,11 +2147,14 @@ static int bench(const opts *o, pk_model *m) {
     printf("model     %s\n", pk_model_name(m));
     printf("backend   %s, %d threads\n", pk_backend(), pk_asr_threads(a));
     pk_gpu_info gi;
+    int on_gpu = 0;
     if (npu_name)
         printf("encoder   %s: %s\n", npu_name, npu_file);
-    else if (pk_asr_gpu(a, &gi))
+    else if (pk_asr_gpu(a, &gi)) {
+        on_gpu = 1;
         printf("gpu       %s (%s, %s; %s)\n", gi.device, gi.driver, gi.tier, gi.reason);
-    if (o->fast)
+    }
+    if (o->fast && !on_gpu && !npu_name)
         printf("mode      fast: the encoder's activations in blocks of 64\n");
     printf("compiler  %s\n", pk_compiler());
     printf("audio     %.1f s in %zu chunk%s, %ld tokens\n", audio, nc, nc == 1 ? "" : "s", ntok);
