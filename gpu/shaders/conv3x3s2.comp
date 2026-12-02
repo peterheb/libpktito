@@ -1,0 +1,49 @@
+#version 450
+
+/* Parakeet 2D 3x3 stride-2 convolution (conv0: cin=1 -> C, or dw1/dw2: depthwise C -> C).
+ * Exact match to backend/ref pk_k_conv3x3s2.
+ *
+ * Dispatch: ((C + 63) / 64, Fo, To), where Fo = (Fi + 1) / 2, To = (Ti + 1) / 2.
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn     { float In[];     };
+layout(set = 0, binding = 1) readonly  buffer BufParams { float Params[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut    { float Out[];    };
+
+layout(push_constant) uniform PC {
+    uint Ti;
+    uint Fi;
+    uint C;
+    uint w_off;
+    uint b_off;
+    uint flags; /* bit0=depthwise, bit1=relu */
+};
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint f = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    if (c >= C) return;
+
+    uint Fo = (Fi + 1u) >> 1u;
+    bool dw = (flags & 1u) != 0u;
+    uint cin = dw ? C : 1u;
+    uint wbase = w_off + c * 9u;
+
+    precise float acc = 0.0;
+    for (int di = 0; di < 3; di++) {
+        int ti = 2 * int(t) + di - 1;
+        if (ti < 0 || ti >= int(Ti)) continue;
+        for (int dj = 0; dj < 3; dj++) {
+            int fi = 2 * int(f) + dj - 1;
+            if (fi < 0 || fi >= int(Fi)) continue;
+            uint idx = (uint(ti) * Fi + uint(fi)) * cin + (dw ? c : 0u);
+            acc = fma(Params[wbase + uint(3 * di + dj)], In[idx], acc);
+        }
+    }
+
+    float v = acc + Params[b_off + c];
+    if ((flags & 2u) != 0u && v < 0.0) v = 0.0;
+    Out[(t * Fo + f) * C + c] = v;
+}

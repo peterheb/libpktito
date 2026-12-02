@@ -215,7 +215,9 @@ typedef struct {
     void    *pNext;
     uint32_t minSubgroupSize;
     uint32_t maxSubgroupSize;
-    uint8_t  pad0[48];
+    uint32_t maxComputeWorkgroupSubgroups;
+    VkFlags  requiredSubgroupSizeStages;
+    uint8_t  pad0[40];
     VkBool32 integerDotProduct4x8BitPackedSignedAccelerated;
     uint8_t  pad1[140];
 } VkPhysicalDeviceVulkan13Properties;

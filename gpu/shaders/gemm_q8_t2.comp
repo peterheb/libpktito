@@ -139,7 +139,7 @@ void main() {
         for (int j = 0; j < 4; j++) {
             uint c = t0 + ly + uint(j) * 16u;
             if (c >= T) continue;
-            float v = acc[i][j] * sc;
+            precise float v = acc[i][j] * sc;
             if ((flags & 1u) != 0u) v = v + bs;
             if ((flags & 2u) != 0u) v = Out[c * os + r] + v;
             if ((flags & 28u) != 0u) v = act_fn(v);

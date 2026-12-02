@@ -90,8 +90,8 @@ void main() {
         barrier();
     }
 
-    /* Fast path when full 32x32 subtile is in-bounds and no bias/add/act needed */
-    if (flags == 0u && (r0 + sgr * 32u + 32u <= R) && (t0 + sgc * 32u + 32u <= T)) {
+    /* Fast path when full 64x64 tile is in-bounds (workgroup-uniform) and no bias/add/act needed */
+    if (flags == 0u && (r0 + 64u <= R) && (t0 + 64u <= T)) {
         coopMatStore(c00, Out, (t0 + sgc * 32u +  0u) * os + (r0 + sgr * 32u +  0u), os, gl_CooperativeMatrixLayoutColumnMajor);
         coopMatStore(c01, Out, (t0 + sgc * 32u + 16u) * os + (r0 + sgr * 32u +  0u), os, gl_CooperativeMatrixLayoutColumnMajor);
         coopMatStore(c10, Out, (t0 + sgc * 32u +  0u) * os + (r0 + sgr * 32u + 16u), os, gl_CooperativeMatrixLayoutColumnMajor);
@@ -108,7 +108,7 @@ void main() {
         else if (sub == 1) coopMatStore(c01, sEpi, epi, 16u, gl_CooperativeMatrixLayoutColumnMajor);
         else if (sub == 2) coopMatStore(c10, sEpi, epi, 16u, gl_CooperativeMatrixLayoutColumnMajor);
         else               coopMatStore(c11, sEpi, epi, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-        memoryBarrierShared();
+        barrier();
         /* ColumnMajor in sEpi: sEpi[epi + col*16 + row] = Out[(t0+sgc*32+dt+col)*os + (r0+sgr*32+dr+row)] */
         uint lr = lane & 15u;
         uint r  = r0 + sgr * 32u + dr + lr;
@@ -125,6 +125,6 @@ void main() {
                 }
             }
         }
-        memoryBarrierShared();
+        barrier();
     }
 }

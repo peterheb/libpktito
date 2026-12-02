@@ -6,6 +6,7 @@
 /build/
 /models/
 /tests/kcheck
+/tests/vkcheck
 /tests/q8check
 /tests/mathcheck
 /tests/pkfcheck

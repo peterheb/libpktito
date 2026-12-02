@@ -37,8 +37,8 @@ static void vk_unlock(void) {}
 #define PK_VK_ADOPT_RATIO 1.35
 #define PK_VK_MIN_VRAM    (256ull * 1024ull * 1024ull)
 
-/* FP32 -> IEEE-754 binary16 helper for probe / W8A16 inputs (round-to-nearest-even) */
-static uint16_t f32_to_f16(float f) {
+/* FP32 <-> IEEE-754 binary16 helpers (round-to-nearest-even) */
+uint16_t pk_f32_to_f16(float f) {
     uint32_t x;
     memcpy(&x, &f, 4);
     uint32_t sign = (x >> 16) & 0x8000u;
@@ -62,7 +62,7 @@ static uint16_t f32_to_f16(float f) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (r >> 13));
 }
 
-static float f16_to_f32(uint16_t h) {
+float pk_f16_to_f32(uint16_t h) {
     uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
     uint32_t exp  = (h >> 10) & 0x1fu;
     uint32_t mant = h & 0x03ffu;
@@ -439,6 +439,37 @@ void pk_vk_pipe_free(pk_vk_ctx *c, pk_vk_pipe *p) {
     memset(p, 0, sizeof *p);
 }
 
+void pk_vk_write_ds(pk_vk_ctx *c, VkDescriptorSet ds, uint32_t n, const VkBuffer *bufs) {
+    VkDescriptorBufferInfo dbi[16];
+    VkWriteDescriptorSet   wds[16];
+    if (n > 16) return;
+    for (uint32_t i = 0; i < n; i++) {
+        dbi[i] = (VkDescriptorBufferInfo){ bufs[i], 0, VK_WHOLE_SIZE };
+        memset(&wds[i], 0, sizeof wds[i]);
+        wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds[i].dstSet = ds;
+        wds[i].dstBinding = i;
+        wds[i].descriptorCount = 1;
+        wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wds[i].pBufferInfo = &dbi[i];
+    }
+    c->vkUpdateDescriptorSets(c->dev, n, wds, 0, NULL);
+}
+
+int pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen) {
+    pk_lock_take(c->q_lock);
+    c->vkResetFences(c->dev, 1, &fen);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VkResult vr = c->vkQueueSubmit(c->queue, 1, &si, fen);
+    if (vr == VK_SUCCESS)
+        vr = c->vkWaitForFences(c->dev, 1, &fen, VK_TRUE, UINT64_MAX);
+    pk_lock_give(c->q_lock);
+    return vr == VK_SUCCESS ? 0 : -1;
+}
+
 void pk_vk_barrier_compute(pk_vk_ctx *c, VkCommandBuffer cmd) {
     VkMemoryBarrier mb = {
         VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
@@ -447,6 +478,86 @@ void pk_vk_barrier_compute(pk_vk_ctx *c, VkCommandBuffer cmd) {
     };
     c->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+void pk_vk_barrier_xfer_to_compute(pk_vk_ctx *c, VkCommandBuffer cmd) {
+    VkMemoryBarrier mb = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+    };
+    c->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+void pk_vk_barrier_compute_to_xfer(pk_vk_ctx *c, VkCommandBuffer cmd) {
+    VkMemoryBarrier mb = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT
+    };
+    c->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+static void free_pipes_locked(pk_vk_ctx *c) {
+    pk_vk_pipe_free(c, &c->pipes.gemm_t1);
+    pk_vk_pipe_free(c, &c->pipes.gemm_t2);
+    pk_vk_pipe_free(c, &c->pipes.gemm_t3);
+    pk_vk_pipe_free(c, &c->pipes.layernorm);
+    pk_vk_pipe_free(c, &c->pipes.quant_cast);
+    pk_vk_pipe_free(c, &c->pipes.conv3x3s2);
+    pk_vk_pipe_free(c, &c->pipes.conv_glu_dw);
+    pk_vk_pipe_free(c, &c->pipes.pos_emb);
+    pk_vk_pipe_free(c, &c->pipes.rel_attn);
+    pk_vk_pipe_free(c, &c->pipes.rope_attn);
+    pk_vk_pipe_free(c, &c->pipes.diar_ops);
+    c->pipes.ready = 0;
+}
+
+int pk_vk_ensure_pipes(pk_vk_ctx *c) {
+    if (!c || !c->dev) return -1;
+    vk_lock();
+    if (c->pipes.ready) {
+        vk_unlock();
+        return 0;
+    }
+    int ok = 1;
+    if (c->has_coop_f16 && c->has_fp16) {
+        if (pk_vk_pipe_create(c, &c->pipes.gemm_t1, pk_spv_gemm_w8a16_t1, sizeof pk_spv_gemm_w8a16_t1,
+                              4, sizeof(pk_vk_pc_gemm), 32u) != 0)
+            ok = 0;
+    }
+    if (c->has_dot4x8) {
+        if (pk_vk_pipe_create(c, &c->pipes.gemm_t2, pk_spv_gemm_q8_t2, sizeof pk_spv_gemm_q8_t2,
+                              5, sizeof(pk_vk_pc_gemm), 0) != 0)
+            ok = 0;
+    }
+    if (c->has_fp16) {
+        if (pk_vk_pipe_create(c, &c->pipes.gemm_t3, pk_spv_gemm_w8a16_t3, sizeof pk_spv_gemm_w8a16_t3,
+                              4, sizeof(pk_vk_pc_gemm), 0) != 0)
+            ok = 0;
+    }
+    if (ok && pk_vk_pipe_create(c, &c->pipes.layernorm, pk_spv_layernorm, sizeof pk_spv_layernorm,
+                                5, sizeof(pk_vk_pc_ln), 0) != 0) ok = 0;
+    if (ok && pk_vk_pipe_create(c, &c->pipes.quant_cast, pk_spv_quant_cast, sizeof pk_spv_quant_cast,
+                                3, sizeof(pk_vk_pc_qcast), 0) != 0) ok = 0;
+    if (ok && pk_vk_pipe_create(c, &c->pipes.conv3x3s2, pk_spv_conv3x3s2, sizeof pk_spv_conv3x3s2,
+                                3, sizeof(pk_vk_pc_conv2d), 0) != 0) ok = 0;
+    if (ok && pk_vk_pipe_create(c, &c->pipes.conv_glu_dw, pk_spv_conv_glu_dw, sizeof pk_spv_conv_glu_dw,
+                                5, sizeof(pk_vk_pc_gludw), 0) != 0) ok = 0;
+    if (ok && pk_vk_pipe_create(c, &c->pipes.pos_emb, pk_spv_pos_emb, sizeof pk_spv_pos_emb,
+                                2, sizeof(pk_vk_pc_pos), 0) != 0) ok = 0;
+    if (ok && pk_vk_pipe_create(c, &c->pipes.rel_attn, pk_spv_rel_attn, sizeof pk_spv_rel_attn,
+                                6, sizeof(pk_vk_pc_relattn), 0) != 0) ok = 0;
+    if (ok && pk_vk_pipe_create(c, &c->pipes.rope_attn, pk_spv_rope_attn, sizeof pk_spv_rope_attn,
+                                6, sizeof(pk_vk_pc_ropeattn), 0) != 0) ok = 0;
+    if (ok && pk_vk_pipe_create(c, &c->pipes.diar_ops, pk_spv_diar_ops, sizeof pk_spv_diar_ops,
+                                2, sizeof(pk_vk_pc_diarop), 0) != 0) ok = 0;
+    if (ok) c->pipes.ready = 1;
+    else free_pipes_locked(c);
+    vk_unlock();
+    return ok ? 0 : -1;
 }
 
 /* ---------------------------------------------------------- CPU baseline --- */
@@ -526,6 +637,7 @@ static int has_device_ext(pk_vk_ctx *c, VkPhysicalDevice phys, const char *want)
 static void destroy_device_only(pk_vk_ctx *c) {
     if (!c->dev) return;
     if (c->vkDeviceWaitIdle) c->vkDeviceWaitIdle(c->dev);
+    free_pipes_locked(c);
     if (c->xfer_fen)  { c->vkDestroyFence(c->dev, c->xfer_fen, NULL); c->xfer_fen = 0; }
     if (c->xfer_pool) { c->vkDestroyCommandPool(c->dev, c->xfer_pool, NULL); c->xfer_pool = 0; c->xfer_cmd = NULL; }
     c->vkDestroyDevice(c->dev, NULL);
@@ -633,6 +745,7 @@ static int open_physical_device(pk_vk_ctx *c, VkPhysicalDevice phys) {
     int has_fp16 = f12.shaderFloat16 && f11.storageBuffer16BitAccess;
     int has_dot  = has_13 && f13.shaderIntegerDotProduct && p13.integerDotProduct4x8BitPackedSignedAccelerated;
     int has_subg_ctrl = has_13 && f13.subgroupSizeControl && f13.computeFullSubgroups
+                     && (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)
                      && p13.minSubgroupSize <= 32u && p13.maxSubgroupSize >= 32u;
     int has_coop_f16 = 0;
     if (has_coop_ext && fcm.cooperativeMatrix && c->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) {
@@ -753,7 +866,7 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
     if (tier == PK_VK_TIER_1_W8A16) {
         if (!c->has_coop_f16 || !c->has_fp16) return 0.0;
         spv = pk_spv_gemm_w8a16_t1; spv_sz = sizeof pk_spv_gemm_w8a16_t1;
-        nb = 4; req_subg = (c->subg_size != 32u) ? 32u : 0u;
+        nb = 4; req_subg = 32u;
     } else if (tier == PK_VK_TIER_2_Q8_DOT4X8) {
         if (!c->has_dot4x8) return 0.0;
         spv = pk_spv_gemm_q8_t2; spv_sz = sizeof pk_spv_gemm_q8_t2;
@@ -837,7 +950,7 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
             uint32_t p = r / 16u, l = r % 16u, sK4 = sK / 4u;
             for (uint32_t k = 0; k < sK; k++) {
                 int8_t qv = hw[(p * sK4 + k / 4u) * 64u + l * 4u + (k % 4u)];
-                uint16_t fv = f32_to_f16((float)qv * hws[r]);
+                uint16_t fv = pk_f32_to_f16((float)qv * hws[r]);
                 if (tier == PK_VK_TIER_3_W8A16)
                     hw16[k * sR + r] = fv;   /* Tier 3 uses transposed [K][R] */
                 else
@@ -847,7 +960,7 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
         for (uint32_t i = 0; i < sT * sK; i++) {
             st = st * 1664525u + 1013904223u;
             haq[i] = (int8_t)((int)(st >> 24) - 128);
-            ha16[i] = f32_to_f16((float)haq[i] * 0.01f);
+            ha16[i] = pk_f32_to_f16((float)haq[i] * 0.01f);
         }
         for (uint32_t i = 0; i < sT * 2u; i++) { st = st * 1664525u + 1013904223u; had[i] = ((st & 0xffffu) / 65535.0f) * 0.05f; }
 
@@ -907,7 +1020,7 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
                             float acc = 0.0f;
                             for (uint32_t k = 0; k < sK; k++) {
                                 uint16_t wv = (tier == PK_VK_TIER_3_W8A16) ? hw16[k * sR + r] : hw16[r * sK + k];
-                                acc += f16_to_f32(wv) * f16_to_f32(ha16[t * sK + k]);
+                                acc += pk_f16_to_f32(wv) * pk_f16_to_f32(ha16[t * sK + k]);
                             }
                             refv = acc;
                         }

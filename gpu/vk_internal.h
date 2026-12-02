@@ -33,6 +33,33 @@ typedef struct {
     uint32_t              pc_size;
 } pk_vk_pipe;
 
+/* Shared push constant layouts (must match gpu/shaders) */
+typedef struct { uint32_t R, K, T, os, w_off, ws_off, bias_off, flags; } pk_vk_pc_gemm;
+typedef struct { uint32_t T, D, w_off, b_off, mode; float eps; }         pk_vk_pc_ln;
+typedef struct { uint32_t T, N, mode, flags; }                           pk_vk_pc_qcast;
+typedef struct { uint32_t Ti, Fi, C, w_off, b_off, flags; }              pk_vk_pc_conv2d;
+typedef struct { uint32_t T, D, K, dw_off, dwb_off, mode; }              pk_vk_pc_gludw;
+typedef struct { uint32_t T, D, freq_off, unused; }                      pk_vk_pc_pos;
+typedef struct { uint32_t T, D, H, dk, bu_off, bv_off; float scale; }    pk_vk_pc_relattn;
+typedef struct { uint32_t T, D, H, dk; float scale; }                    pk_vk_pc_ropeattn;
+typedef struct { uint32_t A, B, C, mode; }                               pk_vk_pc_diarop;
+
+/* Shared compute pipelines created once per logical device */
+typedef struct {
+    int        ready;
+    pk_vk_pipe gemm_t1;
+    pk_vk_pipe gemm_t2;
+    pk_vk_pipe gemm_t3;
+    pk_vk_pipe layernorm;
+    pk_vk_pipe quant_cast;
+    pk_vk_pipe conv3x3s2;
+    pk_vk_pipe conv_glu_dw;
+    pk_vk_pipe pos_emb;
+    pk_vk_pipe rel_attn;
+    pk_vk_pipe rope_attn;
+    pk_vk_pipe diar_ops;
+} pk_vk_pipes;
+
 typedef struct {
     void *lib;
     PFN_vkGetInstanceProcAddr                             vkGetInstanceProcAddr;
@@ -124,14 +151,16 @@ typedef struct {
     VkCommandBuffer  xfer_cmd;
     VkFence          xfer_fen;
 
+    pk_vk_pipes      pipes;
     pk_gpu_info      info;
 } pk_vk_ctx;
 
 /* Probe & singleton device access */
 void       pk_vk_probe(pk_gpu_info *out);
 pk_vk_ctx *pk_vk_acquire(int mode, pk_gpu_info *info_out);
+int        pk_vk_ensure_pipes(pk_vk_ctx *c);
 
-/* Buffer & pipeline helpers */
+/* Buffer, descriptor, submit & pipeline helpers */
 int  pk_vk_buf_alloc(pk_vk_ctx *c, pk_vk_buf *b, VkDeviceSize size, VkFlags usage, int host_visible);
 void pk_vk_buf_free(pk_vk_ctx *c, pk_vk_buf *b);
 int  pk_vk_buf_upload(pk_vk_ctx *c, pk_vk_buf *dst, const void *src, VkDeviceSize size, VkDeviceSize dst_off);
@@ -141,8 +170,17 @@ int  pk_vk_pipe_create(pk_vk_ctx *c, pk_vk_pipe *p, const uint32_t *spv, size_t 
                        uint32_t n_bindings, uint32_t pc_size, uint32_t req_subg);
 void pk_vk_pipe_free(pk_vk_ctx *c, pk_vk_pipe *p);
 
-/* Barrier helper inside a recorded command buffer */
+void pk_vk_write_ds(pk_vk_ctx *c, VkDescriptorSet ds, uint32_t n, const VkBuffer *bufs);
+int  pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen);
+
+/* Barrier helpers inside a recorded command buffer */
 void pk_vk_barrier_compute(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_xfer_to_compute(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_compute_to_xfer(pk_vk_ctx *c, VkCommandBuffer cmd);
+
+/* Exact IEEE-754 binary16 round-to-nearest-even conversion */
+uint16_t pk_f32_to_f16(float x);
+float    pk_f16_to_f32(uint16_t h);
 
 /* Model cache cleanup */
 void pk_vk_model_release(const pk_model *m);

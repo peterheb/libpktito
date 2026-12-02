@@ -290,7 +290,7 @@ models/%.pkf:
 MODEL ?= models/parakeet-tdt-0.6b-v2.pkf
 TINY  := tests/data/tiny.pkf
 TINY_DIAR := tests/data/tiny-diar.pkf
-TESTS := tests/kcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
+TESTS := tests/kcheck tests/vkcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
          tests/chunkcheck tests/pathcheck tests/transcheck tests/growcheck tests/holdcheck tests/sentcheck tests/streamcheck \
          tests/editioncheck
 BENCHES := tests/q8bench tests/gemmbench tests/spinbench
@@ -299,6 +299,8 @@ BENCHES := tests/q8bench tests/gemmbench tests/spinbench
 # for bit, in one binary.
 tests/kcheck: tests/kcheck.c $(LIB_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/kcheck.c $(LIB_OBJ) $(LDLIBS)
+tests/vkcheck: tests/vkcheck.c $(LIB_OBJ)
+	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/vkcheck.c $(LIB_OBJ) $(LDLIBS)
 # q8check the int8 product of each at its edges, every operand at a guard page
 tests/q8check: tests/q8check.c $(BACK_OBJ) core/os.o
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/q8check.c $(BACK_OBJ) core/os.o $(LDLIBS)

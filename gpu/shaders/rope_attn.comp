@@ -1,0 +1,124 @@
+#version 450
+
+/* Nemotron-3 Diarization RoPE self-attention (fused RoPE + online-softmax FlashAttention).
+ *
+ * Applies NeMo's rotate_half RoPE on the fly to Q and K, computes full FP32
+ * scores dot(rot(Q[i,h]), rot(K[j,h])) / sqrt(dk), online softmax, and P*V.
+ * Zero T*T VRAM allocation; works for any T >= 1 and dk <= 128 divisible by 16.
+ * Dispatch: (H, (T + 15) / 16, 1).
+ */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufQ    { float Q[];    };
+layout(set = 0, binding = 1) readonly  buffer BufK    { float K[];    };
+layout(set = 0, binding = 2) readonly  buffer BufV    { float V[];    };
+layout(set = 0, binding = 3) readonly  buffer BufCosR { float CosR[]; }; /* [T][dk/2] */
+layout(set = 0, binding = 4) readonly  buffer BufSinR { float SinR[]; }; /* [T][dk/2] */
+layout(set = 0, binding = 5) writeonly buffer BufOut  { float Out[];  };
+
+layout(push_constant) uniform PC {
+    uint  T;
+    uint  D;
+    uint  H;
+    uint  dk;
+    float scale;
+};
+
+shared float sQ[16][132];
+shared float sTile[32][132];
+shared float sS[16][16];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint h  = gl_WorkGroupID.x;
+    uint i0 = gl_WorkGroupID.y * 16u;
+    uint i  = i0 + ly;
+    uint nd = dk >> 4u;
+    uint h2 = dk >> 1u;
+    uint ho = h * dk;
+
+    /* Load Q[i0..i0+15, h] with RoPE rotation */
+    uint qi = min(i, T - 1u);
+    uint qo = qi * D + ho;
+    uint qr = qi * h2;
+    for (uint k = lx; k < h2; k += 16u) {
+        float a = Q[qo + k];
+        float b = Q[qo + k + h2];
+        float c = CosR[qr + k];
+        float s = SinR[qr + k];
+        sQ[ly][k]      = a * c - b * s;
+        sQ[ly][k + h2] = b * c + a * s;
+    }
+    barrier();
+
+    float m_run = -3.402823466e38;
+    float l_run = 0.0;
+    float o_acc[8];
+    for (uint u = 0u; u < 8u; u++) o_acc[u] = 0.0;
+
+    for (uint j0 = 0u; j0 < T; j0 += 16u) {
+        uint nk = min(16u, T - j0);
+        uint j  = min(j0 + ly, T - 1u);
+        uint ko = j * D + ho;
+        uint kr = j * h2;
+
+        /* Load K with RoPE into sTile[0..15] and V into sTile[16..31] */
+        for (uint k = lx; k < h2; k += 16u) {
+            float a = K[ko + k];
+            float b = K[ko + k + h2];
+            float c = CosR[kr + k];
+            float s = SinR[kr + k];
+            sTile[ly][k]      = a * c - b * s;
+            sTile[ly][k + h2] = b * c + a * s;
+        }
+        for (uint u = 0u; u < nd; u++) {
+            uint d = lx + u * 16u;
+            sTile[16u + ly][d] = V[ko + d];
+        }
+        barrier();
+
+        precise float dot_qk = 0.0;
+        for (uint d = 0u; d < dk; d++) {
+            dot_qk = fma(sQ[ly][d], sTile[lx][d], dot_qk);
+        }
+        float score = (lx < nk) ? dot_qk * scale : -3.402823466e38;
+        sS[ly][lx] = score;
+        barrier();
+
+        float m_tile = -3.402823466e38;
+        for (uint k = 0u; k < nk; k++) {
+            m_tile = max(m_tile, sS[ly][k]);
+        }
+        float m_new = max(m_run, m_tile);
+        float alpha = (j0 > 0u) ? exp(m_run - m_new) : 0.0;
+        float p_self = (lx < nk) ? exp(score - m_new) : 0.0;
+        barrier();
+
+        sS[ly][lx] = p_self;
+        barrier();
+
+        float l_tile = 0.0;
+        for (uint u = 0u; u < nd; u++) o_acc[u] *= alpha;
+        for (uint k = 0u; k < nk; k++) {
+            float p = sS[ly][k];
+            l_tile += p;
+            for (uint u = 0u; u < nd; u++) {
+                uint d = lx + u * 16u;
+                o_acc[u] = fma(p, sTile[16u + k][d], o_acc[u]);
+            }
+        }
+        l_run = l_run * alpha + l_tile;
+        m_run = m_new;
+        barrier();
+    }
+
+    if (i < T) {
+        float inv_l = 1.0 / l_run;
+        uint oo = i * D + ho;
+        for (uint u = 0u; u < nd; u++) {
+            uint d = lx + u * 16u;
+            Out[oo + d] = o_acc[u] * inv_l;
+        }
+    }
+}

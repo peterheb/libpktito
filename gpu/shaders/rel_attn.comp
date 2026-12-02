@@ -1,0 +1,144 @@
+#version 450
+
+/* Parakeet Transformer-XL relative self-attention (fused online-softmax FlashAttention).
+ *
+ *   score(h, i, j) = ( dot(Q[i,h] + bias_u[h], K[j,h])
+ *                    + dot(Q[i,h] + bias_v[h], P[T-1-i+j, h]) ) / sqrt(dk)
+ *   O[i, h, d]     = sum_j softmax_j(score(h, i, j)) * V[j, h, d]
+ *
+ * Zero T*T VRAM allocation; works for any T >= 1 and dk <= 128 divisible by 16.
+ * Dispatch: (H, (T + 15) / 16, 1).
+ */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufQ      { float Q[];      };
+layout(set = 0, binding = 1) readonly  buffer BufK      { float K[];      };
+layout(set = 0, binding = 2) readonly  buffer BufV      { float V[];      };
+layout(set = 0, binding = 3) readonly  buffer BufP      { float P[];      };
+layout(set = 0, binding = 4) readonly  buffer BufParams { float Params[]; };
+layout(set = 0, binding = 5) writeonly buffer BufOut    { float Out[];    };
+
+layout(push_constant) uniform PC {
+    uint  T;
+    uint  D;
+    uint  H;
+    uint  dk;
+    uint  bu_off;
+    uint  bv_off;
+    float scale;
+};
+
+shared float sQ[16][132];
+shared float sTile[32][132];
+shared float sBu[128];
+shared float sBv[128];
+shared float sS[16][16];
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x; /* 0..15 */
+    uint ly  = gl_LocalInvocationID.y; /* 0..15 (query within 16-query block) */
+    uint tid = ly * 16u + lx;
+    uint h   = gl_WorkGroupID.x;
+    uint i0  = gl_WorkGroupID.y * 16u;
+    uint i   = i0 + ly;
+    uint nd  = dk >> 4u; /* 1..8 */
+    uint ho  = h * dk;
+
+    if (tid < dk) {
+        sBu[tid] = Params[bu_off + ho + tid];
+        sBv[tid] = Params[bv_off + ho + tid];
+    }
+
+    uint qi = min(i, T - 1u);
+    for (uint u = 0u; u < nd; u++) {
+        uint d = lx + u * 16u;
+        sQ[ly][d] = Q[qi * D + ho + d];
+    }
+    barrier();
+
+    float m_run = -3.402823466e38;
+    float l_run = 0.0;
+    float o_acc[8];
+    for (uint u = 0u; u < 8u; u++) o_acc[u] = 0.0;
+
+    int p_max = int(2u * T) - 2;
+
+    for (uint j0 = 0u; j0 < T; j0 += 16u) {
+        uint nk = min(16u, T - j0);
+
+        /* Load 31 contiguous rows of P needed by queries [i0..i0+15] x keys [j0..j0+15] */
+        int p_base = int(T) - 1 - int(i0 + 15u) + int(j0);
+        for (uint r = ly; r < 31u; r += 16u) {
+            uint pr = uint(clamp(p_base + int(r), 0, p_max));
+            uint po = pr * D + ho;
+            for (uint u = 0u; u < nd; u++) {
+                uint d = lx + u * 16u;
+                sTile[r][d] = P[po + d];
+            }
+        }
+        barrier();
+
+        /* Compute (Q[i] + bias_v) . P[T-1-i+j] */
+        uint pr_idx = 15u - ly + lx;
+        precise float dot_qp = 0.0;
+        for (uint d = 0u; d < dk; d++) {
+            dot_qp = fma(sQ[ly][d] + sBv[d], sTile[pr_idx][d], dot_qp);
+        }
+        barrier();
+
+        /* Load K[j0..j0+15] into sTile[0..15] and V[j0..j0+15] into sTile[16..31] */
+        uint j  = min(j0 + ly, T - 1u);
+        uint ko = j * D + ho;
+        for (uint u = 0u; u < nd; u++) {
+            uint d = lx + u * 16u;
+            sTile[ly][d]       = K[ko + d];
+            sTile[16u + ly][d] = V[ko + d];
+        }
+        barrier();
+
+        /* Compute (Q[i] + bias_u) . K[j] + dot_qp */
+        precise float dot_qk = 0.0;
+        for (uint d = 0u; d < dk; d++) {
+            dot_qk = fma(sQ[ly][d] + sBu[d], sTile[lx][d], dot_qk);
+        }
+        float score = (lx < nk) ? (dot_qk + dot_qp) * scale : -3.402823466e38;
+        sS[ly][lx] = score;
+        barrier();
+
+        /* Online softmax update */
+        float m_tile = -3.402823466e38;
+        for (uint k = 0u; k < nk; k++) {
+            m_tile = max(m_tile, sS[ly][k]);
+        }
+        float m_new = max(m_run, m_tile);
+        float alpha = (j0 > 0u) ? exp(m_run - m_new) : 0.0;
+        float p_self = (lx < nk) ? exp(score - m_new) : 0.0;
+        barrier();
+
+        sS[ly][lx] = p_self;
+        barrier();
+
+        float l_tile = 0.0;
+        for (uint u = 0u; u < nd; u++) o_acc[u] *= alpha;
+        for (uint k = 0u; k < nk; k++) {
+            float p = sS[ly][k];
+            l_tile += p;
+            for (uint u = 0u; u < nd; u++) {
+                uint d = lx + u * 16u;
+                o_acc[u] = fma(p, sTile[16u + k][d], o_acc[u]);
+            }
+        }
+        l_run = l_run * alpha + l_tile;
+        m_run = m_new;
+        barrier();
+    }
+
+    if (i < T) {
+        float inv_l = 1.0 / l_run;
+        uint oo = i * D + ho;
+        for (uint u = 0u; u < nd; u++) {
+            uint d = lx + u * 16u;
+            Out[oo + d] = o_acc[u] * inv_l;
+        }
+    }
+}
