@@ -14,12 +14,12 @@ target machine.
 | `FIFTY90` (`9950x`)       | Win11 / Ryzen 9 9950X (16c Zen 5)      | GPU1 **NVIDIA RTX 5090** (32 GiB) + GPU0 AMD 2-CU iGPU | 1.4.351 / 1.4.315     | 61 / 74 ms | Both (`16x16x32` NV / `16x16x16` AMD)               | Both                       | Discrete VRAM (39.1 GB/s PCIe 5) / Unified |
 | `evo1`                    | Ubuntu / Ryzen AI MAX+ 395 (16c Zen 5) | AMD Radeon 8060S Strix Halo (Mesa 25.2.8 RADV)         | 1.4                   | 32 ms      | Yes (`16x16x16` i8 & f16, wave32)                   | Yes                        | Unified (83 GiB `DVCoh`)                   |
 | `DGX Spark`               | Ubuntu arm64 / 20c Grace               | NVIDIA GB10 Blackwell (580.178)                        | 1.4.3                 | 372 ms     | Yes (`16x16x32` i8, `16x16x16` f16)                 | Yes                        | Unified `HOST_CACHED`                      |
-| `razer17.local`           | Win11 / Core i7-12800H (14c ADL)       | GPU0 NVIDIA RTX 3060 Laptop (6 GiB) + GPU1 Iris Xe     | 1.4.341 / **1.2.201** | 40 / 24 ms | GPU0: Yes (`16x16x32` i8, `16x16x16` f16)           | GPU0: Yes / GPU1: No (1.2) | Discrete VRAM (12.6 GB/s PCIe 4) / Unified |
+| `razer17`                 | Win11 / Core i7-12800H (14c ADL)       | GPU0 NVIDIA RTX 3060 Laptop (6 GiB) + GPU1 Iris Xe     | 1.4.341 / **1.2.201** | 40 / 24 ms | GPU0: Yes (`16x16x32` i8, `16x16x16` f16)           | GPU0: Yes / GPU1: No (1.2) | Discrete VRAM (12.6 GB/s PCIe 4) / Unified |
 | `vivobook`                | Win11 / Ryzen AI 9 365 (10c Zen 5/5c)  | AMD Radeon 880M 12-CU RDNA 3.5 (Adrenalin)             | 1.3.302               | 289 ms     | Yes (`16x16x16` i8 & f16, wave32)                   | Yes                        | Unified `HOST_CACHED`                      |
 | `surface8`                | Win11 / Core i7-1185G7 (4c/8t TGL)     | Intel Iris Xe 96 EU (Intel Win)                        | 1.4.323               | 22 ms      | No                                                  | Yes (DP4A)                 | Unified `HOST_CACHED`                      |
 | `storage1` (`i9-12900HK`) | Ubuntu / Core i9-12900HK (14c ADL)     | Intel Iris Xe 96 EU (Mesa 26.0.8 ANV)                  | 1.4.3                 | 36 ms      | No                                                  | Yes (DP4A)                 | Unified `HOST_CACHED`                      |
 | `hopper0`                 | Ubuntu / Ryzen 7 PRO 4750G (8c Zen 2)  | AMD Renoir Vega 8 GCN5 (Mesa 26.0.8 RADV\*)            | 1.4.335               | 25 ms      | No                                                  | No (FP16 only)             | Unified                                    |
-| `x2elite.local`           | Win11 ARM / Snapdragon X2 Elite        | Qualcomm Adreno X2-85 (QCOM 32.0.146)                  | 1.4.2                 | 283 ms     | Yes (`64x64x32` i8, `64x64x16` f16)                 | Yes                        | Unified `HOST_CACHED`                      |
+| `x2elite`                 | Win11 ARM / Snapdragon X2 Elite        | Qualcomm Adreno X2-85 (QCOM 32.0.146)                  | 1.4.2                 | 283 ms     | Yes (`64x64x32` i8, `64x64x16` f16)                 | Yes                        | Unified `HOST_CACHED`                      |
 | `desktop-9bulfme`         | Win11 / Core 3 304 (1P+4E WCL)         | Intel Graphics 2-Xe (Intel Win 32.0.101.9033)          | 1.4.356               | 36 ms      | No                                                  | Yes (DP4A)                 | Unified `HOST_CACHED`                      |
 | `nucboxg5`                | Win11 / Intel N97 (4E ADL-N)           | Intel UHD Graphics 24 EU (Intel Win 31.0.101.3417)     | 1.3.224               | 70 ms      | No                                                  | Yes (DP4A)                 | Unified `HOST_CACHED`                      |
 | `pi16gb`                  | Debian arm64 / 4× Cortex-A76           | VideoCore VII `V3D 7.1` (Mesa 26.2.7\*)                | 1.3.3                 | 49 ms      | No                                                  | Yes (`v8dot`)              | Uncached CMA                               |
@@ -82,17 +82,17 @@ Using 32-bit LDS stores in Tier 1 should unlock **>11 TMAC/s (22+ TOPS)** of
 WMMA on Strix Halo RADV; meanwhile Tier 2 `dot4x8` already hits **10.07 TMAC/s**
 bit-exact there.
 
-\*\* `razer17.local`'s CPU was thermally/power-throttled to `2.4 GHz` post-boot
+\*\* `razer17`'s CPU was thermally/power-throttled to `2.4 GHz` post-boot
 (`98 / 91 GMAC/s` at 14t, `93 / 85` at 6t); even compared against an unthrottled
 Alder Lake H-series CPU (`~450 GMAC/s`), the RTX 3060 Laptop GPU is **~8× faster
 bit-exact** and **~12×–14× faster on Tensor Cores**.
 
 ### Discrete VRAM & PCIe staging overhead
 
-| machine / GPU                                 | 1.5 MB upload (H2D) | 1.5 MB download (D2H) | 16 MB sustained H2D | 30 s chunk PCIe cost |
-| --------------------------------------------- | ------------------- | --------------------- | ------------------- | -------------------- |
-| **`FIFTY90` (`RTX 5090`, PCIe 5.0 x16)**      | **`0.095 ms`**      | **`0.098 ms`**        | **`39.06 GB/s`**    | **`0.19 ms`**        |
-| **`razer17.local` (`RTX 3060`, PCIe 4.0 x8)** | **`0.167 ms`**      | **`0.163 ms`**        | **`12.56 GB/s`**    | **`0.33 ms`**        |
+| machine / GPU                            | 1.5 MB upload (H2D) | 1.5 MB download (D2H) | 16 MB sustained H2D | 30 s chunk PCIe cost |
+| ---------------------------------------- | ------------------- | --------------------- | ------------------- | -------------------- |
+| **`FIFTY90` (`RTX 5090`, PCIe 5.0 x16)** | **`0.095 ms`**      | **`0.098 ms`**        | **`39.06 GB/s`**    | **`0.19 ms`**        |
+| **`razer17` (`RTX 3060`, PCIe 4.0 x8)**  | **`0.167 ms`**      | **`0.163 ms`**        | **`12.56 GB/s`**    | **`0.33 ms`**        |
 
 Once model weights (~600 MB) are uploaded to `DEVICE_LOCAL` VRAM at model load
 time (~15–50 ms once), per-chunk PCIe I/O is under `0.35 ms` (< 0.5% overhead).
@@ -147,7 +147,7 @@ time (~15–50 ms once), per-chunk PCIe I/O is under `0.35 ms` (< 0.5% overhead)
      `0.61×–0.69×`).
    - **Pi 5 (`V3D 7.1`):** GPU (`27–37 GMAC/s`) is 5.4×–7.4× slower than CPU
      and lacks HW FMA.
-   - **`razer17.local`:** Exposes GPU0 RTX 3060 (Vulkan `1.4.341`) alongside
+   - **`razer17`:** Exposes GPU0 RTX 3060 (Vulkan `1.4.341`) alongside
      GPU1 Intel Iris Xe stuck on OEM Vulkan `1.2.201`. Checking `apiVersion`
      per device before chaining Vulkan 1.3 structs and benchmarking every GPU
      cleanly handles every multi-GPU machine.

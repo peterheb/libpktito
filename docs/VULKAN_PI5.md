@@ -1,6 +1,6 @@
 # Vulkan on the Raspberry Pi 5 (VideoCore VII)
 
-Investigation of whether Vulkan compute on the Raspberry Pi 5 (`phebert@pi16gb`,
+Investigation of whether Vulkan compute on the Raspberry Pi 5 (`pi16gb`,
 BCM2712, VideoCore VII / V3D 7.1.10.2) can accelerate Parakeet TDT 0.6B or
 Nemotron 3 Diarization (`nemo-3-diar`), and whether lazy/opportunistic Vulkan
 loading is viable in C11. Measured on 2026-11-30 on a fresh `vulkan` branch from
@@ -30,7 +30,7 @@ loading is viable in C11. Measured on 2026-11-30 on a fresh `vulkan` branch from
 
 ## Machine and software measured
 
-| item       | measured on `phebert@pi16gb`                                                                  |
+| item       | measured on `pi16gb`                                                                          |
 | ---------- | --------------------------------------------------------------------------------------------- |
 | board      | Raspberry Pi 5 Model B Rev 1.1, 16 GB LPDDR4X-4267 (17.07 GB/s shared bus), NVMe root         |
 | CPU        | 4x Cortex-A76 @ 2400 MHz (`asimddp`, 256 KB L1d, 2 MB L2, 2 MB L3)                            |

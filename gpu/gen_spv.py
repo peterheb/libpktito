@@ -75,9 +75,7 @@ def compile_remote(host, path, env):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--remote", help="SSH host with glslangValidator (e.g. phebert@pi16gb)"
-    )
+    ap.add_argument("--remote", help="SSH host with glslangValidator (e.g. user@board)")
     ap.add_argument("--out", default="gpu/shaders_spv.h")
     ap.add_argument(
         "--check",
