@@ -562,14 +562,49 @@ static void layers(pk_diar *d, uint32_t T) {
     pk_pool_set_active(d->pool, d->tune == TUNE_STEPS - 2 ? d->fast : d->wide);
 }
 
+static int diar_ensure_gpu(pk_diar *d) {
+    if (!d || d->gpu_mode == PK_GPU_MODE_OFF)
+        return 0;
+    if (!d->gpu_tried) {
+        d->gpu_tried = 1;
+        d->gpu = pk_gpu_diar_open(d->m, d->gpu_mode, NULL);
+    }
+    return d->gpu != NULL;
+}
+
 /* The step's T stacked frames in d->in to each 10 ms frame's speaker
  * probabilities, d->prob[U T][S] */
 static void forward(pk_diar *d, uint32_t T) {
+    float *gpu_p = NULL;
+    if (diar_ensure_gpu(d) && pk_gpu_diar_step(d->gpu, d->in, T, d->prob) == 0) {
+        if (!getenv("PKTITO_VK_CHECK"))
+            return;
+        const size_t n = (size_t)d->U * T * d->S;
+        if ((gpu_p = malloc(n * sizeof *gpu_p)))
+            memcpy(gpu_p, d->prob, n * sizeof *gpu_p);
+    }
     const pk_diarw *w = d->w;
     PROF(PK_P_NORM, norm(d, d->x, d->in, T, w->embed_nw, w->embed_nb));
     layers(d, T);
     PROF(PK_P_QUANT, normq(d, d->x, T, w->final_nw, w->final_nb));
     PROF(PK_P_HEAD, head(d, T));
+    if (gpu_p) {
+        const size_t n = (size_t)d->U * T * d->S;
+        double mae = 0.0, maxd = 0.0;
+        size_t flips = 0, bad = 0;
+        for (size_t i = 0; i < n; i++) {
+            const double u = gpu_p[i], v = d->prob[i];
+            if (!isfinite(u)) bad++;
+            const double diff = fabs(u - v);
+            mae += diff;
+            if (diff > maxd) maxd = diff;
+            if ((u > 0.5) != (v > 0.5)) flips++;
+        }
+        fprintf(stderr, "vk diar check: T=%u (%zu probs), MAE %.5f, max |diff| %.4f, flips %zu/%zu (%.2f%%), %zu not finite\n",
+                T, n, mae / (double)n, maxd, flips, n, 100.0 * (double)flips / (double)n, bad);
+        memcpy(d->prob, gpu_p, n * sizeof *gpu_p);
+        free(gpu_p);
+    }
 }
 
 /* -------------------------------------------------------------- the cut --- */
@@ -1004,7 +1039,7 @@ pk_diar *pk_diar_new(const pk_model *m, int threads) {
 }
 
 int pk_diar_threads(const pk_diar *d) { return d->wide; }
-int pk_diar_settled(const pk_diar *d) { return d->tune == 0; }
+int pk_diar_settled(const pk_diar *d) { return d->tune == 0 || d->gpu != NULL; }
 
 int pk_diar_set_gpu(pk_diar *d, int mode) {
     if (!d || mode < 0 || mode > 2) return -1;
