@@ -457,9 +457,11 @@ per-model so a GPU is only used where it wins on speed for the model it runs:
 
 - **Discrete GPUs:** adopted for both models when GPU beats CPU by ≥1.35×.
 - **Unified iGPUs:** adopted for the diarizer when GPU beats CPU by ≥1.50×,
-  and for Parakeet when ≥2.85× (so strong unified chips like GB10 accelerate
-  both, while chips where a fast CPU beats the iGPU on Parakeet — such as
-  Strix Halo — stay on CPU for Parakeet and accelerate the diarizer).
+  and for Parakeet only on unified GPUs measured and verified to beat their
+  host CPU in `gpu/CLIMB.md` (currently NVIDIA GB10, with the probe acting as
+  a ≥1.00× sanity floor). Unlisted unified chips where a fast CPU beats or
+  ties the iGPU on Parakeet — such as Strix Halo and Vega 8 — stay on CPU for
+  Parakeet and accelerate the diarizer (pass `--gpu` to force).
 
 Both encoders run end-to-end in a single `vkQueueSubmit` per pass with
 read-only GPU weight caching per `pk_model`:

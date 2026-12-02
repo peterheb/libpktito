@@ -1178,9 +1178,9 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
             double best = 1e30;
             int reps = 1;
             double p_start = pk_os_now();
-            /* Run >= 4 rounds and >= 20 ms so cold-clocked GPUs (GB10, Iris Xe GuC,
-             * AMD RDNA P-states) reach steady boost clocks; very slow GPUs (>50 ms) exit early. */
-            for (int r = 0; r < 16; r++) {
+            /* Run >= 6 rounds and >= 45 ms so cold-clocked GPUs (GB10, Iris Xe GuC,
+             * AMD RDNA GFXOFF/P-states) reach steady boost clocks; very slow GPUs (>50 ms) exit early. */
+            for (int r = 0; r < 24; r++) {
                 pk_lock_take(c->q_lock);
                 c->vkResetCommandBuffer(c->xfer_cmd, 0);
                 VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
@@ -1212,7 +1212,7 @@ static double probe_tier(pk_vk_ctx *c, int tier, int *exact_out) {
                 } else {
                     if (dt < best) best = dt;
                     if (r >= 2 && dt > 0.050) break;
-                    if (r >= 4 && (pk_os_now() - p_start) >= 0.020) break;
+                    if (r >= 6 && (pk_os_now() - p_start) >= 0.045) break;
                 }
             }
             if (best < 1e20 && best > 1e-9)
@@ -1264,6 +1264,33 @@ static int env_want_dev(void) {
     char *end = NULL;
     long v = strtol(e, &end, 10);
     return (end && end != e && *end == 0 && v >= 0 && v < 16) ? (int)v : -1;
+}
+
+/* Unified-memory GPUs measured offline and verified to beat their host CPU on
+ * Parakeet TDT 0.6B (see gpu/CLIMB.md). Unlisted unified iGPUs stay on CPU for
+ * Parakeet by default (and still auto-adopt the smaller diarizer at >= 1.50x),
+ * because a GEMM ratio alone cannot separate overlapping unified distributions
+ * (Strix Halo 1.8-2.7x loses at 0.87x; Vega 8 1.9-2.8x ties at 1.04x; GB10
+ * 2.7-3.8x wins at 1.12x on 1 min and 2.81x on 87 min). Pass --gpu / PKTITO_GPU=1
+ * to force Parakeet on any unlisted GPU. */
+typedef struct {
+    uint32_t    vendor_id;
+    const char *name_sub;
+    const char *climb_ref;
+} pk_vk_unified_asr_dev;
+
+static const pk_vk_unified_asr_dev k_unified_asr_devs[] = {
+    { 0x10deu, "GB10", "gpu/CLIMB.md: DGX Spark GB10 (1.12x 1m, 2.81x 87m)" },
+    { 0x10deu, "N1X",  "gpu/CLIMB.md: RTX Spark N1X (3.23x 1m)" },
+};
+
+static int unified_asr_verified(uint32_t vendor_id, const char *device_name) {
+    for (size_t i = 0; i < sizeof k_unified_asr_devs / sizeof k_unified_asr_devs[0]; i++) {
+        if (k_unified_asr_devs[i].vendor_id == vendor_id
+            && strstr(device_name, k_unified_asr_devs[i].name_sub) != NULL)
+            return 1;
+    }
+    return 0;
 }
 
 static void run_probe_locked(void) {
@@ -1343,13 +1370,14 @@ static void run_probe_locked(void) {
     int want_dev  = env_want_dev();
     int want_tier = env_want_tier();
 
-    double best_gmac = 0.0;
-    int    best_idx  = -1;
-    int    best_tier = PK_VK_TIER_NONE;
-    int    best_exact = 0;
-    int    best_unified = 0;
-    char   best_name[128] = "";
-    char   best_drv[64]   = "";
+    double   best_gmac = 0.0;
+    int      best_idx  = -1;
+    int      best_tier = PK_VK_TIER_NONE;
+    int      best_exact = 0;
+    int      best_unified = 0;
+    uint32_t best_vendor = 0;
+    char     best_name[128] = "";
+    char     best_drv[64]   = "";
 
     for (uint32_t i = 0; i < nd; i++) {
         if (want_dev >= 0 && (int)i != want_dev) continue;
@@ -1388,6 +1416,7 @@ static void run_probe_locked(void) {
             best_tier = pick_t;
             best_exact = pick_ex;
             best_unified = g_ctx.is_unified;
+            best_vendor = p10.vendorID;
             snprintf(best_name, sizeof best_name, "%.127s", p10.deviceName);
             snprintf(best_drv, sizeof best_drv, "Vulkan %u.%u.%u (%s)",
                      VK_API_VERSION_MAJOR(p10.apiVersion),
@@ -1423,14 +1452,17 @@ static void run_probe_locked(void) {
     info->exact    = best_exact;
 
     double ratio = cpu_gmac > 0.0 ? best_gmac / cpu_gmac : 0.0;
-    double adopt_diar = best_unified ? PK_VK_ADOPT_RATIO_UNIFIED_DIAR : PK_VK_ADOPT_RATIO_DISCRETE;
-    double adopt_asr  = best_unified ? PK_VK_ADOPT_RATIO_UNIFIED_ASR  : PK_VK_ADOPT_RATIO_DISCRETE;
-    if ((ratio >= adopt_diar || want_tier != 0) && (g_ctx.dev || open_physical_device(&g_ctx, pds[best_idx]) == 0)) {
+    int unified_asr_ok = best_unified ? unified_asr_verified(best_vendor, best_name) : 1;
+    double adopt_floor = !best_unified ? PK_VK_ADOPT_RATIO_DISCRETE
+                       : (unified_asr_ok ? PK_VK_ADOPT_RATIO_VERIFIED_FLOOR
+                                         : PK_VK_ADOPT_RATIO_UNIFIED_DIAR);
+    if ((ratio >= adopt_floor || want_tier != 0) && (g_ctx.dev || open_physical_device(&g_ctx, pds[best_idx]) == 0)) {
         g_ctx.tier = best_tier;
         g_ctx.exact_t2 = best_exact;
         g_ctx.pinned_tier = want_tier;
+        g_ctx.unified_asr_ok = unified_asr_ok;
         info->status = PK_GPU_ACTIVE;
-        if (ratio >= adopt_asr || want_tier != 0)
+        if (!best_unified || unified_asr_ok || want_tier != 0)
             snprintf(info->reason, sizeof info->reason,
                      "GPU %.0f vs CPU %.0f GMAC/s (%.1fx)", best_gmac, cpu_gmac, ratio);
         else
@@ -1439,10 +1471,11 @@ static void run_probe_locked(void) {
                      best_gmac, cpu_gmac, ratio);
     } else {
         destroy_device_only(&g_ctx);
+        g_ctx.unified_asr_ok = 0;
         info->status = PK_GPU_REJECTED;
         snprintf(info->reason, sizeof info->reason,
                  "GPU %.0f vs CPU %.0f GMAC/s (%.2fx < %.2fx — using CPU)",
-                 best_gmac, cpu_gmac, ratio, adopt_diar);
+                 best_gmac, cpu_gmac, ratio, adopt_floor);
     }
 }
 

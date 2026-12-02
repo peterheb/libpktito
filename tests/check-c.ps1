@@ -126,14 +126,16 @@ foreach ($v in @(@('v2', $V2), @('v3', $V3))) {
     Remove-Item tests\t.json
 }
 $g = 'tests\gpucheck'
+$info = cmd /c "pktito-c.exe info -m `"$Model`" 2> NUL"
+$hasGpu = [bool](($info | Where-Object { $_ -match '^gpu ' -and $_ -notmatch '^gpu\s+none' }))
+$defN = if ($hasGpu) { 10 } else { 3 }
 cmd /c "pktito-c.exe --cpu -m `"$Model`" tests\data\test.wav > $g-cpu.txt"
 $gok = -not $LASTEXITCODE
-foreach ($i in 1, 2, 3) {
-    if ($gok) { cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > $g-def$i.json"; $gok = -not $LASTEXITCODE }
-}
-if ($gok) {
-    $gok = [bool](Select-String -Path "$g-def1.json" -Pattern '"text":' -Quiet) `
-        -and (same "$g-def1.json" "$g-def2.json") -and (same "$g-def1.json" "$g-def3.json")
+if ($gok) { cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > $g-def1.json"; $gok = -not $LASTEXITCODE }
+if ($gok) { $gok = [bool](Select-String -Path "$g-def1.json" -Pattern '"text":' -Quiet) }
+for ($i = 2; $gok -and $i -le $defN; $i++) {
+    cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > $g-defi.json"
+    $gok = (-not $LASTEXITCODE) -and (same "$g-def1.json" "$g-defi.json")
 }
 if ($gok) {
     cmd /c "pktito-c.exe -m `"$Model`" tests\data\test.wav > $g-def.txt"
@@ -143,9 +145,7 @@ if ($gok) {
     $gok = ($wdiff -le 8)
 }
 if (-not $gok) { Remove-Item "$g-*" -ErrorAction SilentlyContinue; 'test.wav: FAIL - default transcript unstable or diverged from CPU'; exit 1 }
-"test.wav: default (auto GPU/CPU) stable 3/3 and within CPU ref ($wdiff word diffs)"
-$info = cmd /c "pktito-c.exe info -m `"$Model`" 2> NUL"
-$hasGpu = [bool](($info | Where-Object { $_ -match '^gpu ' -and $_ -notmatch '^gpu\s+none' }))
+"test.wav: default (auto GPU/CPU) stable $defN/$defN and within CPU ref ($wdiff word diffs)"
 if ($hasGpu) {
     $gok = $true
     foreach ($i in 1, 2, 3) {

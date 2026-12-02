@@ -72,12 +72,17 @@ Windows, ~15 ms CPPC boost warmup) and ~20 ms GPU boost warmup:
   GB10 (3.0–3.7× probe, **2.35×** wall speedup), Strix Halo (1.9–2.7× probe,
   **1.39×** speedup), and Vega 8 (2.2–2.7× probe, **1.29×** speedup), while
   declining Radeon 880M and Intel Iris Xe (0.37–0.63× probe).
-- **Unified iGPUs — Parakeet (`PK_VK_ADOPT_RATIO_UNIFIED_ASR = 2.85`):**
-  Parakeet's 0.6–1.2 GB weights share UMA bandwidth and TDP with CPU mel/decode.
-  This adopts GB10 (3.0–3.7× probe, **1.12×** on `test.wav`, **2.8×** on 87 min
-  `long.wav`) while keeping Strix Halo (1.9–2.7× probe; **0.87–0.89×**, loses to
-  16c Zen 5 AVX-512 on both 1 min and 5 min) and Vega 8 (2.2–2.7× probe; 1.04×
-  warm tie, slower cold) on CPU for Parakeet and on GPU for the diarizer.
+- **Unified iGPUs — Parakeet (`k_unified_asr_devs` in `gpu/vk_device.c` + `1.00×` sanity floor):**
+  Parakeet's 0.6–1.2 GB weights share UMA bandwidth and package TDP with CPU
+  mel/decode, and single-GEMM probe ratios overlap across unified chips
+  (Strix Halo 1.8–2.7× loses at **0.87–0.89×**; Vega 8 1.9–2.8× ties at 1.04×;
+  GB10 2.7–3.8× wins at **1.12×** on `test.wav` and **2.81×** on 87 min
+  `long.wav`). Unified Parakeet auto-adoption is therefore driven by a short
+  verified-device table pointing to this file (currently **NVIDIA GB10**),
+  with the runtime probe acting as a correctness + `≥1.00×` floor so the same
+  machine never flips between GPU and CPU across runs. Unlisted unified chips
+  keep Parakeet on CPU and accelerate the diarizer (`--gpu` forces Parakeet
+  on any Vulkan GPU).
 
 ---
 
@@ -156,17 +161,18 @@ o1a, o1b` registers cut `rel_attn` time by **3.4×–3.6×**:
 
 ---
 
-## Shader Verification (`tests/vkcheck`, 10/10 GPUs)
+## Shader Verification (`tests/vkcheck`, 11/11 GPUs)
 
 Every compute shader (including uneven `B=3` batching `T = {37, 19, 7}` for
 `conv_glu_dw` and `rel_attn`, NaN/Inf/edge quantization blocks, and `R=16`
-diarizer `head_out` GEMM) passed against `backend/ref` on 10 live GPUs:
+diarizer `head_out` GEMM) passed against `backend/ref` on 11 live GPUs:
 
 | GPU                                      | OS / Driver                       | Tiers      | `vkcheck` |
 | ---------------------------------------- | --------------------------------- | ---------- | --------- |
 | NVIDIA GeForce RTX 5090                  | Win11 / Vulkan 1.4.351 (discrete) | T1, T2, T3 | 80/80 ok  |
 | NVIDIA RTX A4000                         | Linux / Vulkan 1.4.312 (discrete) | T1, T2, T3 | 80/80 ok  |
 | NVIDIA GB10 (DGX Spark)                  | Linux / Vulkan 1.4.312 (unified)  | T1, T2, T3 | 80/80 ok  |
+| NVIDIA RTX Spark N1X (6144-core)         | Win11 ARM64 / Vulkan 1.4.351      | T1, T2, T3 | 80/80 ok  |
 | AMD Radeon Graphics (Strix Halo GFX1151) | Linux / Vulkan 1.4.318 (unified)  | T1, T2, T3 | 80/80 ok  |
 | AMD Radeon 880M                          | Win11 / Vulkan 1.3.302 (unified)  | T1, T2, T3 | 80/80 ok  |
 | AMD Radeon Graphics (Vega 8 RENOIR)      | Linux / Vulkan 1.4.335 (unified)  | T3         | 64/64 ok  |
@@ -222,29 +228,31 @@ Encoder cosine similarity vs CPU `ref` on `test.wav`: mean `0.99988–0.99990`, 
 
 ### Parakeet TDT 0.6B (`parakeet-tdt-0.6b-v2`, Best of 5 unless noted)
 
-| Board                      | Host CPU               | Tier / Auto Policy          | Clip                | CPU Time (×RT)     | Vulkan GPU Time (×RT)              | GPU vs CPU             |
-| -------------------------- | ---------------------- | --------------------------- | ------------------- | ------------------ | ---------------------------------- | ---------------------- |
-| **RTX 5090** (Win11)       | 16c 9950X AVX-512 VNNI | T1 / auto (`B=4`)           | `test.wav` (60 s)   | 0.131 s (457×)     | **0.055 s (1,092×)** (T2: 0.054 s) | **2.38×**              |
-| **RTX 5090** (Win11)       | 16c 9950X AVX-512 VNNI | T1 / auto (`B=4`)           | `long300` (302.5 s) | 0.301 s (1,004×)   | **0.148 s (2,040×)** (T2: 0.171 s) | **2.03×**              |
-| **RTX A4000** (Linux)      | 8c Ryzen 7 5700X AVX2  | T1 / auto (`B=4`)           | `test.wav` (60 s)   | 0.541 s (111×)     | **0.119 s (505×)** (T2: 0.157 s)   | **4.55×**              |
-| **RTX A4000** (Linux)      | 8c Ryzen 7 5700X AVX2  | T1 / auto (`B=4`)           | `long300` (302.5 s) | 0.739 s (409×)     | **0.524 s (577×)** (T2: 0.596 s)   | **1.41×**              |
-| **DGX Spark GB10** (Linux) | 20c Grace SVE+I8MM     | T1 / auto (`B=4`)           | `test.wav` (60 s)   | 0.115 s (520×)     | **0.103 s (584×)** (T2: 0.110 s)   | **1.12×**              |
-| **DGX Spark GB10** (Linux) | 20c Grace SVE+I8MM     | T1 / auto (`B=4`, cold CLI) | `long.wav` (87 min) | 24.2 s (215×)      | **8.62 s (605×)** (T2: 9.47 s)     | **2.81×**              |
-| **Strix Halo** (Linux)     | 16c Zen 5 AVX-512 VNNI | T2 / auto → CPU (ASR)       | `test.wav` (60 s)   | **0.102 s (587×)** | 0.115 s (`--gpu`, 520×)            | 0.89× (declined → CPU) |
-| **Strix Halo** (Linux)     | 16c Zen 5 AVX-512 VNNI | T2 / auto → CPU (ASR)       | `test5m` (300 s)    | **0.442 s (679×)** | 0.507 s (`--gpu`, 592×)            | 0.87× (declined → CPU) |
-| **Vega 8** (Linux)         | 8c Zen 2 AVX2          | T3 / auto → CPU (ASR)       | `test.wav` (60 s)   | 0.829 s (72.3×)    | 0.800 s (`--gpu`, 75.0×)           | 1.04× (declined → CPU) |
-| **Intel N97** (Win11)      | 4c Alder Lake-N VNNI   | T2 / auto → CPU             | `test.wav` (60 s)   | 4.158 s (14.4×)    | 3.757 s (`--gpu`, 16.0×)           | 1.11× (declined → CPU) |
-| **Radeon 880M** (Win11)    | 10c Zen 5 AVX-512 VNNI | T2 / auto → CPU             | `test.wav` (60 s)   | **0.350 s (171×)** | 0.542 s (`--gpu`, 111×)            | 0.65× (declined → CPU) |
-| **Iris Xe** (Linux)        | 14c i9-12900HK VNNI    | T2 / auto → CPU             | `test.wav` (60 s)   | **0.25 s (240×)**  | slower (`--gpu`)                   | 0.37× probe → CPU      |
+| Board                           | Host CPU               | Tier / Auto Policy          | Clip                | CPU Time (×RT)     | Vulkan GPU Time (×RT)              | GPU vs CPU             |
+| ------------------------------- | ---------------------- | --------------------------- | ------------------- | ------------------ | ---------------------------------- | ---------------------- |
+| **RTX 5090** (Win11)            | 16c 9950X AVX-512 VNNI | T1 / auto (`B=4`)           | `test.wav` (60 s)   | 0.131 s (457×)     | **0.055 s (1,092×)** (T2: 0.054 s) | **2.38×**              |
+| **RTX 5090** (Win11)            | 16c 9950X AVX-512 VNNI | T1 / auto (`B=4`)           | `long300` (302.5 s) | 0.301 s (1,004×)   | **0.148 s (2,040×)** (T2: 0.171 s) | **2.03×**              |
+| **RTX A4000** (Linux)           | 8c Ryzen 7 5700X AVX2  | T1 / auto (`B=4`)           | `test.wav` (60 s)   | 0.541 s (111×)     | **0.119 s (505×)** (T2: 0.157 s)   | **4.55×**              |
+| **RTX A4000** (Linux)           | 8c Ryzen 7 5700X AVX2  | T1 / auto (`B=4`)           | `long300` (302.5 s) | 0.739 s (409×)     | **0.524 s (577×)** (T2: 0.596 s)   | **1.41×**              |
+| **DGX Spark GB10** (Linux)      | 20c Grace SVE+I8MM     | T1 / auto (`B=4`)           | `test.wav` (60 s)   | 0.115 s (520×)     | **0.103 s (584×)** (T2: 0.110 s)   | **1.12×**              |
+| **DGX Spark GB10** (Linux)      | 20c Grace SVE+I8MM     | T1 / auto (`B=4`, cold CLI) | `long.wav` (87 min) | 24.2 s (215×)      | **8.62 s (605×)** (T2: 9.47 s)     | **2.81×**              |
+| **RTX Spark N1X** (Win11 ARM64) | 20c Grace SVE+I8MM     | T1 / auto (`B=4`)           | `test.wav` (60 s)   | 0.333 s (180×)     | **0.103 s (585×)**                 | **3.23×**              |
+| **Strix Halo** (Linux)          | 16c Zen 5 AVX-512 VNNI | T2 / auto → CPU (ASR)       | `test.wav` (60 s)   | **0.102 s (587×)** | 0.115 s (`--gpu`, 520×)            | 0.89× (declined → CPU) |
+| **Strix Halo** (Linux)          | 16c Zen 5 AVX-512 VNNI | T2 / auto → CPU (ASR)       | `test5m` (300 s)    | **0.442 s (679×)** | 0.507 s (`--gpu`, 592×)            | 0.87× (declined → CPU) |
+| **Vega 8** (Linux)              | 8c Zen 2 AVX2          | T3 / auto → CPU (ASR)       | `test.wav` (60 s)   | 0.829 s (72.3×)    | 0.800 s (`--gpu`, 75.0×)           | 1.04× (declined → CPU) |
+| **Intel N97** (Win11)           | 4c Alder Lake-N VNNI   | T2 / auto → CPU             | `test.wav` (60 s)   | 4.158 s (14.4×)    | 3.757 s (`--gpu`, 16.0×)           | 1.11× (declined → CPU) |
+| **Radeon 880M** (Win11)         | 10c Zen 5 AVX-512 VNNI | T2 / auto → CPU             | `test.wav` (60 s)   | **0.350 s (171×)** | 0.542 s (`--gpu`, 111×)            | 0.65× (declined → CPU) |
+| **Iris Xe** (Linux)             | 14c i9-12900HK VNNI    | T2 / auto → CPU             | `test.wav` (60 s)   | **0.25 s (240×)**  | slower (`--gpu`)                   | 0.37× probe → CPU      |
 
 ### Nemotron-3 Diarization (`nemotron-3-diarization.pkf`, Best of 5)
 
-| Board                      | Host CPU               | Tier / Auto Policy | Clip                | CPU Time (×RT) | Vulkan GPU Time (×RT)                       | GPU vs CPU     |
-| -------------------------- | ---------------------- | ------------------ | ------------------- | -------------- | ------------------------------------------- | -------------- |
-| **RTX 5090** (Win11)       | 16c 9950X AVX-512 VNNI | T1 / T2 / auto     | `conv2.wav` (60 s)  | 0.107 s (563×) | **0.040 s (1,493×)** / **0.036 s (1,650×)** | **2.68–2.97×** |
-| **RTX 5090** (Win11)       | 16c 9950X AVX-512 VNNI | T1 / T2 / auto     | `long300` (302.5 s) | 0.560 s (540×) | **0.187 s (1,621×)** / **0.183 s (1,657×)** | **3.00–3.06×** |
-| **RTX A4000** (Linux)      | 8c Ryzen 7 5700X AVX2  | T1 / T2 / auto     | `conv2.wav` (60 s)  | 0.331 s (181×) | **0.071 s (844×)** / **0.073 s (821×)**     | **4.66×**      |
-| **RTX A4000** (Linux)      | 8c Ryzen 7 5700X AVX2  | T2 / auto          | `long300` (302.5 s) | 1.832 s (165×) | **0.427 s (708×)**                          | **4.29×**      |
-| **DGX Spark GB10** (Linux) | 20c Grace X925 SVE     | T1 / T2 / auto     | `conv2.wav` (60 s)  | 0.137 s (437×) | **0.059 s (1,016–1,025×)**                  | **2.35×**      |
-| **Strix Halo** (Linux)     | 16c Zen 5 AVX-512 VNNI | T2 / auto          | `conv2.wav` (60 s)  | 0.082 s (732×) | **0.059 s (1,016×)**                        | **1.39×**      |
-| **Vega 8** (Linux)         | 8c Zen 2 AVX2          | T3 / auto          | `conv2.wav` (60 s)  | 0.455 s (132×) | **0.354 s (169×)**                          | **1.29×**      |
+| Board                           | Host CPU               | Tier / Auto Policy | Clip                | CPU Time (×RT) | Vulkan GPU Time (×RT)                       | GPU vs CPU     |
+| ------------------------------- | ---------------------- | ------------------ | ------------------- | -------------- | ------------------------------------------- | -------------- |
+| **RTX 5090** (Win11)            | 16c 9950X AVX-512 VNNI | T1 / T2 / auto     | `conv2.wav` (60 s)  | 0.107 s (563×) | **0.040 s (1,493×)** / **0.036 s (1,650×)** | **2.68–2.97×** |
+| **RTX 5090** (Win11)            | 16c 9950X AVX-512 VNNI | T1 / T2 / auto     | `long300` (302.5 s) | 0.560 s (540×) | **0.187 s (1,621×)** / **0.183 s (1,657×)** | **3.00–3.06×** |
+| **RTX A4000** (Linux)           | 8c Ryzen 7 5700X AVX2  | T1 / T2 / auto     | `conv2.wav` (60 s)  | 0.331 s (181×) | **0.071 s (844×)** / **0.073 s (821×)**     | **4.66×**      |
+| **RTX A4000** (Linux)           | 8c Ryzen 7 5700X AVX2  | T2 / auto          | `long300` (302.5 s) | 1.832 s (165×) | **0.427 s (708×)**                          | **4.29×**      |
+| **DGX Spark GB10** (Linux)      | 20c Grace X925 SVE     | T1 / T2 / auto     | `conv2.wav` (60 s)  | 0.137 s (437×) | **0.059 s (1,016–1,025×)**                  | **2.35×**      |
+| **RTX Spark N1X** (Win11 ARM64) | 20c Grace SVE+I8MM     | T1 / auto          | `conv2.wav` (60 s)  | 0.175 s (342×) | **0.061 s (977×)**                          | **2.87×**      |
+| **Strix Halo** (Linux)          | 16c Zen 5 AVX-512 VNNI | T2 / auto          | `conv2.wav` (60 s)  | 0.082 s (732×) | **0.059 s (1,016×)**                        | **1.39×**      |
+| **Vega 8** (Linux)              | 8c Zen 2 AVX2          | T3 / auto          | `conv2.wav` (60 s)  | 0.455 s (132×) | **0.354 s (169×)**                          | **1.29×**      |

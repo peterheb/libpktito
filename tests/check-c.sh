@@ -83,17 +83,32 @@ done
 # default mode and GPU verification (determinism across repeated runs +
 # bounded word distance from CPU ref; also tests --gpu when a GPU is present)
 g=tests/gpucheck
+has_gpu=0
+if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
+  has_gpu=1
+fi
+def_n=3
+[ "$has_gpu" = 1 ] && def_n=10
 ./pktito-c --cpu -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-cpu.w \
   && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def1.json \
-  && grep -q '"text":' $g-def1.json \
-  && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def2.json && cmp -s $g-def1.json $g-def2.json \
-  && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def3.json && cmp -s $g-def1.json $g-def3.json \
-  && ./pktito-c -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-def.w \
-  && wdiff=$(diff -u $g-cpu.w $g-def.w | grep -c '^[+-][^+-]' || true) \
-  && [ "$wdiff" -le 8 ] \
-  && echo "test.wav: default (auto GPU/CPU) stable 3/3 and within CPU ref ($wdiff word lines)" \
+  && grep -q '"text":' $g-def1.json
+gok=$?
+i=2
+while [ "$gok" = 0 ] && [ "$i" -le "$def_n" ]; do
+  ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-defi.json && cmp -s $g-def1.json $g-defi.json
+  gok=$?
+  i=$((i + 1))
+done
+if [ "$gok" = 0 ]; then
+  ./pktito-c -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-def.w \
+    && wdiff=$(diff -u $g-cpu.w $g-def.w | grep -c '^[+-][^+-]' || true) \
+    && [ "$wdiff" -le 8 ]
+  gok=$?
+fi
+[ "$gok" = 0 ] \
+  && echo "test.wav: default (auto GPU/CPU) stable $def_n/$def_n and within CPU ref ($wdiff word lines)" \
   || { rm -f $g-*; echo "test.wav: FAIL - default transcript unstable or diverged from CPU"; exit 1; }
-if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
+if [ "$has_gpu" = 1 ]; then
   ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g1.json \
     && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g2.json && cmp -s $g-g1.json $g-g2.json \
     && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g3.json && cmp -s $g-g1.json $g-g3.json \
@@ -112,7 +127,7 @@ else
   ./pktito-c --cpu speakers -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.speakers.txt \
     && echo "conv2.wav: the diarizer's stretches of speech are ref's" \
     || { echo "conv2.wav: FAIL - the diarizer's stretches differ from tests/data/conv2.speakers.txt"; exit 1; }
-  if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
+  if [ "$has_gpu" = 1 ]; then
     gd=tests/gpudiar
     ./pktito-c --gpu speakers -m $d tests/data/conv2.wav > $gd-1.txt \
       && ./pktito-c --gpu speakers -m $d tests/data/conv2.wav > $gd-2.txt && cmp -s $gd-1.txt $gd-2.txt \

@@ -717,22 +717,18 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
         return NULL;
     }
 
-    /* Per-model auto-adoption: on unified iGPUs, Parakeet's 0.6-1.2 GB weights
-     * share DRAM bandwidth and package TDP with CPU mel/decode, so it requires
-     * a higher probe margin than the smaller Nemotron diarizer. */
-    if (mode == PK_GPU_MODE_AUTO && !c->pinned_tier) {
-        double ratio = gi.cpu_gmac > 0.0 ? gi.gpu_gmac / gi.cpu_gmac : 0.0;
-        double adopt_asr = c->is_unified ? PK_VK_ADOPT_RATIO_UNIFIED_ASR : PK_VK_ADOPT_RATIO_DISCRETE;
-        if (ratio < adopt_asr) {
-            if (info_out) {
-                *info_out = gi;
-                info_out->status = PK_GPU_REJECTED;
-                snprintf(info_out->reason, sizeof info_out->reason,
-                         "GPU %.0f vs CPU %.0f GMAC/s (%.2fx < %.2fx — using CPU)",
-                         gi.gpu_gmac, gi.cpu_gmac, ratio, adopt_asr);
-            }
-            return NULL;
+    /* Per-model auto-adoption: on unified iGPUs, only devices in the verified
+     * table (k_unified_asr_devs in gpu/vk_device.c, backed by gpu/CLIMB.md)
+     * auto-adopt Parakeet; unlisted unified GPUs stay on CPU for Parakeet and
+     * still accelerate the smaller Nemotron diarizer (pass --gpu to force). */
+    if (mode == PK_GPU_MODE_AUTO && !c->pinned_tier && c->is_unified && !c->unified_asr_ok) {
+        if (info_out) {
+            *info_out = gi;
+            info_out->status = PK_GPU_REJECTED;
+            snprintf(info_out->reason, sizeof info_out->reason,
+                     "unified GPU not in verified ASR table — using CPU (pass --gpu to force)");
         }
+        return NULL;
     }
 
     int tier = c->tier;
