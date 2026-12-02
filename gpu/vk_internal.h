@@ -38,9 +38,9 @@ typedef struct { uint32_t R, K, T, os, w_off, ws_off, bias_off, flags; } pk_vk_p
 typedef struct { uint32_t T, D, w_off, b_off, mode; float eps; }         pk_vk_pc_ln;
 typedef struct { uint32_t T, N, mode, flags; }                           pk_vk_pc_qcast;
 typedef struct { uint32_t Ti, Fi, C, w_off, b_off, flags; }              pk_vk_pc_conv2d;
-typedef struct { uint32_t T, D, K, dw_off, dwb_off, mode; }              pk_vk_pc_gludw;
-typedef struct { uint32_t T, D, freq_off, unused; }                      pk_vk_pc_pos;
-typedef struct { uint32_t T, D, H, dk, bu_off, bv_off; float scale; }    pk_vk_pc_relattn;
+typedef struct { uint32_t T_stride, D, K, dw_off, dwb_off, mode, T0, T1, T2, T3; } pk_vk_pc_gludw;
+typedef struct { uint32_t T, D, freq_off, unused; }                                 pk_vk_pc_pos;
+typedef struct { uint32_t T_stride, D, H, dk, bu_off, bv_off; float scale; uint32_t T0, T1, T2, T3; } pk_vk_pc_relattn;
 typedef struct { uint32_t T, D, H, dk; float scale; }                    pk_vk_pc_ropeattn;
 typedef struct { uint32_t A, B, C, mode; }                               pk_vk_pc_diarop;
 
@@ -184,16 +184,21 @@ float    pk_f16_to_f32(uint16_t h);
 
 /* Model cache cleanup */
 void pk_vk_model_release(const pk_model *m);
+void pk_vk_parakeet_release(const pk_model *m);
+void pk_vk_diar_release(const pk_model *m);
 
 /* Parakeet & Diarization encoder handles (implemented in vk_parakeet.c / vk_diar.c) */
 typedef struct pk_vk_asr  pk_vk_asr;
 typedef struct pk_vk_diar pk_vk_diar;
 
+#define PK_VK_ASR_MAX_BATCH 4
+
 pk_vk_asr  *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out);
 void        pk_vk_asr_free(pk_vk_asr *g);
 int         pk_vk_asr_info(const pk_vk_asr *g, pk_gpu_info *out);
-uint32_t    pk_vk_asr_encode(pk_vk_asr *g, const float *s5, const float *pe, uint32_t T3,
-                             float *x_out, float *jenc_out);
+uint32_t    pk_vk_asr_encode(pk_vk_asr *g, const float *feat, uint32_t T0, float *x_out);
+int         pk_vk_asr_encode_batch(pk_vk_asr *g, uint32_t B, const float *const *feats,
+                                   const uint32_t *T0s, float *const *x_outs, uint32_t *T3_outs);
 
 pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out);
 void        pk_vk_diar_free(pk_vk_diar *g);

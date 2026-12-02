@@ -31,16 +31,19 @@ int pk_gpu_default_mode(void);
 /* Drop any cached GPU weights owned by model m (called from pk_model_free). */
 void pk_gpu_model_release(const pk_model *m);
 
-/* Parakeet Conformer encoder + joint projection on GPU. */
+/* Parakeet Conformer encoder on GPU (subsampling + all Conformer layers). */
+#define PK_GPU_ASR_MAX_BATCH 4
+
 pk_gpu_asr *pk_gpu_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out);
 void        pk_gpu_asr_free(pk_gpu_asr *g);
 int         pk_gpu_asr_info(const pk_gpu_asr *g, pk_gpu_info *out);
-/* s5[T3][F3*C] (subsampling output) and pe[2*T3-1][D] (sinusoid positions) ->
- * x_out[T3][D] (optional, may be NULL if only jenc_out is wanted) and
- * jenc_out[T3][J] (optional, may be NULL). Returns T3 on success, 0 on
+/* feat[T0][n_mels] -> x_out[T3][d_model]. Returns T3 on success, 0 on
  * fallback (caller runs CPU encoder). */
-uint32_t    pk_gpu_asr_encode(pk_gpu_asr *g, const float *s5, const float *pe,
-                              uint32_t T3, float *x_out, float *jenc_out);
+uint32_t    pk_gpu_asr_encode(pk_gpu_asr *g, const float *feat, uint32_t T0, float *x_out);
+/* Batched Conformer encoder over B (1..4) chunks in one GPU submit.
+ * Returns 0 on success (filling T3_outs[0..B-1]), -1 on fallback. */
+int         pk_gpu_asr_encode_batch(pk_gpu_asr *g, uint32_t B, const float *const *feats,
+                                    const uint32_t *T0s, float *const *x_outs, uint32_t *T3_outs);
 
 /* Nemotron-3 Diarization 31-layer RoPE Transformer + upsampler + head on GPU. */
 pk_gpu_diar *pk_gpu_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out);

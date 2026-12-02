@@ -35,6 +35,7 @@ function same([string]$a, [string]$b) { (Get-FileHash $a).Hash -eq (Get-FileHash
 
 run 'tests\mathcheck.exe'
 run "tests\kcheck.exe `"$Model`""
+run 'tests\vkcheck.exe'
 run 'tests\q8check.exe'
 run "tests\pkfcheck.exe $tiny tests\pkfcheck.wav"
 run "tests\pkfcheck.exe $tinydiar"
@@ -112,24 +113,29 @@ Remove-Item tests\probs.out
 foreach ($v in @(@('v2', $V2), @('v3', $V3))) {
     $name, $f = $v
     if (-not $f -or -not (Test-Path $f)) { "test.wav: no $f - skipped"; continue }
-    cmd /c "pktito-c.exe --json -m `"$f`" tests\data\test.wav > tests\t.json"
+    cmd /c "pktito-c.exe --cpu --json -m `"$f`" tests\data\test.wav > tests\t.json"
     if (-not (same tests\t.json "tests\data\test.$name.json")) {
         "test.wav: FAIL - $name transcript differs from tests\data\test.$name.json"; exit 1
     }
     "test.wav: $name transcript is ref's, every token and time"
-    cmd /c "pktito-c.exe --fast --json -m `"$f`" tests\data\test.wav > tests\t.json"
+    cmd /c "pktito-c.exe --cpu --fast --json -m `"$f`" tests\data\test.wav > tests\t.json"
     if (-not (same tests\t.json "tests\data\test.$name.fast.json")) {
         "test.wav: FAIL - $name --fast transcript differs from tests\data\test.$name.fast.json"; exit 1
     }
     "test.wav: $name transcript in the fast mode is ref's"
     Remove-Item tests\t.json
 }
+cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > tests\t.json"
+$gok = (-not $LASTEXITCODE) -and [bool](Select-String -Path tests\t.json -Pattern '"text":' -Quiet)
+Remove-Item tests\t.json -ErrorAction SilentlyContinue
+if (-not $gok) { 'test.wav: FAIL - default JSON transcript'; exit 1 }
+'test.wav: default (auto GPU/CPU) JSON transcript ok'
 
 # check-c.sh's minute of two LibriSpeech readers in conversation: the
 # diarizer's stretches of speech, and v2's words with their speakers
 if (-not $Diar -or -not (Test-Path $Diar)) { "conv2.wav: no $Diar - skipped" }
 else {
-    cmd /c "pktito-c.exe speakers -m `"$Diar`" tests\data\conv2.wav > tests\t.txt"
+    cmd /c "pktito-c.exe --cpu speakers -m `"$Diar`" tests\data\conv2.wav > tests\t.txt"
     if (-not (same tests\t.txt tests\data\conv2.speakers.txt)) {
         "conv2.wav: FAIL - the diarizer's stretches differ from tests\data\conv2.speakers.txt"; exit 1
     }
@@ -139,7 +145,7 @@ else {
     Remove-Item tests\t.txt
     if (-not $V2 -or -not (Test-Path $V2)) { "conv2.wav: no $V2 - skipped" }
     else {
-        cmd /c "pktito-c.exe --speakers --json -m `"$V2`" -m `"$Diar`" tests\data\conv2.wav > tests\t.json"
+        cmd /c "pktito-c.exe --cpu --speakers --json -m `"$V2`" -m `"$Diar`" tests\data\conv2.wav > tests\t.json"
         if (-not (same tests\t.json tests\data\conv2.v2.json)) {
             "conv2.wav: FAIL - v2 --speakers transcript differs from tests\data\conv2.v2.json"; exit 1
         }
@@ -147,7 +153,7 @@ else {
         Remove-Item tests\t.json
         foreach ($x in 'txt', 'srt', 'vtt') {
             $o = if ($x -eq 'txt') { '' } else { "--$x" }
-            cmd /c "pktito-c.exe $o -m `"$V2`" -m `"$Diar`" tests\data\conv2.wav > tests\t.$x"
+            cmd /c "pktito-c.exe --cpu $o -m `"$V2`" -m `"$Diar`" tests\data\conv2.wav > tests\t.$x"
             if (-not (same tests\t.$x tests\data\conv2.v2.$x)) {
                 "conv2.wav: FAIL - v2 --speakers $x differs from tests\data\conv2.v2.$x"; exit 1
             }
@@ -156,9 +162,9 @@ else {
         "conv2.wav: v2 --speakers sentences, SRT and WebVTT are ref's"
         # --speakers alone finds the diarizer where it is models\'s, and without it no one is named
         if ($Diar -eq 'models\nemotron-3-diarization.pkf') {
-            cmd /c "pktito-c.exe --speakers -m `"$V2`" tests\data\conv2.wav > tests\t.txt"
+            cmd /c "pktito-c.exe --cpu --speakers -m `"$V2`" tests\data\conv2.wav > tests\t.txt"
             $found = same tests\t.txt tests\data\conv2.v2.txt
-            cmd /c "pktito-c.exe -m `"$V2`" tests\data\conv2.wav > tests\t.txt"
+            cmd /c "pktito-c.exe --cpu -m `"$V2`" tests\data\conv2.wav > tests\t.txt"
             $unasked = [bool](Select-String -Path tests\t.txt -Pattern '^Speaker ' -Quiet)
             Remove-Item tests\t.txt
             if (-not $found -or $unasked) {

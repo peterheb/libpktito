@@ -16,6 +16,7 @@ run() {
 }
 run ./tests/mathcheck
 run ./tests/kcheck "$MODEL"
+run ./tests/vkcheck
 run ./tests/q8check
 run ./tests/pkfcheck $TINY tests/pkfcheck.wav
 run ./tests/pkfcheck $TINY_DIAR
@@ -72,19 +73,23 @@ rm -f tests/pkfcheck.wav tests/pkfcheck.json
   || { echo "test.wav: FAIL - VAD probabilities differ from tests/data/test.probs.txt"; exit 1; }
 for v in v2 v3; do f=models/parakeet-tdt-0.6b-$v.pkf
   if [ ! -f $f ]; then echo "test.wav: no $f - skipped"; continue; fi
-  ./pktito-c --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.json \
+  ./pktito-c --cpu --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.json \
     && echo "test.wav: $v transcript is ref's, every token and time" \
     || { echo "test.wav: FAIL - $v transcript differs from tests/data/test.$v.json"; exit 1; }
-  ./pktito-c --fast --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.fast.json \
+  ./pktito-c --cpu --fast --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.fast.json \
     && echo "test.wav: $v transcript in the fast mode is ref's" \
     || { echo "test.wav: FAIL - $v --fast transcript differs from tests/data/test.$v.fast.json"; exit 1; }
 done
+# default mode (opportunistic GPU when faster, else CPU)
+./pktito-c --json -m "$MODEL" tests/data/test.wav | grep -q '"text":' \
+  && echo "test.wav: default (auto GPU/CPU) JSON transcript ok" \
+  || { echo "test.wav: FAIL - default JSON transcript"; exit 1; }
 # a minute of two LibriSpeech readers in conversation: the diarizer's
 # stretches of speech, and v2's words with their speakers
 d=models/nemotron-3-diarization.pkf
 if [ ! -f $d ]; then echo "conv2.wav: no $d - skipped"
 else
-  ./pktito-c speakers -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.speakers.txt \
+  ./pktito-c --cpu speakers -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.speakers.txt \
     && echo "conv2.wav: the diarizer's stretches of speech are ref's" \
     || { echo "conv2.wav: FAIL - the diarizer's stretches differ from tests/data/conv2.speakers.txt"; exit 1; }
   # the held run as the recording is heard, against it read whole
@@ -93,16 +98,16 @@ else
   f=models/parakeet-tdt-0.6b-v2.pkf
   if [ ! -f $f ]; then echo "conv2.wav: no $f - skipped"
   else
-    ./pktito-c --speakers --json -m $f -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.json \
+    ./pktito-c --cpu --speakers --json -m $f -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.json \
       && echo "conv2.wav: v2 transcript's words and speakers are ref's" \
       || { echo "conv2.wav: FAIL - v2 --speakers transcript differs from tests/data/conv2.v2.json"; exit 1; }
     for x in txt srt vtt; do o=; [ $x = txt ] || o=--$x
-      ./pktito-c $o -m $f -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.$x \
+      ./pktito-c --cpu $o -m $f -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.$x \
         || { echo "conv2.wav: FAIL - v2 --speakers ${o:-text} differs from tests/data/conv2.v2.$x"; exit 1; }
     done
     # --speakers alone finds the diarizer in models/, and without it no one is named
-    ./pktito-c --speakers -m $f tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.txt \
-      && ! ./pktito-c -m $f tests/data/conv2.wav | grep -q '^Speaker ' \
+    ./pktito-c --cpu --speakers -m $f tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.txt \
+      && ! ./pktito-c --cpu -m $f tests/data/conv2.wav | grep -q '^Speaker ' \
       || { echo "conv2.wav: FAIL - --speakers did not find models/'s diarizer, or it ran unasked"; exit 1; }
     # the diarizer hears a recording a stretch at a time, as the transcriber
     # reads it: down a pipe, at 16 kHz and at 48 kHz, the file's document

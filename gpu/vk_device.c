@@ -34,8 +34,9 @@ static void vk_lock(void) {}
 static void vk_unlock(void) {}
 #endif
 
-#define PK_VK_ADOPT_RATIO 1.35
-#define PK_VK_MIN_VRAM    (256ull * 1024ull * 1024ull)
+#define PK_VK_ADOPT_RATIO         1.35
+#define PK_VK_ADOPT_RATIO_UNIFIED 1.75
+#define PK_VK_MIN_VRAM            (256ull * 1024ull * 1024ull)
 
 /* FP32 <-> IEEE-754 binary16 helpers (round-to-nearest-even) */
 uint16_t pk_f32_to_f16(float f) {
@@ -1226,6 +1227,7 @@ static void run_probe_locked(void) {
     int    best_idx  = -1;
     int    best_tier = PK_VK_TIER_NONE;
     int    best_exact = 0;
+    int    best_unified = 0;
     char   best_name[128] = "";
     char   best_drv[64]   = "";
 
@@ -1248,7 +1250,10 @@ static void run_probe_locked(void) {
         int    pick_t = PK_VK_TIER_NONE;
         double pick_g = 0.0;
         int    pick_ex = 0;
-        if (g1 > 0.0 && (g2 <= 0.0 || g1 > g2 * 1.05)) {
+        /* Prefer Tier 2 (dot4x8, half VRAM, zero FP16 unpack, lower DRAM traffic)
+         * unless Tier 1 (coop_matrix) is substantially faster (> 1.6x, e.g. Ampere
+         * RTX 3060 / A4000 where Tensor Cores are ~2x faster than dot4x8). */
+        if (g1 > 0.0 && (g2 <= 0.0 || g1 > g2 * 1.60)) {
             pick_t = PK_VK_TIER_1_W8A16; pick_g = g1; pick_ex = 0;
         } else if (g2 > 0.0) {
             pick_t = PK_VK_TIER_2_Q8_DOT4X8; pick_g = g2; pick_ex = ex2;
@@ -1261,6 +1266,7 @@ static void run_probe_locked(void) {
             best_idx  = (int)i;
             best_tier = pick_t;
             best_exact = pick_ex;
+            best_unified = g_ctx.is_unified;
             snprintf(best_name, sizeof best_name, "%.127s", p10.deviceName);
             snprintf(best_drv, sizeof best_drv, "Vulkan %u.%u.%u (%s)",
                      VK_API_VERSION_MAJOR(p10.apiVersion),
@@ -1291,7 +1297,8 @@ static void run_probe_locked(void) {
     info->exact    = best_exact;
 
     double ratio = cpu_gmac > 0.0 ? best_gmac / cpu_gmac : 0.0;
-    if (ratio >= PK_VK_ADOPT_RATIO && open_physical_device(&g_ctx, pds[best_idx]) == 0) {
+    double adopt = best_unified ? PK_VK_ADOPT_RATIO_UNIFIED : PK_VK_ADOPT_RATIO;
+    if (ratio >= adopt && open_physical_device(&g_ctx, pds[best_idx]) == 0) {
         g_ctx.tier = best_tier;
         g_ctx.exact_t2 = best_exact;
         info->status = PK_GPU_ACTIVE;
@@ -1301,7 +1308,7 @@ static void run_probe_locked(void) {
         info->status = PK_GPU_REJECTED;
         snprintf(info->reason, sizeof info->reason,
                  "GPU %.0f vs CPU %.0f GMAC/s (%.2fx < %.2fx — using CPU)",
-                 best_gmac, cpu_gmac, ratio, PK_VK_ADOPT_RATIO);
+                 best_gmac, cpu_gmac, ratio, adopt);
     }
 }
 
@@ -1348,5 +1355,6 @@ pk_vk_ctx *pk_vk_acquire(int mode, pk_gpu_info *info_out) {
 }
 
 void pk_vk_model_release(const pk_model *m) {
-    (void)m; /* Populated in Phase 3/4 when vk_parakeet.c / vk_diar.c cache weights */
+    pk_vk_parakeet_release(m);
+    pk_vk_diar_release(m);
 }

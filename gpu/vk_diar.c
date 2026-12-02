@@ -32,6 +32,10 @@ int pk_vk_diar_info(const pk_vk_diar *g, pk_gpu_info *out) {
     return 0; /* Becomes 1 once Phase 4 diarization execution is active */
 }
 
+void pk_vk_diar_release(const pk_model *m) {
+    (void)m;
+}
+
 int pk_vk_diar_step(pk_vk_diar *g, const float *in, uint32_t T, float *prob_out) {
     (void)g; (void)in; (void)T; (void)prob_out;
     return -1; /* Phase 4 replaces this with full 31-layer GPU execution */

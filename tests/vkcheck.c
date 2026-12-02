@@ -606,14 +606,14 @@ static void test_conv_glu_dw(vk_runner *r) {
         char name[96];
 
         /* mode 0: FP32 */
-        pk_vk_pc_gludw pc0 = { T, D, K, 0, D * K, 0 };
+        pk_vk_pc_gludw pc0 = { T, D, K, 0, D * K, 0, T, 0, 0, 0 };
         run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc0, D / 32u, (T + 15u) / 16u, 1);
         pk_vk_buf_download(c, ogot, &bof, (size_t)T * D * 4, 0);
         snprintf(name, sizeof name, "conv_glu_dw f32 T=%u D=%u K=%u", T, D, K);
         check_close(name, ogot, oref, (size_t)T * D, 1e-4f, 1e-4f);
 
         /* mode 1: PK_Q8 */
-        pk_vk_pc_gludw pc1 = { T, D, K, 0, D * K, 1 };
+        pk_vk_pc_gludw pc1 = { T, D, K, 0, D * K, 1, T, 0, 0, 0 };
         run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc1, D / 32u, (T + 15u) / 16u, 1);
         pk_vk_buf_download(c, qgot, &bou, (size_t)T * D, 0);
         pk_vk_buf_download(c, dgot, &bod, (size_t)T * nb * 4, 0);
@@ -628,7 +628,7 @@ static void test_conv_glu_dw(vk_runner *r) {
         free(dg); free(dr);
 
         /* mode 2: FP16 */
-        pk_vk_pc_gludw pc2 = { T, D, K, 0, D * K, 2 };
+        pk_vk_pc_gludw pc2 = { T, D, K, 0, D * K, 2, T, 0, 0, 0 };
         run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc2, D / 32u, (T + 15u) / 16u, 1);
         pk_vk_buf_download(c, hgot, &bou, (size_t)T * D * 2, 0);
         for (size_t i = 0; i < (size_t)T * D; i++) ogot[i] = pk_f16_to_f32(hgot[i]);
@@ -639,6 +639,58 @@ static void test_conv_glu_dw(vk_runner *r) {
         pk_vk_buf_free(c, &bof); pk_vk_buf_free(c, &bou); pk_vk_buf_free(c, &bod);
         free(in); free(glu); free(wb); free(oref); free(ogot);
         free(qref); free(qgot); free(dref); free(dgot); free(hgot);
+    }
+
+    /* Uneven multi-chunk batch B=3: T = {37, 19, 7} packed with stride 37 */
+    {
+        const uint32_t B = 3, Ts[4] = { 37, 19, 7, 0 }, Ts_max = 37, D = 128, K = 9, nb = D / 32u;
+        const size_t tot = (size_t)B * Ts_max;
+        float *in   = xmalloc(tot * 2 * D * 4);
+        float *glu  = xmalloc((size_t)Ts_max * D * 4);
+        float *wb   = xmalloc((size_t)D * (K + 1) * 4);
+        float *oref = xmalloc(tot * D * 4);
+        float *ogot = xmalloc(tot * D * 4);
+        int8_t *qgot = xmalloc(tot * D);
+        float  *dgot = xmalloc(tot * nb * 4);
+
+        for (size_t i = 0; i < tot * 2 * D; i++) in[i] = frand(2.0f);
+        for (size_t i = 0; i < (size_t)D * (K + 1); i++) wb[i] = frand(0.5f);
+
+        for (uint32_t b = 0; b < B; b++) {
+            uint32_t T = Ts[b];
+            kr->glu(glu, D, in + (size_t)b * Ts_max * 2 * D, 2 * D, T, D);
+            kr->dwconv(oref + (size_t)b * Ts_max * D, D, glu, D, T, D, wb, wb + (size_t)D * K, K);
+            /* Padding frames [T, Ts_max) must be zero-filled by shader */
+            memset(oref + ((size_t)b * Ts_max + T) * D, 0, (size_t)(Ts_max - T) * D * 4);
+        }
+
+        pk_vk_buf bi, bp, bof, bou, bod;
+        pk_vk_buf_alloc(c, &bi,  tot * 2 * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bp,  (size_t)D * (K + 1) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bof, tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bou, tot * D * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bod, tot * nb * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bi, in, tot * 2 * D * 4, 0);
+        pk_vk_buf_upload(c, &bp, wb, (size_t)D * (K + 1) * 4, 0);
+
+        VkBuffer bufs[5] = { bi.buf, bp.buf, bof.buf, bou.buf, bod.buf };
+        pk_vk_pc_gludw pc0 = { Ts_max, D, K, 0, D * K, 0, Ts[0], Ts[1], Ts[2], Ts[3] };
+        run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc0, D / 32u, (Ts_max + 15u) / 16u, B);
+        pk_vk_buf_download(c, ogot, &bof, tot * D * 4, 0);
+        check_close("conv_glu_dw batch B=3 f32", ogot, oref, tot * D, 1e-4f, 1e-4f);
+
+        pk_vk_pc_gludw pc1 = { Ts_max, D, K, 0, D * K, 1, Ts[0], Ts[1], Ts[2], Ts[3] };
+        run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc1, D / 32u, (Ts_max + 15u) / 16u, B);
+        pk_vk_buf_download(c, qgot, &bou, tot * D, 0);
+        pk_vk_buf_download(c, dgot, &bod, tot * nb * 4, 0);
+        for (size_t t = 0; t < tot; t++)
+            for (uint32_t d = 0; d < D; d++)
+                ogot[t * D + d] = (float)qgot[t * D + d] * dgot[t * nb + d / 32u];
+        check_close("conv_glu_dw batch B=3 q8", ogot, oref, tot * D, 5e-2f, 2e-2f);
+
+        pk_vk_buf_free(c, &bi); pk_vk_buf_free(c, &bp);
+        pk_vk_buf_free(c, &bof); pk_vk_buf_free(c, &bou); pk_vk_buf_free(c, &bod);
+        free(in); free(glu); free(wb); free(oref); free(ogot); free(qgot); free(dgot);
     }
 }
 
@@ -731,13 +783,78 @@ static void test_rel_attn(vk_runner *r) {
         pk_vk_buf_upload(c, &bbuv, buv, (size_t)2 * D * 4, 0);
 
         VkBuffer bufs[6] = { bq.buf, bk.buf, bv.buf, bp.buf, bbuv.buf, bo.buf };
-        pk_vk_pc_relattn pc = { T, D, H, dk, 0, D, scale };
-        run_one(r, &c->pipes.rel_attn, 6, bufs, &pc, H, (T + 15u) / 16u, 1);
+        pk_vk_pc_relattn pc = { T, D, H, dk, 0, D, scale, T, 0, 0, 0 };
+        run_one(r, &c->pipes.rel_attn, 6, bufs, &pc, H, (T + 31u) / 32u, 1);
         pk_vk_buf_download(c, ogot, &bo, (size_t)T * D * 4, 0);
 
         char name[96];
         snprintf(name, sizeof name, "rel_attn T=%u H=%u dk=%u", T, H, dk);
         check_close(name, ogot, oref, (size_t)T * D, 2e-5f, 2e-5f);
+
+        pk_vk_buf_free(c, &bq); pk_vk_buf_free(c, &bk); pk_vk_buf_free(c, &bv);
+        pk_vk_buf_free(c, &bp); pk_vk_buf_free(c, &bbuv); pk_vk_buf_free(c, &bo);
+        free(Q); free(K); free(V); free(P); free(buv); free(oref); free(ogot); free(sc);
+    }
+
+    /* Uneven multi-chunk batch B=3: T = {37, 19, 7} sharing P(T_stride=37) */
+    {
+        const uint32_t B = 3, Ts[4] = { 37, 19, 7, 0 }, Ts_max = 37;
+        const uint32_t H = 8, dk = 128, D = H * dk, R = 2 * Ts_max - 1;
+        const size_t tot = (size_t)B * Ts_max;
+        const float scale = 1.0f / sqrtf((float)dk);
+        float *Q = xmalloc(tot * D * 4), *K = xmalloc(tot * D * 4), *V = xmalloc(tot * D * 4);
+        float *P = xmalloc((size_t)R * D * 4), *buv = xmalloc((size_t)2 * D * 4);
+        float *oref = xmalloc(tot * D * 4), *ogot = xmalloc(tot * D * 4);
+        float *sc = xmalloc(Ts_max * 4);
+
+        for (size_t i = 0; i < tot * D; i++) { Q[i] = frand(1.0f); K[i] = frand(1.0f); V[i] = frand(1.0f); }
+        for (size_t i = 0; i < (size_t)R * D; i++) P[i] = frand(1.0f);
+        for (size_t i = 0; i < (size_t)2 * D; i++) buv[i] = frand(0.5f);
+
+        for (uint32_t b = 0; b < B; b++) {
+            uint32_t T = Ts[b];
+            size_t base = (size_t)b * Ts_max;
+            for (uint32_t h = 0; h < H; h++) {
+                uint32_t ho = h * dk;
+                for (uint32_t i = 0; i < T; i++) {
+                    for (uint32_t j = 0; j < T; j++) {
+                        double s1 = 0.0, s2 = 0.0;
+                        uint32_t pr = Ts_max - 1 - i + j;
+                        for (uint32_t d = 0; d < dk; d++) {
+                            s1 += (double)(Q[(base + i) * D + ho + d] + buv[ho + d]) * K[(base + j) * D + ho + d];
+                            s2 += (double)(Q[(base + i) * D + ho + d] + buv[D + ho + d]) * P[pr * D + ho + d];
+                        }
+                        sc[j] = (float)(s1 + s2);
+                    }
+                    kr->softmax(sc, T, scale);
+                    for (uint32_t d = 0; d < dk; d++) {
+                        double acc = 0.0;
+                        for (uint32_t j = 0; j < T; j++) acc += (double)sc[j] * V[(base + j) * D + ho + d];
+                        oref[(base + i) * D + ho + d] = (float)acc;
+                    }
+                }
+            }
+            memset(oref + (base + T) * D, 0, (size_t)(Ts_max - T) * D * 4);
+        }
+
+        pk_vk_buf bq, bk, bv, bp, bbuv, bo;
+        pk_vk_buf_alloc(c, &bq,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bk,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bv,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bp,   (size_t)R * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bbuv, (size_t)2 * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bo,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bq, Q, tot * D * 4, 0);
+        pk_vk_buf_upload(c, &bk, K, tot * D * 4, 0);
+        pk_vk_buf_upload(c, &bv, V, tot * D * 4, 0);
+        pk_vk_buf_upload(c, &bp, P, (size_t)R * D * 4, 0);
+        pk_vk_buf_upload(c, &bbuv, buv, (size_t)2 * D * 4, 0);
+
+        VkBuffer bufs[6] = { bq.buf, bk.buf, bv.buf, bp.buf, bbuv.buf, bo.buf };
+        pk_vk_pc_relattn pc = { Ts_max, D, H, dk, 0, D, scale, Ts[0], Ts[1], Ts[2], Ts[3] };
+        run_one(r, &c->pipes.rel_attn, 6, bufs, &pc, H, (Ts_max + 31u) / 32u, B);
+        pk_vk_buf_download(c, ogot, &bo, tot * D * 4, 0);
+        check_close("rel_attn batch B=3 H=8 dk=128", ogot, oref, tot * D, 2e-5f, 2e-5f);
 
         pk_vk_buf_free(c, &bq); pk_vk_buf_free(c, &bk); pk_vk_buf_free(c, &bv);
         pk_vk_buf_free(c, &bp); pk_vk_buf_free(c, &bbuv); pk_vk_buf_free(c, &bo);
@@ -818,7 +935,7 @@ static void test_rope_attn(vk_runner *r) {
 
         VkBuffer bufs[6] = { bq.buf, bk.buf, bv.buf, bc.buf, bs.buf, bo.buf };
         pk_vk_pc_ropeattn pc = { T, D, H, dk, scale };
-        run_one(r, &c->pipes.rope_attn, 6, bufs, &pc, H, (T + 15u) / 16u, 1);
+        run_one(r, &c->pipes.rope_attn, 6, bufs, &pc, H, (T + 31u) / 32u, 1);
         pk_vk_buf_download(c, ogot, &bo, (size_t)T * D * 4, 0);
 
         char name[96];

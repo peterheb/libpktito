@@ -95,18 +95,25 @@ int pk_gpu_asr_info(const pk_gpu_asr *g, pk_gpu_info *out) {
 #endif
 }
 
-uint32_t pk_gpu_asr_encode(pk_gpu_asr *g, const float *s5, const float *pe, uint32_t T3,
-                           float *x_out, float *jenc_out) {
+uint32_t pk_gpu_asr_encode(pk_gpu_asr *g, const float *feat, uint32_t T0, float *x_out) {
 #ifdef PK_VULKAN
-    return pk_vk_asr_encode((pk_vk_asr *)g, s5, pe, T3, x_out, jenc_out);
+    return pk_vk_asr_encode((pk_vk_asr *)g, feat, T0, x_out);
 #else
     (void)g;
-    (void)s5;
-    (void)pe;
-    (void)T3;
+    (void)feat;
+    (void)T0;
     (void)x_out;
-    (void)jenc_out;
     return 0;
+#endif
+}
+
+int pk_gpu_asr_encode_batch(pk_gpu_asr *g, uint32_t B, const float *const *feats,
+                            const uint32_t *T0s, float *const *x_outs, uint32_t *T3_outs) {
+#ifdef PK_VULKAN
+    return pk_vk_asr_encode_batch((pk_vk_asr *)g, B, feats, T0s, x_outs, T3_outs);
+#else
+    (void)g; (void)B; (void)feats; (void)T0s; (void)x_outs; (void)T3_outs;
+    return -1;
 #endif
 }
 
