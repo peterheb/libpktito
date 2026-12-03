@@ -5,11 +5,17 @@ Usage:
   python3 gpu/gen_spv.py                      # uses local glslangValidator
   python3 gpu/gen_spv.py --remote pi16gb      # compiles via ssh host with glslangValidator
   python3 gpu/gen_spv.py --check              # verify gpu/shaders_spv.h matches gpu/shaders/*.comp
+
+--check ends 0 where the header is what the shaders compile to, 1 where it is
+not, and 2 where it cannot tell: glslang here is not the version the header
+was written by and some shader's bytes differ, which a compiler's version
+does by itself (16.2.0 against 15.2.0 changes gemm_w8a16_t1 alone).
 """
 
 import argparse
 import glob
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -73,6 +79,18 @@ def compile_remote(host, path, env):
     return p.stdout
 
 
+def parse_header(text):
+    """A shaders_spv.h's glslang version and each shader's words, by its name."""
+    ver = re.search(r"from gpu/shaders \((.*?)\) ", text)
+    arrays = {
+        m.group(1): tuple(re.findall(r"0x[0-9a-f]{8}u", m.group(2)))
+        for m in re.finditer(
+            r"static const uint32_t pk_spv_(\w+)\[\] = \{(.*?)\};", text, re.S
+        )
+    }
+    return (ver.group(1) if ver else "an unknown glslang"), arrays
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--remote", help="SSH host with glslangValidator (e.g. user@board)")
@@ -130,12 +148,32 @@ def main():
     if args.check:
         with open(out_path, encoding="utf-8") as f:
             existing = f.read()
-        if existing != rendered:
-            raise SystemExit(
-                f"FAIL: {args.out} does not match gpu/shaders/*.comp ({ver}); rerun gpu/gen_spv.py"
+        if existing == rendered:
+            print(f"OK: {args.out} matches {len(paths)} shaders ({total} bytes, {ver})")
+            return
+        was, old = parse_header(existing)
+        new = parse_header(rendered)[1]
+        differ = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+        if not differ:
+            # the same SPIR-V from another glslang: the header's first line alone differs
+            print(
+                f"OK: {args.out} matches {len(paths)} shaders ({total} bytes), "
+                f"compiled here by {ver}; it was written by {was}"
             )
-        print(f"OK: {args.out} matches {len(paths)} shaders ({total} bytes, {ver})")
-        return
+            return
+        names = ", ".join(differ)
+        if was != ver:
+            # one glslang's SPIR-V is not another's byte for byte, so a shader that
+            # differs here may be the compiler's doing and not the source's
+            print(
+                f"CANNOT CHECK: {args.out} was written by {was}; {ver} here compiles "
+                f"{len(new) - len([k for k in differ if k in new])} of {len(new)} shaders to its bytes, "
+                f"and not {names}. Check with {was}."
+            )
+            raise SystemExit(2)
+        raise SystemExit(
+            f"FAIL: {args.out} does not match gpu/shaders/*.comp ({ver}): {names}; rerun gpu/gen_spv.py"
+        )
 
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(rendered)

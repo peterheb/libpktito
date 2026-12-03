@@ -159,6 +159,34 @@ static void check_exact(const char *what, const void *got, const void *ref, size
     }
 }
 
+/* Tier 2's products are ref's bits on Intel's, AMD's and NVIDIA's GPUs
+ * (gpu/CLIMB.md), and on another make's where the probe's own 64x64x64
+ * product came out exact. An Adreno X1-85 and X2-85 give ref's bits over
+ * one block of 32 inputs and not over more: 13,769 of these cases' 25,968
+ * values differ, by 6.1e-5 at most (gpu/CLIMB.md, 2026-12-03), and the engine
+ * runs them as it runs tiers 1 and 3, without the word "exact"
+ * (pk_gpu_info's exact). There the products are held to the tolerance tier
+ * 2's activations are, and the last line says how far off they were. */
+static int t2_exact(const pk_vk_ctx *c) {
+    return c->vendor_id == 0x8086u || c->vendor_id == 0x1002u || c->vendor_id == 0x10deu || c->exact_t2;
+}
+
+static size_t g_t2_n, g_t2_off;     /* values check_t2_near saw, and those not ref's bits */
+static float  g_t2_far;             /* the furthest of them from ref's */
+
+static void check_t2_near(const char *what, const float *got, const float *ref, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!memcmp(&got[i], &ref[i], 4))
+            continue;
+        g_t2_off++;
+        const float d = fabsf(got[i] - ref[i]);
+        if (d > g_t2_far)
+            g_t2_far = d;
+    }
+    g_t2_n += n;
+    check_close(what, got, ref, n, 1e-4f, 1e-4f);
+}
+
 static float ref_act(float x, uint32_t act) {
     if (act == 1u) return x > 0.0f ? x : 0.0f;
     if (act == 2u) return x * pk_sigmoidf(x);
@@ -210,7 +238,7 @@ static void test_gemm(vk_runner *r) {
         memcpy(fbuf, ws, R * sizeof(float));
         memcpy(fbuf + R, b, R * sizeof(float));
 
-        /* Tier 2 (dot4x8, bit-exact on flags <= 3) */
+        /* Tier 2 (dot4x8): ref's bits on flags <= 3, where t2_exact says the GPU gives them */
         if (c->pipes.gemm_t2.pipe) {
             memcpy(oref, o0, (size_t)T * os * sizeof(float));
             kr->gemm_q8(oref, os, wq, ws, (flags & 1u) ? b : NULL, R, &act, (flags & 2u) != 0u);
@@ -240,8 +268,12 @@ static void test_gemm(vk_runner *r) {
 
             char name[96];
             snprintf(name, sizeof name, "gemm_q8_t2 R=%u K=%u T=%u os=%u f=%u", R, K, T, os, flags);
-            if ((flags & 28u) == 0u) check_exact(name, ogot, oref, (size_t)T * os * 4);
-            else                     check_close(name, ogot, oref, (size_t)T * os, 1e-4f, 1e-4f);
+            if ((flags & 28u) != 0u)
+                check_close(name, ogot, oref, (size_t)T * os, 1e-4f, 1e-4f);
+            else if (t2_exact(c) || K == 32u)
+                check_exact(name, ogot, oref, (size_t)T * os * 4);
+            else
+                check_t2_near(name, ogot, oref, (size_t)T * os);
 
             pk_vk_buf_free(c, &bw); pk_vk_buf_free(c, &bf); pk_vk_buf_free(c, &baq);
             pk_vk_buf_free(c, &bad); pk_vk_buf_free(c, &bo);
@@ -1042,6 +1074,9 @@ int main(void) {
            info.device, info.driver,
            c->pipes.gemm_t1.pipe != 0, c->pipes.gemm_t2.pipe != 0, c->pipes.gemm_t3.pipe != 0,
            g_cases, g_fail ? "FAIL" : "ok");
+    if (g_t2_n)
+        printf("vkcheck: tier 2 is not ref's bits on this GPU: %zu of %zu values off, by %.1e at most, held to 1e-4\n",
+               g_t2_off, g_t2_n, (double)g_t2_far);
     return g_fail ? 1 : 0;
 }
 #endif

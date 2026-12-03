@@ -8,7 +8,9 @@
  *     why it does not (a model too large for the GPU's memory is the one
  *     reason the probe cannot know);
  *   - told the GPU (mode 2), it runs there wherever the probe found one;
- *   - the answer is the same asked twice, and pk_asr_gpu's after it;
+ *   - the answer is the same asked twice, and pk_asr_gpu's after it, and
+ *     the same asked before the machine's probe has run, when the list of
+ *     GPUs alone may settle it and nothing is timed (pk_vk_asr_never);
  *   - in a build without a GPU path, or with PKTITO_GPU=0 (which keeps
  *     every model off the GPU, whatever mode is set), one opens nothing,
  *     left as it was made or told the GPU.
@@ -33,16 +35,24 @@ int main(int argc, char **argv) {
     }
     char err[256];
     pk_gpu_info mach, gi, gj;
-    pk_gpu_describe(&mach);
-    const int found = mach.status == PK_GPU_REJECTED || mach.status == PK_GPU_ACTIVE;
-    CHECK(mach.status == PK_GPU_ACTIVE || (!mach.asr && !mach.diar), "asr and diar are 0 where the machine's GPU is not active");
-    CHECK(mach.status != PK_GPU_ACTIVE || mach.diar, "an active GPU runs the diarizer");
-
     pk_model *m = pk_model_load(argv[1], err, sizeof err);
     if (!m) {
         fprintf(stderr, "gpucheck: %s: %s\n", argv[1], err);
         return 2;
     }
+    pk_asr *first = pk_asr_new(m, 0);
+    if (!first) {
+        fprintf(stderr, "gpucheck: no transcriber\n");
+        return 2;
+    }
+    const int on_first = pk_asr_gpu_open(first, &gi);   /* before any probe */
+    const pk_gpu_status st_first = gi.status;
+    pk_asr_free(first);
+    pk_gpu_describe(&mach);
+    const int found = mach.status == PK_GPU_REJECTED || mach.status == PK_GPU_ACTIVE;
+    CHECK(mach.status == PK_GPU_ACTIVE || (!mach.asr && !mach.diar), "asr and diar are 0 where the machine's GPU is not active");
+    CHECK(mach.status != PK_GPU_ACTIVE || mach.diar, "an active GPU runs the diarizer");
+
     pk_asr *a = pk_asr_new(m, 0);
     if (!a) {
         fprintf(stderr, "gpucheck: no transcriber\n");
@@ -50,6 +60,7 @@ int main(int argc, char **argv) {
     }
     if (mach.status == PK_GPU_OFF) {
         CHECK(pk_asr_gpu_open(a, &gi) == 0 && gi.status == PK_GPU_OFF, "off: a transcriber as it was made opens nothing");
+        CHECK(on_first == 0 && st_first == PK_GPU_OFF, "off: nor did one asked before the machine's probe");
         CHECK(pk_asr_gpu(a, &gj) == 0 && gj.status == PK_GPU_OFF, "off: pk_asr_gpu says the same");
         CHECK(pk_asr_set_gpu(a, 2) == 0 && pk_asr_gpu_open(a, &gi) == 0 && gi.status == PK_GPU_OFF
               && !strcmp(gi.reason, mach.reason), "off: told the GPU it opens nothing, for the machine's reason");
@@ -68,6 +79,7 @@ int main(int argc, char **argv) {
     CHECK(!on || mach.asr, "auto: on the GPU only where the probe says Parakeet runs there");
     CHECK(on || !mach.asr || gi.status == PK_GPU_REJECTED, "auto: on the CPU where the probe says the GPU, with a reason");
     CHECK(pk_asr_gpu_open(a, &gj) == on && gj.status == gi.status, "auto: the same asked twice");
+    CHECK(on_first == on && st_first == gi.status, "auto: the same asked before the machine's probe had run");
     CHECK(pk_asr_gpu(a, &gj) == on && gj.status == gi.status && !strcmp(gj.reason, gi.reason), "auto: pk_asr_gpu says the same");
     printf("gpucheck: machine %s (asr %d, diar %d); transcriber auto: %s (%s)", name(mach.status), mach.asr, mach.diar,
            name(gi.status), gi.reason);

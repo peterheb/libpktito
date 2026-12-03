@@ -713,7 +713,7 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
             memset(info_out, 0, sizeof *info_out);
             info_out->status = PK_GPU_REJECTED;
             snprintf(info_out->reason, sizeof info_out->reason,
-                     "model geometry not supported on GPU — using CPU");
+                     "model geometry not supported on GPU");
         }
         return NULL;
     }
@@ -729,6 +729,11 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
     }
 
     pk_gpu_info gi;
+    /* a machine whose GPUs the list alone rules out for Parakeet: no probe */
+    if (mode == PK_GPU_MODE_AUTO && pk_vk_asr_never(&gi)) {
+        if (info_out) *info_out = gi;
+        return NULL;
+    }
     pk_vk_ctx *c = pk_vk_acquire(mode, &gi);
     if (!c) {
         if (info_out) *info_out = gi;
@@ -738,14 +743,14 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
     /* Per-model auto-adoption: on unified iGPUs, only devices verified for ASR
      * in k_unified_devs (gpu/vk_device.c, backed by gpu/CLIMB.md) auto-adopt
      * Parakeet; unlisted unified GPUs stay on CPU for Parakeet and still
-     * accelerate the smaller Nemotron diarizer (pass --gpu to force). */
+     * accelerate the smaller Nemotron diarizer. */
     if (mode == PK_GPU_MODE_AUTO && !c->pinned_tier && c->is_unified
         && !(c->unified_flags & PK_VK_U_ASR)) {
         if (info_out) {
             *info_out = gi;
             info_out->status = PK_GPU_REJECTED;
             snprintf(info_out->reason, sizeof info_out->reason,
-                     "unified GPU not in verified ASR table — using CPU (pass --gpu to force)");
+                     "unified GPU not in verified ASR table");
         }
         return NULL;
     }
@@ -770,7 +775,7 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
                 *info_out = gi;
                 info_out->status = PK_GPU_REJECTED;
                 snprintf(info_out->reason, sizeof info_out->reason,
-                         "insufficient GPU memory — using CPU");
+                         "insufficient GPU memory");
             }
             return NULL;
         }
@@ -781,7 +786,7 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
             *info_out = gi;
             info_out->status = PK_GPU_REJECTED;
             snprintf(info_out->reason, sizeof info_out->reason,
-                     "GPU pipeline compile failed — using CPU");
+                     "GPU pipeline compile failed");
         }
         return NULL;
     }
@@ -800,7 +805,7 @@ pk_vk_asr *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) {
             *info_out = gi;
             info_out->status = PK_GPU_REJECTED;
             snprintf(info_out->reason, sizeof info_out->reason,
-                     "GPU weight upload failed — using CPU");
+                     "GPU weight upload failed");
         }
         return NULL;
     }

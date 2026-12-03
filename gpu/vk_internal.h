@@ -145,6 +145,7 @@ typedef struct {
     uint32_t         qfam;
     uint32_t         api_version;
     uint32_t         dev_type;
+    uint32_t         vendor_id;  /* PCI's: 0x8086 Intel, 0x1002 AMD, 0x10de NVIDIA, 0x5143 Qualcomm */
     uint32_t         subg_size;
     uint32_t         max_ssbo_range;
     uint64_t         vram_bytes;
@@ -177,6 +178,7 @@ typedef struct {
 /* Probe & singleton device access */
 void       pk_vk_probe(pk_gpu_info *out);
 pk_vk_ctx *pk_vk_acquire(int mode, pk_gpu_info *info_out);
+int        pk_vk_asr_never(pk_gpu_info *out);
 int        pk_vk_ensure_pipes(pk_vk_ctx *c);
 int        pk_vk_ensure_model_pipes(pk_vk_ctx *c, int which, int tier);
 uint64_t   pk_vk_avail_bytes(pk_vk_ctx *c);

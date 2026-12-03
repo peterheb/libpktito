@@ -574,9 +574,11 @@ static int edition_encoder(const pk_model *m, char *out, size_t cap, const ed_ed
 
 /* A transcriber for m, its encoder where the command line says (--cpu,
  * --gpu, --npu: there, or pktito-c stops with the reason), else where
- * pktito-c chooses: on the NPU for a slim model with its edition's encoder
- * beside it, else on a GPU the library's probe adopts, else on the CPU.
- * The VAD alone (encodes 0) takes none. */
+ * pktito-c chooses: on the NPU where its edition's encoder for this
+ * machine is beside the model, a slim file or a whole one (as pktito-app
+ * leaves a whole model it has added the NPU's encoder to), else on a GPU
+ * the library's probe adopts, else on the CPU. The VAD alone (encodes 0)
+ * takes none. */
 static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     pk_asr *a = pk_asr_new(m, o->threads);
     if (!a)
@@ -600,10 +602,10 @@ static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     const char *npu = o->npu;
     const ed_edition *e = NULL;
     int build = 0;              /* --npu with QNN=1 and no graph beside the model: built here */
-    if (!npu && (o->dev == DEV_NPU || !whole)) {
-        if (edition_encoder(m, here, sizeof here, &e))
-            npu = here;
-        else if (!e || e->kind == ED_CPU) {
+    if (!npu && edition_encoder(m, here, sizeof here, &e))
+        npu = here;
+    else if (!npu && (o->dev == DEV_NPU || !whole)) {
+        if (!e || e->kind == ED_CPU) {
             if (o->dev == DEV_NPU)
                 die("--npu: this pktito-c runs no NPU here for %s (a build with ANE=1 on a Mac, QNN=1 on a "
                     "Snapdragon; pktito-c models)", model_path);

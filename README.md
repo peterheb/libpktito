@@ -383,9 +383,11 @@ which edition this machine and this build run, and prints the commands
 that fetch it; `--all` lists every edition and what each runs on, from
 models.json, the catalog pktito-app builds from too. An edition
 models.json calls a preview is never chosen, and runs where `--encoder`
-names its encoder. With a slim model in
-models/ and its encoder beside it, `./pktito-c talk.wav` needs nothing
-more; `--npu` says the NPU or nothing (pktito-c stops where it cannot),
+names its encoder. With a model in models/ and its edition's encoder
+beside it, `./pktito-c talk.wav` needs nothing more, the model's file slim
+or whole (pktito-app leaves a whole one where it added the NPU's encoder to
+a model already downloaded); `--cpu` then runs a whole model's own encoder,
+`--npu` says the NPU or nothing (pktito-c stops where it cannot),
 `--encoder FILE` names an encoder, and `-v` says where it ran. A QNN
 graph runs on its own chip and on another of the same Hexagon with at
 least its VTCM: a Snapdragon X1E-78-100 runs the X1E80100's. In the library,

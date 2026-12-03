@@ -187,6 +187,78 @@ after the change: the same transcripts and hashes as before it, and
 `tests/gpucheck` under `PKTITO_GPU=0` finds a transcriber told the GPU
 opening nothing.
 
+### `2026-12-03` — Adreno X1-85 and X2-85, and a transcriber that asks before it times
+
+The first runs on a Snapdragon's GPU (Windows 11 on Arm, llvm-mingw clang
+23.1.2; an X Elite X1E-78-100 with an Adreno X1-85, Vulkan 1.3.295, and an X2
+Elite X2E-84-100 with an X2-85, Vulkan 1.4.295; the engine at `ffb52f8`, run
+by the Windows session, and this entry's changes rerun on both).
+
+**Tier 2 is not `ref`'s bits there.** Both have `dot4x8` and no cooperative
+matrices, so they run tier 2. `tests/vkcheck`'s tier-2 products are `ref`'s
+bits over one block of 32 inputs (`K=32`) and not over more: of the 25,968
+values in the four cases with `K >= 64`, 13,769 differ, by 6.1e-5 at most,
+the same values on both GPUs. The integer part cannot differ, so it is the
+float accumulation across blocks (`fma(float(s), d, acc)` in
+`gemm_q8_t2.comp`) that rounds another way there. The probe had it right
+already (`tier2-q8 (dot4x8)`, without "exact"), and the engine runs such a
+GPU as it runs tiers 1 and 3. `vkcheck` held every tier-2 GPU to bits, so
+`check-c` could not pass on a Snapdragon PC. It now holds tier 2 to bits on
+Intel's, AMD's and NVIDIA's GPUs and wherever the probe finds it exact, and
+elsewhere to the tolerance tier 2's activations have (1e-4), and says which
+on its last line. Not tried: an fma built from exact products in the shader,
+which would cost several times the float work for a GPU the probe declines.
+
+Transcripts on these GPUs (`--gpu`): `test.wav` the CPU's words, ch01 (640 s)
+1 word of 2,194 from the CPU's, one hash in 20 runs on the X2 Elite.
+
+**The probe and the encoder disagree there, and it is not settled.** The
+probe says 386 against the CPU's 3,027 GMAC/s on the X2 Elite (0.13x; 251
+against 2,170 on the X Elite), and declines both models. Forced, the X2-85
+runs ch01 at 154.7x real time against the twelve cores' 152.0x: level, where
+the probe's ratio says eight times slower. Parakeet stays on the CPU there
+either way (an unlisted GPU sharing the CPU's memory). The diarizer, which
+the probe decides, was not timed on either; that is the measurement to make
+before either GPU goes in `k_unified_devs`.
+
+**A transcriber no longer pays for a timing whose answer is fixed.** On a
+machine whose GPUs all share the CPU's memory and are not in the table for
+Parakeet, a transcriber left to choose is on the CPU whatever the probe
+measures, and the probe ran anyway, in every process. The probe is now two
+halves (`list_devices_locked`, then the timing), and `pk_vk_asr_open` asks
+the list first (`pk_vk_asr_never`). One run of `test.wav`, no device named,
+against `--cpu`:
+
+| Machine                | `--cpu` | before | after   | `PKTITO_GPU=0` |
+| ---------------------- | ------- | ------ | ------- | -------------- |
+| i9-12900HK, Iris Xe    | 0.88 s  | 0.98 s | 0.90 s  |                |
+| X2 Elite, Adreno X2-85 | 0.537 s |        | 0.705 s | 0.536 s        |
+
+(i9: three runs each, the middle one; X2 Elite: the median of seven. Its
+"before" was not timed on `test.wav`: over ch01 it was 4.71 s against
+`--cpu`'s 4.21 s, 0.5 s.) What is left is the Vulkan loader and its
+instance, which the list needs: 0.02 s on the i9 under Linux, 0.17 s on the
+X2 Elite under Windows. `PKTITO_GPU=0` is the way to pay none of it. A
+diarizer, and `pktito-c info`, still time the GPU. `tests/gpucheck` now asks
+a transcriber before the machine's probe has run and holds its answer to
+the one after.
+
+**Reasons say what was found.** Each ended "— using CPU", which is what a run
+left to choose does and not what `--gpu` does: `--gpu: no GPU runs the
+encoder here: no compatible Vulkan compute GPU — using CPU`, and exit 1.
+They end at the finding now.
+
+**`gen_spv.py --check` and glslang's version.** It compared the whole header,
+first line and all, so it passed under 15.2.0 alone. Under 16.2.0 ten of the
+eleven shaders compile to the same bytes and `gemm_w8a16_t1` to 14,904 for
+15,144, with no source changed. It now ends 0 where every shader's bytes
+match, whichever glslang, 1 where they differ under the header's own
+version, and 2, "cannot check", where they differ under another.
+
+`make check-c` after these: the i9-12900HK (Iris Xe, tier 2, exact) and GB10
+(tier 1), 0 warnings; `vkcheck` on the N1X under Windows (80 checks) and on
+both Adrenos (72, with the line above).
+
 ## Shader Verification (`tests/vkcheck`, 11/11 GPUs)
 
 Every compute shader (including uneven `B=3` batching `T = {37, 19, 7}` for

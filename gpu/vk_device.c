@@ -716,6 +716,46 @@ static void destroy_device_only(pk_vk_ctx *c) {
     if (c->q_lock) { pk_lock_free(c->q_lock); c->q_lock = NULL; }
 }
 
+/* The memory types a device's buffers take: *dev_mt for what its shaders
+ * read, *host_mt for what the CPU maps (UINT32_MAX where it has none).
+ * Returns 1 for a GPU that shares the CPU's memory, where one type serves
+ * both, and 0 for one with memory of its own. */
+static int mem_types(const VkPhysicalDeviceMemoryProperties *mp, uint32_t device_type,
+                     uint32_t *dev_mt_out, uint32_t *host_mt_out) {
+    uint32_t dev_mt = UINT32_MAX, host_mt = UINT32_MAX;
+    int is_unified = 0;
+    if (device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        dev_mt = find_mem_type(mp, ~0u,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+        if (dev_mt == UINT32_MAX)
+            dev_mt = find_mem_type(mp, ~0u,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        if (dev_mt != UINT32_MAX) {
+            host_mt = dev_mt;
+            is_unified = 1;
+        }
+    }
+    if (!is_unified) {
+        dev_mt = find_mem_type(mp, ~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        host_mt = find_mem_type(mp, ~0u,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+        if (host_mt == UINT32_MAX)
+            host_mt = find_mem_type(mp, ~0u,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        if (dev_mt == UINT32_MAX) {
+            dev_mt = host_mt;
+            is_unified = 1;
+        }
+    }
+    *dev_mt_out = dev_mt;
+    *host_mt_out = host_mt;
+    return is_unified;
+}
+
 static int open_physical_device(pk_vk_ctx *c, VkPhysicalDevice phys) {
     VkPhysicalDeviceProperties p10;
     memset(&p10, 0, sizeof p10);
@@ -751,35 +791,8 @@ static int open_physical_device(pk_vk_ctx *c, VkPhysicalDevice phys) {
     }
     if (vram < PK_VK_MIN_VRAM) return -1;
 
-    uint32_t dev_mt = UINT32_MAX, host_mt = UINT32_MAX;
-    int is_unified = 0;
-    if (p10.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-        dev_mt = find_mem_type(&mp, ~0u,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-        if (dev_mt == UINT32_MAX)
-            dev_mt = find_mem_type(&mp, ~0u,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-        if (dev_mt != UINT32_MAX) {
-            host_mt = dev_mt;
-            is_unified = 1;
-        }
-    }
-    if (!is_unified) {
-        dev_mt = find_mem_type(&mp, ~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        host_mt = find_mem_type(&mp, ~0u,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-        if (host_mt == UINT32_MAX)
-            host_mt = find_mem_type(&mp, ~0u,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-        if (dev_mt == UINT32_MAX) {
-            dev_mt = host_mt;
-            is_unified = 1;
-        }
-    }
+    uint32_t dev_mt, host_mt;
+    int is_unified = mem_types(&mp, p10.deviceType, &dev_mt, &host_mt);
     if (dev_mt == UINT32_MAX || host_mt == UINT32_MAX) return -1;
 
     /* Query properties & features safely guarded by apiVersion */
@@ -886,6 +899,7 @@ static int open_physical_device(pk_vk_ctx *c, VkPhysicalDevice phys) {
     c->qfam = qfam;
     c->api_version = p10.apiVersion;
     c->dev_type = p10.deviceType;
+    c->vendor_id = p10.vendorID;
     c->subg_size = p11.subgroupSize ? p11.subgroupSize : 32u;
     c->max_ssbo_range = p10.maxStorageBufferRange;
     c->vram_bytes = vram;
@@ -1249,6 +1263,9 @@ static const char *tier_label(int tier, int exact_t2) {
 /* ------------------------------------------- singleton probe & lifecycle --- */
 
 static int              g_probed = 0;
+static int              g_listed = 0;   /* list_devices_locked has run */
+static VkPhysicalDevice g_pds[16];      /* the GPUs it found, software renderers left out */
+static uint32_t         g_nd = 0;
 static pk_vk_ctx        g_ctx;
 static VkPhysicalDevice g_best_phys = NULL;
 static int              g_best_tier = PK_VK_TIER_NONE;
@@ -1306,9 +1323,15 @@ static const pk_vk_unified_dev *find_unified_dev(uint32_t vendor_id, const char 
     return NULL;
 }
 
-static void run_probe_locked(void) {
-    if (g_probed) return;
-    g_probed = 1;
+/* The probe's first half: the loader, an instance and the GPUs it lists,
+ * with nothing timed and no device opened. Where there is none the probe is
+ * over, g_probed with the reason; else g_pds holds them for its second
+ * half (run_probe_locked), or for a question the list alone answers
+ * (pk_vk_asr_never). */
+static void list_devices_locked(void) {
+    if (g_listed) return;
+    g_listed = 1;
+    g_probed = 1;       /* a return below is the probe's answer: no GPU, and why */
     memset(&g_ctx, 0, sizeof g_ctx);
 
     pk_gpu_info *info = &g_ctx.info;
@@ -1317,16 +1340,16 @@ static void run_probe_locked(void) {
     g_ctx.lib = dl_open_vulkan();
     if (!g_ctx.lib) {
 #ifdef _WIN32
-        snprintf(info->reason, sizeof info->reason, "vulkan-1.dll not found — using CPU");
+        snprintf(info->reason, sizeof info->reason, "vulkan-1.dll not found");
 #else
-        snprintf(info->reason, sizeof info->reason, "libvulkan.so.1 not found — using CPU");
+        snprintf(info->reason, sizeof info->reason, "libvulkan.so.1 not found");
 #endif
         return;
     }
 
     void *sym = dl_sym(g_ctx.lib, "vkGetInstanceProcAddr");
     if (!sym) {
-        snprintf(info->reason, sizeof info->reason, "vkGetInstanceProcAddr missing — using CPU");
+        snprintf(info->reason, sizeof info->reason, "vkGetInstanceProcAddr missing");
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
         return;
     }
@@ -1334,7 +1357,7 @@ static void run_probe_locked(void) {
 
     PFN_vkVoidFunction p_ci = g_ctx.vkGetInstanceProcAddr(NULL, "vkCreateInstance");
     if (!p_ci) {
-        snprintf(info->reason, sizeof info->reason, "vkCreateInstance missing — using CPU");
+        snprintf(info->reason, sizeof info->reason, "vkCreateInstance missing");
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
         return;
     }
@@ -1354,7 +1377,7 @@ static void run_probe_locked(void) {
         vr = g_ctx.vkCreateInstance(&ici, NULL, &g_ctx.inst);
     }
     if (vr != VK_SUCCESS) {
-        snprintf(info->reason, sizeof info->reason, "no Vulkan driver (vkCreateInstance=%d) — using CPU", (int)vr);
+        snprintf(info->reason, sizeof info->reason, "no Vulkan driver (vkCreateInstance=%d)", (int)vr);
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
         return;
     }
@@ -1362,7 +1385,7 @@ static void run_probe_locked(void) {
         if (g_ctx.vkDestroyInstance) g_ctx.vkDestroyInstance(g_ctx.inst, NULL);
         g_ctx.inst = NULL;
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
-        snprintf(info->reason, sizeof info->reason, "incomplete Vulkan 1.2 loader — using CPU");
+        snprintf(info->reason, sizeof info->reason, "incomplete Vulkan 1.2 loader");
         return;
     }
 
@@ -1370,11 +1393,11 @@ static void run_probe_locked(void) {
     if (g_ctx.vkEnumeratePhysicalDevices(g_ctx.inst, &nd, NULL) != VK_SUCCESS || nd == 0) {
         g_ctx.vkDestroyInstance(g_ctx.inst, NULL); g_ctx.inst = NULL;
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
-        snprintf(info->reason, sizeof info->reason, "no Vulkan physical devices — using CPU");
+        snprintf(info->reason, sizeof info->reason, "no Vulkan physical devices");
         return;
     }
     if (nd > 16) nd = 16;
-    VkPhysicalDevice pds[16];
+    VkPhysicalDevice *pds = g_pds;
     g_ctx.vkEnumeratePhysicalDevices(g_ctx.inst, &nd, pds);
 
     /* Filter out software renderers (e.g. Mesa llvmpipe) up front so single-GPU
@@ -1392,10 +1415,22 @@ static void run_probe_locked(void) {
     if (nd == 0) {
         g_ctx.vkDestroyInstance(g_ctx.inst, NULL); g_ctx.inst = NULL;
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
-        snprintf(info->reason, sizeof info->reason, "no compatible Vulkan compute GPU — using CPU");
+        snprintf(info->reason, sizeof info->reason, "no compatible Vulkan compute GPU");
         return;
     }
+    g_nd = nd;
+    g_probed = 0;
+}
 
+static void run_probe_locked(void) {
+    if (g_probed) return;
+    list_devices_locked();
+    if (g_probed) return;
+    g_probed = 1;
+
+    pk_gpu_info *info = &g_ctx.info;
+    VkPhysicalDevice *pds = g_pds;
+    const uint32_t nd = g_nd;
     int want_dev  = env_want_dev();
     int want_tier = env_want_tier();
 
@@ -1485,7 +1520,7 @@ static void run_probe_locked(void) {
         destroy_device_only(&g_ctx);
         g_ctx.vkDestroyInstance(g_ctx.inst, NULL); g_ctx.inst = NULL;
         dl_close(g_ctx.lib); g_ctx.lib = NULL;
-        snprintf(info->reason, sizeof info->reason, "no compatible Vulkan compute GPU — using CPU");
+        snprintf(info->reason, sizeof info->reason, "no compatible Vulkan compute GPU");
         return;
     }
 
@@ -1534,9 +1569,60 @@ static void run_probe_locked(void) {
         g_ctx.unified_flags = 0;
         info->status = PK_GPU_REJECTED;
         snprintf(info->reason, sizeof info->reason,
-                 "GPU %.0f vs CPU %.0f GMAC/s (%.2fx < %.2fx — using CPU)",
+                 "GPU %.0f vs CPU %.0f GMAC/s (%.2fx < %.2fx)",
                  best_gmac, cpu_gmac, ratio, adopt_floor);
     }
+}
+
+/* Whether the list of GPUs alone says a transcriber left to choose stays
+ * on the CPU: 1, with the reason in *out, where every GPU here shares the
+ * CPU's memory and none is in k_unified_devs for Parakeet. pk_vk_asr_open
+ * keeps Parakeet off such a GPU whatever a timing says, so it asks this
+ * before the probe times anything: the timing was 0.10 s of test.wav's
+ * 0.98 s on an Iris Xe laptop and 0.5 s of a run on an X2 Elite, for an
+ * answer that could not change; the loader and the instance, which this
+ * still opens, are 0.02 s and 0.17 s of those (gpu/CLIMB.md, 2026-12-03).
+ * 0 where the probe has run already, a tier is pinned, or a GPU here
+ * could take it. */
+int pk_vk_asr_never(pk_gpu_info *out) {
+    vk_lock();
+    if (!g_probed) list_devices_locked();
+    int never = 0;
+    if (!g_probed && !env_want_tier()) {
+        const int want_dev = env_want_dev();
+        VkPhysicalDeviceProperties first;
+        memset(&first, 0, sizeof first);
+        int n = 0;
+        never = 1;
+        for (uint32_t i = 0; i < g_nd && never; i++) {
+            if (want_dev >= 0 && (int)i != want_dev) continue;
+            VkPhysicalDeviceProperties p10;
+            VkPhysicalDeviceMemoryProperties mp;
+            memset(&p10, 0, sizeof p10);
+            memset(&mp, 0, sizeof mp);
+            g_ctx.vkGetPhysicalDeviceProperties(g_pds[i], &p10);
+            g_ctx.vkGetPhysicalDeviceMemoryProperties(g_pds[i], &mp);
+            uint32_t dev_mt, host_mt;
+            const pk_vk_unified_dev *ud = find_unified_dev(p10.vendorID, p10.deviceName);
+            if (!mem_types(&mp, p10.deviceType, &dev_mt, &host_mt) || (ud && (ud->flags & PK_VK_U_ASR)))
+                never = 0;
+            else if (!n++)
+                first = p10;
+        }
+        if (!n) never = 0;
+        if (never && out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_REJECTED;
+            snprintf(out->api, sizeof out->api, "vulkan");
+            snprintf(out->device, sizeof out->device, "%.127s", first.deviceName);
+            snprintf(out->driver, sizeof out->driver, "Vulkan %u.%u.%u (unified)",
+                     VK_API_VERSION_MAJOR(first.apiVersion), VK_API_VERSION_MINOR(first.apiVersion),
+                     VK_API_VERSION_PATCH(first.apiVersion));
+            snprintf(out->reason, sizeof out->reason, "unified GPU not in verified ASR table");
+        }
+    }
+    vk_unlock();
+    return never;
 }
 
 void pk_vk_probe(pk_gpu_info *out) {

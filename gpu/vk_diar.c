@@ -675,7 +675,7 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
             memset(info_out, 0, sizeof *info_out);
             info_out->status = PK_GPU_REJECTED;
             snprintf(info_out->reason, sizeof info_out->reason,
-                     "diarizer geometry not supported on GPU — using CPU");
+                     "diarizer geometry not supported on GPU");
         }
         return NULL;
     }
@@ -714,7 +714,7 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
                 *info_out = gi;
                 info_out->status = PK_GPU_REJECTED;
                 snprintf(info_out->reason, sizeof info_out->reason,
-                         "insufficient GPU memory — using CPU");
+                         "insufficient GPU memory");
             }
             return NULL;
         }
@@ -725,7 +725,7 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
             *info_out = gi;
             info_out->status = PK_GPU_REJECTED;
             snprintf(info_out->reason, sizeof info_out->reason,
-                     "GPU pipeline compile failed — using CPU");
+                     "GPU pipeline compile failed");
         }
         return NULL;
     }
@@ -743,7 +743,7 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
             *info_out = gi;
             info_out->status = PK_GPU_REJECTED;
             snprintf(info_out->reason, sizeof info_out->reason,
-                     "GPU weight upload failed — using CPU");
+                     "GPU weight upload failed");
         }
         return NULL;
     }
