@@ -4,12 +4,13 @@
 # programs built (make check-c's prerequisites: pktito-c, the Makefile's
 # TESTS and examples/transcribe, whose transcript is the last check),
 #
-#   powershell -File tests\check-c.ps1 [-V2 v2.pkf] [-V3 v3.pkf] [-Diar d.pkf] [-Model m.pkf]
+#   powershell -File tests\check-c.ps1 [-V2 v2.pkf] [-V3 v3.pkf] [-Diar d.pkf] [-Embed e.pkf] [-Model m.pkf]
 #
 # with -ExecutionPolicy RemoteSigned before -File where the policy is
 # Restricted (Windows 10's and 11's default), which runs no script. -V2 and
 # -V3 are the models test.wav's transcripts are held with, and -Diar the
-# diarizer conv2.wav's speakers are, models\'s by default, each skipped
+# diarizer conv2.wav's speakers are, -Embed the speaker embedder whose
+# numbers test.wav's are held to, models\'s by default, each skipped
 # with a line when it is not there; -Model is the one kcheck and the other
 # test.wav checks use, -V2 by default. A relative path is the tree's, as
 # check-c.sh takes MODEL. The first failure ends the run.
@@ -20,11 +21,13 @@
 param([string]$V2 = 'models\parakeet-tdt-0.6b-v2.pkf',
       [string]$V3 = 'models\parakeet-tdt-0.6b-v3.pkf',
       [string]$Diar = 'models\nemotron-3-diarization.pkf',
+      [string]$Embed = 'models\redimnet2-b2-vox2-lm.pkf',
       [string]$Model = $V2)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $tiny = 'tests\data\tiny.pkf'
 $tinydiar = 'tests\data\tiny-diar.pkf'
+$tinyembed = 'tests\data\tiny-embed.pkf'
 
 function run([string]$cmd) {
     $cmd
@@ -39,6 +42,7 @@ run 'tests\vkcheck.exe'
 run 'tests\q8check.exe'
 run "tests\pkfcheck.exe $tiny tests\pkfcheck.wav"
 run "tests\pkfcheck.exe $tinydiar"
+run "tests\pkfcheck.exe $tinyembed"
 run 'tests\wavcheck.exe tests\wavcheck.tmp'
 run "tests\pathcheck.exe $tiny"
 run 'tests\capcheck.exe'
@@ -52,6 +56,7 @@ run "tests\transcheck.exe `"$Model`" tests\data\test.wav"
 run "tests\growcheck.exe `"$Model`" tests\data\test.wav"
 run "tests\sentcheck.exe `"$Model`" tests\data\test.wav"
 $env:PKTITO_GPU = $wasGpu
+run "tests\voicecheck.exe"
 
 cmd /c "pktito-c.exe -m $tiny --json tests\pkfcheck.wav > tests\pkfcheck.json"
 $r = $LASTEXITCODE
@@ -107,6 +112,26 @@ if (-not $ok) { 'pktito-c: FAIL on a model and a WAV named past ASCII'; exit 1 }
 'pktito-c: a model and a WAV named past ASCII, from its command line and $PKTITO_MODEL'
 Remove-Item tests\pkfcheck.wav, tests\pkfcheck.json
 
+# a voice's embedding: the tiny embedder's and B2's, ref's numbers on one
+# thread and on every core
+foreach ($t in '', '-t 1 ') {
+    cmd /c "pktito-c.exe embed $t-m $tinyembed --at 10 --seconds 2 tests\data\test.wav > tests\e.out"
+    if (-not (same tests\e.out tests\data\test.tiny-embed.txt)) {
+        "pktito-c embed: FAIL - the tiny embedder's differ from tests\data\test.tiny-embed.txt"; exit 1
+    }
+}
+"pktito-c embed: the tiny embedder's numbers are ref's"
+if (-not $Embed -or -not (Test-Path $Embed)) { "test.wav: no $Embed - skipped" } else {
+    foreach ($t in '', '-t 1 ') {
+        cmd /c "pktito-c.exe embed $t-m `"$Embed`" --at 20 --seconds 4 tests\data\test.wav > tests\e.out"
+        if (-not (same tests\e.out tests\data\test.b2.txt)) {
+            "test.wav: FAIL - B2's embedding differs from tests\data\test.b2.txt"; exit 1
+        }
+    }
+    "test.wav: B2's embedding of 4 s is ref's"
+}
+Remove-Item tests\e.out
+
 cmd /c "pktito-c.exe probs -m `"$Model`" tests\data\test.wav > tests\probs.out"
 if (-not (same tests\probs.out tests\data\test.probs.txt)) {
     'test.wav: FAIL - VAD probabilities differ from tests\data\test.probs.txt'; exit 1
@@ -153,6 +178,26 @@ $env:PKTITO_GPU = '0'
 rc 1 "pktito-c.exe --gpu -m `"$Model`" tests\data\test.wav"
 $env:PKTITO_GPU = $wasGpuEnv
 'pktito-c: ends 2 for a command line it cannot act on and 1 for a run that failed; PKTITO_GPU=0 keeps --gpu off the GPU'
+# the speaker embedder has the CPU's path alone: embed, and bench with its model, take --cpu
+# and refuse --gpu and --npu, and every option that is a transcript's; --at and --seconds are
+# its own, refused of a transcript and of bench with a recognizer's model; a model of the
+# wrong kind is a run that failed
+rc 0 "pktito-c.exe embed --cpu -m $tinyembed --seconds 2 tests\data\test.wav"
+rc 0 "pktito-c.exe bench --cpu -m $tinyembed --seconds 2 tests\data\test.wav"
+foreach ($x in '--gpu', '--npu', '--fast', '--json', '--speakers', '--no-retry', '--max-chunk 20', '--encoder x.qnn') {
+    rc 2 "pktito-c.exe embed $x -m $tinyembed --seconds 2 tests\data\test.wav"
+    rc 2 "pktito-c.exe bench $x -m $tinyembed --seconds 2 tests\data\test.wav"
+}
+rc 2 "pktito-c.exe embed --cosine -m $tinyembed tests\data\test.wav"
+rc 2 "pktito-c.exe embed --at -m $tinyembed tests\data\test.wav"
+rc 2 "pktito-c.exe --at 0 -m `"$Model`" tests\data\test.wav"
+rc 2 "pktito-c.exe bench --seconds 2 -m `"$Model`" tests\data\test.wav"
+rc 2 "pktito-c.exe bench --speakers --seconds 2 --diarizer $tinydiar tests\data\test.wav"
+rc 1 "pktito-c.exe embed tests\data\test.wav"
+rc 1 "pktito-c.exe embed -m `"$Model`" tests\data\test.wav"
+rc 1 "pktito-c.exe -m $tinyembed tests\data\test.wav"
+rc 1 "pktito-c.exe embed -m $tinyembed --at 100 tests\data\test.wav"
+"pktito-c embed: --cpu or no device, and --gpu, --npu and a transcript's options end 2; a model of the wrong kind ends 1"
 cmd /c "pktito-c.exe --cpu -m `"$Model`" tests\data\test.wav > $g-cpu.txt"
 $gok = -not $LASTEXITCODE
 if ($gok) { cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > $g-def1.json"; $gok = -not $LASTEXITCODE }

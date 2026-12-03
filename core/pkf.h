@@ -1,7 +1,8 @@
 /* pktito's model file (.pkf): a Parakeet TDT model, its vocabulary, and the
  * Silero VAD that cuts long recordings into its input, in one file, with a
  * table saying where every number in it came from; or a diarizer's, the
- * "sortformer" architecture at the end. Plain C11;
+ * "sortformer" architecture, or a speaker embedder's, "redimnet2", at the
+ * end. Plain C11;
  * tools/pktito_tools/pkf.py mirrors these structs and writes the file.
  *
  *   [pk_header]                      256 bytes
@@ -16,7 +17,8 @@
  * it lies. Every offset is from the start of the file. Integers and floats
  * are little-endian; the engine refuses to build for a big-endian target.
  *
- * The header names the architecture ("parakeet-tdt", or "sortformer") and
+ * The header names the architecture ("parakeet-tdt", "sortformer" or
+ * "redimnet2") and
  * every shape the engine needs is a param, so the engine binds tensors to
  * shapes it derived itself and never takes one from a descriptor on trust
  * (core/model.c).
@@ -134,6 +136,49 @@
  *   head.hidden [R][R] q8, .b [R]
  *   head.out [S16][R] q8, .b [S16]  a row a speaker, the rows past n_spk zero
  *   sil [D] f32                     the learned silence frame of the cache
+ *
+ * ------------------------------------------------------------ redimnet2 --
+ *
+ * A speaker embedder: PalabraAI's ReDimNet2, any of B0 to B6 (core/embed.c;
+ * tools/pktito_tools/redimnet2.py writes it). The same header, types and
+ * tables, with no vocabulary and no VAD. Its params:
+ *
+ *   sample_rate n_fft win_length hop_length n_mels         the features
+ *   feat_eps (f32) norm_signal preemph                      (the last two 0 or 1)
+ *   channels n_stages                                       the stem's C, the stages
+ *   s<i>.sf s<i>.st s<i>.blocks s<i>.exp s<i>.red           stage i's frequency and
+ *                                                           time strides, residual
+ *                                                           blocks, channel expansion,
+ *                                                           and its time context's
+ *                                                           reduction (0: none)
+ *   pool_2d bottleneck embed_dim                            the head
+ *
+ * Its tensors are the checkpoint's own, unfolded, a kernel [out][in x taps]
+ * as PyTorch flattens it; each is f32, or for a kernel q8 padded to 16 rows
+ * and 32 columns, the engine taking either. C = channels, F = n_mels, CF =
+ * C F; stage i's channels c and bands f after its strides, cexp = c exp,
+ * hC = CF / red; B = bottleneck, E = embed_dim, bins = n_fft / 2:
+ *
+ *   spec.preemph [2]                the pre-emphasis filter (with preemph)
+ *   spec.re, spec.im [bins][win]    the DFT's cos and sin, windowed (Hamming)
+ *   spec.mel [F][bins]              the mel filterbank
+ *   stem.w [C][9], .b, stem.ln.w, .b [C]   the 3x3 convolution and its layer norm
+ *   s<i>.mix [i+1][CF]              the weights of the outputs before it
+ *   s<i>.down.w [cexp][sf stt], .b  the strided convolution (stt: the time
+ *                                   strides of stages 0 to i multiplied)
+ *   s<i>.b<j>.dw1, .dw2 [cexp][9]   a residual block's depthwise 3x3s, and
+ *   s<i>.b<j>.pw1.w, .pw2.w [cexp][cexp], .b; .bn1.w .b .mean .var, .bn2.*
+ *   s<i>.proj.w [c][cexp], .b; s<i>.proj.bn.*   back to c (exp > 1)
+ *   s<i>.t.red.w [hC][CF], .b; s<i>.t.red.ln.w, .b   the time context (red > 0)
+ *   s<i>.t.c<k>.dw.w [hC][K], .b; .bn.*; .pw.w [hC][hC], .b   K = 7, 19, 31, 59
+ *   s<i>.t.att.q .k .v .o .w [hC][hC], .b; s<i>.t.ln1.w, .b
+ *   s<i>.t.up.w, s<i>.t.down.w [hC][hC], .b; s<i>.t.ln2.w, .b
+ *   s<i>.t.exp.w [CF][hC], .b
+ *   fin.mix [n_stages+1][CF]
+ *   pool.l1.w [B][3 CF], .b; pool.l2.w [CF][B], .b   the attentive pooling
+ *   head.bn.* [2 CF]; head.w [E][2 CF], .b
+ *
+ * and each q8 tensor's .scale beside it.
  */
 #ifndef PK_PKF_H
 #define PK_PKF_H
@@ -155,7 +200,7 @@ enum { PK_PIECE_NORMAL = 1, PK_PIECE_UNKNOWN = 2, PK_PIECE_CONTROL = 3,
 
 typedef struct {
     uint32_t magic, version;
-    char     arch[32];            /* NUL-terminated: "parakeet-tdt" or "sortformer" */
+    char     arch[32];            /* NUL-terminated: "parakeet-tdt", "sortformer" or "redimnet2" */
     char     name[64];            /* NUL-terminated: "parakeet-tdt-0.6b-v2" */
     uint32_t n_params, n_tensors;
     uint64_t params_off, tensors_off;

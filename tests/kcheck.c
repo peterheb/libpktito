@@ -762,6 +762,78 @@ static void f32_wide_cases(void) {
     pk_pool_free(pool);
 }
 
+/* The speaker embedder's kernels (backend/kernels.h), at widths that are
+ * multiples of nothing. A backend that leaves one NULL runs ref's, so its
+ * case passes by construction until a backend gives it one of its own. */
+#define EK(fn) (kt->fn ? kt->fn : kr->fn)
+static void embed_cases(void) {
+    for (int rep = 0; rep < 40; rep++) {
+        uint32_t T = 1 + rnd() % 30;
+        uint32_t F = 1 + rnd() % 20;
+        uint32_t C = 1 + rnd() % 50;
+        uint32_t kt_ = 1 + 2 * (rnd() % (rep % 4 == 3 ? 30 : 3));
+        uint32_t kf = rep % 3 ? 3 : 1;
+        int dw = rnd() % 4 != 0;
+        int bias = rnd() % 2;
+        uint32_t t0 = rnd() % T;
+        uint32_t t1 = t0 + 1 + rnd() % (T - t0);
+        const size_t img = (size_t)T * F * C;
+        float *x = xmalloc(img * 4), *w = xmalloc((size_t)C * kt_ * kf * 4), *b = xmalloc(C * 4);
+        float *o1 = xmalloc(img * 4), *o2 = xmalloc(img * 4);
+        for (size_t i = 0; i < img; i++) x[i] = awkward(2.0f);
+        for (size_t i = 0; i < (size_t)C * kt_ * kf; i++) w[i] = awkward(1.0f);
+        for (uint32_t i = 0; i < C; i++) b[i] = awkward(1.0f);
+        memset(o1, 0, img * 4);
+        memset(o2, 0, img * 4);
+        EK(dwconv2d)(o1, x, T, F, C, dw, w, bias ? b : NULL, kt_, kf, t0, t1);
+        kr->dwconv2d(o2, x, T, F, C, dw, w, bias ? b : NULL, kt_, kf, t0, t1);
+        same("dwconv2d", o1, o2, img, 4);
+
+        /* the patch convolution: To x Fo from (To kt) x (Fo kf), Co a multiple of Ci */
+        uint32_t pt = 1 + rnd() % 4, pf = 1 + rnd() % 3;
+        uint32_t To = 1 + rnd() % 8, Fo = 1 + rnd() % 8;
+        uint32_t Ci = 1 + rnd() % 12, Co = Ci * (1 + rnd() % 4);
+        const size_t ni = (size_t)To * pt * Fo * pf * Ci, no = (size_t)To * Fo * Co;
+        float *px = xmalloc(ni * 4), *pw = xmalloc((size_t)Co * pt * pf * 4), *pb = xmalloc(Co * 4);
+        float *q1 = xmalloc(no * 4), *q2 = xmalloc(no * 4);
+        for (size_t i = 0; i < ni; i++) px[i] = awkward(2.0f);
+        for (size_t i = 0; i < (size_t)Co * pt * pf; i++) pw[i] = awkward(1.0f);
+        for (uint32_t i = 0; i < Co; i++) pb[i] = awkward(1.0f);
+        EK(patchconv)(q1, px, Fo, Ci, Co, pw, pb, pt, pf, 0, To);
+        kr->patchconv(q2, px, Fo, Ci, Co, pw, pb, pt, pf, 0, To);
+        same("patchconv", q1, q2, no, 4);
+
+        /* the scale and shift, alone, without its shift and added; the
+         * layer norm of any width, in place */
+        const size_t P = (size_t)T * F;
+        int add = rnd() % 2;
+        memcpy(o1, x, img * 4);
+        memcpy(o2, x, img * 4);
+        EK(chanscale)(o1, x, P, C, w, add ? NULL : b, add);
+        kr->chanscale(o2, x, P, C, w, add ? NULL : b, add);
+        same("chanscale", o1, o2, img, 4);
+        EK(layernorm_div)(o1, C, x, C, (uint32_t)P, C, w, b, 1e-6f);
+        kr->layernorm_div(o2, C, x, C, (uint32_t)P, C, w, b, 1e-6f);
+        same("layernorm_div", o1, o2, img, 4);
+        EK(layernorm_div)(o1, C, o1, C, (uint32_t)P, C, w, b, 1e-6f);
+        kr->layernorm_div(o2, C, o2, C, (uint32_t)P, C, w, b, 1e-6f);
+        same("layernorm_div in place", o1, o2, img, 4);
+        memcpy(o1, x, img * 4);
+        memcpy(o2, x, img * 4);
+        EK(gelu_tanh)(o1, img);
+        kr->gelu_tanh(o2, img);
+        same("gelu_tanh", o1, o2, img, 4);
+        memcpy(o1, x, img * 4);
+        memcpy(o2, x, img * 4);
+        EK(tanh)(o1, img);
+        kr->tanh(o2, img);
+        same("tanh", o1, o2, img, 4);
+        xfree(x); xfree(w); xfree(b); xfree(o1); xfree(o2);
+        xfree(px); xfree(pw); xfree(pb); xfree(q1); xfree(q2);
+    }
+}
+#undef EK
+
 static void run(const char *model) {
     /* each rnd() in a statement of its own: the order a compiler evaluates
      * a call's arguments in is its own, and the cases should be the same
@@ -808,6 +880,7 @@ static void run(const char *model) {
     shared_cases();
     f32_wide_cases();       /* likewise */
     scores_cases();         /* likewise */
+    embed_cases();          /* likewise */
 }
 
 /* Each backend sees the same cases: the generator starts again for each.

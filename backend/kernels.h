@@ -246,6 +246,86 @@ void pk_k_stft(float *out, size_t os, const float *const *x, uint32_t count,
 void pk_k_resample(float *y, const float *x, uint32_t nb, uint32_t orig, uint32_t nw, const float *k,
                    const size_t *at, const uint32_t *first, const uint32_t *len);
 
+/* ------------------------------------------------- the speaker embedder --
+ *
+ * ReDimNet2's operations besides its matrix products, which are
+ * pk_k_gemm_f32's (core/embed.c). Its activations are channel-last: an
+ * image of T rows (frames) by F columns (bands) of C channels is
+ * x[(t * F + f) * C + c], and a 1-D sequence the same with F = 1. Widths
+ * are whatever the model's are (20 channels, 36, 9 taps), none a multiple
+ * of anything.
+ *
+ * Each product here is rounded and then added, never fused: the model's
+ * arithmetic is float32 and its parity is PyTorch's to fp32 rounding, not
+ * to the bit, so nothing is gained by fmaf, and ref built for x86 without
+ * -mfma would pay pk_fmaf_soft's dozen double operations a tap.
+ *
+ * These are new kernels, and a backend may leave any of them NULL in its
+ * table: backend/kernels.c then runs ref's, whose bits it trivially has. A
+ * backend gives one its own only where it measures faster, to ref's bits
+ * like every kernel (tests/kcheck). */
+
+/* A depthwise convolution over a T x F image of C channels, a kt x kf
+ * kernel (both odd) zero-padded to the image's size, rows [t0, t1) of out:
+ *
+ *   acc = 0
+ *   for i < kf, j < kt (i outer), the taps inside the image:
+ *       acc = acc + w[c*kf*kt + i*kt + j] * in(t + j - kt/2, f + i - kf/2)
+ *   out[(t*F + f)*C + c] = b ? acc + b[c] : acc
+ *
+ * in(t, f) is channel c of x, or with depthwise 0 the one channel of an
+ * image of one, x[t*F + f], that every output channel reads (the stem's).
+ * w is PyTorch's [C][1][kf][kt] (frequency, then time). out does not
+ * overlap x. */
+void pk_k_dwconv2d(float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, int depthwise,
+                   const float *w, const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1);
+
+/* The strided convolution a stage begins with: an image of T kt rows by F
+ * kf columns of Ci channels to T x F of Co, over patches of kt x kf that
+ * meet without overlapping, each output channel o reading input channel
+ * o / (Co / Ci) alone (groups of one input channel), rows [t0, t1):
+ *
+ *   acc = 0
+ *   for i < kf, j < kt (i outer):
+ *       acc = acc + w[o*kf*kt + i*kt + j] * x[((t*kt + j)*F*kf + f*kf + i)*Ci + o / (Co/Ci)]
+ *   out[(t*F + f)*Co + o] = acc + b[o]
+ *
+ * Co is a multiple of Ci. */
+void pk_k_patchconv(float *out, const float *x, uint32_t F, uint32_t Ci, uint32_t Co, const float *w,
+                    const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1);
+
+/* A scale and a shift for each of C channels over P positions:
+ *
+ *   v = x[p*C + c] * a[c]
+ *   if b:   v = v + b[c]
+ *   if add: v = out[p*C + c] + v
+ *   out[p*C + c] = v
+ *
+ * a BatchNorm at inference (a and b its affine, torch's alpha and beta)
+ * and, with add, a stage's mix of the outputs before it. out may be x. */
+void pk_k_chanscale(float *out, const float *x, size_t P, uint32_t C, const float *a, const float *b,
+                    int add);
+
+/* A layer norm of T rows of any width n, row t at x + t * xs, into out + t
+ * * os (which may be x), as ReDimNet2's own LayerNorm divides:
+ *
+ *   mean = sum(x) / n
+ *   var  = sum((x - mean)^2) / n
+ *   out  = (x - mean) / sqrtf(var + eps) * w + b    (left to right)
+ *
+ * both sums in PK_LANES lanes, as pk_k_layernorm's, the elements past the
+ * last whole sixteen in the lanes they fall in. */
+void pk_k_layernorm_div(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                        const float *w, const float *b, float eps);
+
+/* Transformers' gelu_new, tanh's GELU, in place over n, in torch's order:
+ *   x = (0.5f * x) * (1.0f + pk_tanhf(s * (x + 0.044715f * (x * x * x))))
+ * with s = sqrt(2 / pi) rounded to float, as torch takes Python's double. */
+void pk_k_gelu_tanh(float *x, size_t n);
+
+/* x[i] = pk_tanhf(x[i]), in place over n: the attentive pooling's */
+void pk_k_tanh(float *x, size_t n);
+
 /* ------------------------------------------------------------ backends --
  *
  * Every function above is a call through the table of the backend in use.
@@ -300,6 +380,17 @@ typedef struct {
                  const pk_fft *f, float *scratch);
     void (*resample)(float *y, const float *x, uint32_t nb, uint32_t orig, uint32_t nw, const float *k,
                      const size_t *at, const uint32_t *first, const uint32_t *len);
+    /* the speaker embedder's, NULL for ref's (above) */
+    void (*dwconv2d)(float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, int depthwise,
+                     const float *w, const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1);
+    void (*patchconv)(float *out, const float *x, uint32_t F, uint32_t Ci, uint32_t Co, const float *w,
+                      const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1);
+    void (*chanscale)(float *out, const float *x, size_t P, uint32_t C, const float *a, const float *b,
+                      int add);
+    void (*layernorm_div)(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                          const float *w, const float *b, float eps);
+    void (*gelu_tanh)(float *x, size_t n);
+    void (*tanh)(float *x, size_t n);
 } pk_kernels;
 
 extern const pk_kernels pk_kernels_ref, pk_kernels_neon, pk_kernels_neon_dp, pk_kernels_neon_sve,

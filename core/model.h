@@ -88,6 +88,77 @@ typedef struct {
     const float *sil;          /* [d_model]: the learned silence frame */
 } pk_diarw;
 
+/* ------------------------------------------------ the speaker embedder --- */
+
+/* ReDimNet2's network (core/embed.c), as core/model.c builds it from a
+ * "redimnet2" file: every weight float32, its q8 kernels expanded, and
+ * what torch computes from the weights once - the BatchNorms' affine, the
+ * stage mixes' softmax - computed once at load. */
+
+/* The most stages a file may have: ReDimNet2's B0 to B6 have six */
+#define PK_EMB_STAGES 8
+/* A time context block's ConvNeXt-like blocks, and its attention's heads:
+ * constants of ReDimNet2's code ('conv+att'), not of a checkpoint */
+#define PK_EMB_CNX 4
+#define PK_EMB_HEADS 4
+
+/* A 1x1 convolution or a linear layer as pk_k_gemm_f32 takes it: w in
+ * panels of 16 rows, [rows16 / 16][n][16], the rows past rows zero; b
+ * [rows16], the same */
+typedef struct {
+    float   *w, *b;
+    uint32_t rows, rows16, n;
+} pk_lin;
+
+typedef struct {                 /* a 2-D residual block (basic_resnet) */
+    float *dw1, *dw2;            /* [c][9], the 3x3 depthwise convolutions */
+    pk_lin pw1, pw2;             /* pw2 with bn2 folded in */
+    float *bn1_a, *bn1_b;        /* bn1, after the ReLU, as a scale and shift */
+} pk_eblock;
+
+typedef struct {                 /* a ConvNeXt-like block over time */
+    float *dw, *dw_b;            /* [hC][k] and [hC], the BatchNorm folded in */
+    pk_lin pw;
+    uint32_t k;
+} pk_ecnx;
+
+typedef struct {                 /* a time context block ('conv+att') */
+    uint32_t hC;
+    pk_lin red, exp;             /* CF to hC, and back */
+    float *red_lnw, *red_lnb;
+    pk_ecnx cnx[PK_EMB_CNX];
+    pk_lin q, k, v, o, up, down; /* the Transformer layer */
+    float *ln1w, *ln1b, *ln2w, *ln2b;
+} pk_etcm;
+
+typedef struct {
+    uint32_t sf, st, stt, blocks, exp;   /* strides (stt the time's from the first), blocks */
+    uint32_t c_in, f_in, c, f, cexp;     /* the 2-D shape in, out, and inside the blocks */
+    float   *mix;                /* [stage + 1][CF]: the outputs before it, softmaxed */
+    float   *down_w, *down_b;    /* [cexp][sf stt], the strided convolution */
+    pk_eblock *b;                /* [blocks] */
+    pk_lin   proj;               /* cexp to c, its BatchNorm folded in; rows 0 if exp is 1 */
+    pk_etcm *t;                  /* or NULL: a stage without one */
+} pk_estage;
+
+typedef struct {
+    uint32_t win, bins, C, CF, n_stages, embed_dim, bottleneck, time_stride, c_last, f_last;
+    int      norm_signal, preemph, pool_2d;
+    float    eps;                /* the features' guard */
+    float    pre[2];             /* the pre-emphasis filter, x[i-1] and x[i]'s */
+    pk_lin   dft;                /* [2 bins][win]: the cos rows, then the sin rows, windowed */
+    pk_lin   mel;                /* [F][bins] */
+    float   *stem_w, *stem_b, *stem_lnw, *stem_lnb;
+    pk_estage st[PK_EMB_STAGES];
+    float   *fin_mix;            /* [n_stages + 1][CF] */
+    pk_lin   l1x, l1s, l2;       /* the pooling's attention: linear1 split into its
+                                    columns on the frames and on their mean and std */
+    float   *hbn_a, *hbn_b;      /* the head's BatchNorm */
+    pk_lin   head;
+    void   **mem;                /* what the load allocated, freed with the model */
+    size_t   n_mem, cap_mem;
+} pk_embw;
+
 /* ------------------------------------------------------------ a model --- */
 
 #define PK_MAX_DUR 16
@@ -144,6 +215,10 @@ struct pk_model {
     pk_vadw vad;
 
     pk_diarw dw;               /* a diarizer's network and cache (diar) */
+
+    int      embedder;         /* a speaker embedder's ("redimnet2"): sample_rate, n_fft,
+                                  hop, n_mels and ew below, nothing else */
+    pk_embw  ew;
 };
 
 /* Every byte-level rule core/pkf.h states, on a whole file in memory: 0, or

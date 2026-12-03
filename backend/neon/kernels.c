@@ -2297,6 +2297,393 @@ static void k_resample(float *y, const float *x, uint32_t nb, uint32_t orig, uin
         }
 }
 
+/* ------------------------------------------------- the speaker embedder --- */
+
+/* The embedder's convolutions put four channels of one position in a
+ * vector's lanes, and each lane runs ref's chain for its channel: the sum
+ * from 0, a product rounded (FMUL) and then added (FADD) for each tap in
+ * ref's order, the bias last. Ref does not fuse these, so no FMLA. A width
+ * that is not a multiple of four (B2's are 20, 36, 40) ends with a vector
+ * over its last four channels, which computes again what the vector before
+ * it wrote.
+ *
+ * The weights are [channels][taps], and a vector wants one tap of four
+ * channels: a call turns them onto its stack first, a vector's taps in a
+ * row, E_WT floats at a time. A kernel of more than E_TAPS taps, or an
+ * image of fewer than four channels, is ref's. */
+#define E_WT 4096               /* 16 KB of a call's stack */
+#define E_TAPS 192              /* 3 x 63, and what tests/kcheck's 3 x 59 asks */
+
+/* where vector i of a width C begins */
+static inline uint32_t e_vec(uint32_t i, uint32_t C) { return 4 * i + 4 <= C ? 4 * i : C - 4; }
+
+/* w, [C][K], turned for vectors [i0, i0 + nv): wt[(i K + k) 4 + l] is tap
+ * k of channel e_vec(i0 + i) + l, and ch[i] that vector's first channel */
+static void e_turn(float *wt, uint32_t *ch, const float *w, uint32_t C, uint32_t K, uint32_t i0, uint32_t nv) {
+    for (uint32_t i = 0; i < nv; i++) {
+        const float *wc = w + (size_t)(ch[i] = e_vec(i0 + i, C)) * K;
+        float *o = wt + (size_t)i * K * 4;
+        uint32_t k = 0;
+        for (; k + 4 <= K; k += 4) {
+            float32x4_t r[4] = { vld1q_f32(wc + k), vld1q_f32(wc + K + k), vld1q_f32(wc + 2 * (size_t)K + k),
+                                 vld1q_f32(wc + 3 * (size_t)K + k) };
+            transpose4(r);
+            for (int q = 0; q < 4; q++) vst1q_f32(o + 4 * (k + q), r[q]);
+        }
+        for (; k < K; k++)
+            for (int l = 0; l < 4; l++) o[4 * k + l] = wc[(size_t)l * K + k];
+    }
+}
+
+/* Two positions a tile, side by side along f, share each weight vector's
+ * load: twelve loads for eight multiply-adds of vectors where one position
+ * has sixteen. Taken where it measured faster under each compiler its
+ * board has: -9% of an embedding at one thread on the M4 Pro (neon-sme),
+ * -4 to -6% on GB10 (neon-sve). Not in the A76's build: pi5a's four
+ * threads are 2.8% slower with it under clang 19, though one thread is
+ * 2.4% faster under gcc 14. The other builds' cores are not measured
+ * (CLIMB.md, 2026-12-03). */
+#if defined(PK_NEON_SME) || defined(PK_NEON_SVE)
+#define E_PAIR 1
+#else
+#define E_PAIR 0
+#endif
+
+/* NV vectors of NP positions of a depthwise convolution, side by side
+ * along f, their sums in registers (NV NP of them, eight at most: eight
+ * of one position measured no faster, CLIMB.md, 2026-12-03): the
+ * positions' nk taps inside the image, tap[n] at off[n] floats from the
+ * position in x, in ref's order. xin is the first position's first
+ * channel, or with depthwise 0 the image's one for it; a position is cs
+ * floats of x. */
+static inline __attribute__((always_inline))
+void dw2_tile(float *o, const float *xin, const float *wt, const float *b, const uint32_t *ch,
+              const ptrdiff_t *off, const uint16_t *tap, uint32_t nk, uint32_t K, size_t cs, uint32_t C,
+              const int depthwise, const int NV, const int NP) {
+    float32x4_t acc[8], xv[2];
+    for (int m = 0; m < NV * NP; m++) acc[m] = vdupq_n_f32(0.0f);
+    for (uint32_t n = 0; n < nk; n++) {
+        const float *xn = xin + off[n], *wn = wt + 4 * (size_t)tap[n];
+        for (int p = 0; p < NP; p++) xv[p] = vld1q_dup_f32(xn + p);
+        for (int m = 0; m < NV; m++) {
+            const float32x4_t wv = vld1q_f32(wn + (size_t)m * 4 * K);
+            for (int p = 0; p < NP; p++) {
+                const float32x4_t v = depthwise ? vld1q_f32(xn + p * cs + ch[m]) : xv[p];
+                acc[p * NV + m] = vaddq_f32(acc[p * NV + m], vmulq_f32(wv, v));
+            }
+        }
+    }
+    for (int p = 0; p < NP; p++)
+        for (int m = 0; m < NV; m++) {
+            const float32x4_t a = acc[p * NV + m];
+            vst1q_f32(o + (size_t)p * C + ch[m], b ? vaddq_f32(a, vld1q_f32(b + ch[m])) : a);
+        }
+}
+
+/* the nv vectors of NP positions, in tiles */
+static inline __attribute__((always_inline))
+void dw2_at(float *o, const float *xin, const float *wt, const float *b, const uint32_t *ch, uint32_t nv,
+            const ptrdiff_t *off, const uint16_t *tap, uint32_t nk, uint32_t K, size_t cs, uint32_t C,
+            const int depthwise, const int NP) {
+    uint32_t i = 0;
+    for (; i + 4 <= nv; i += 4)
+        dw2_tile(o, xin, wt + (size_t)i * 4 * K, b, ch + i, off, tap, nk, K, cs, C, depthwise, 4, NP);
+    if (i + 2 <= nv) {
+        dw2_tile(o, xin, wt + (size_t)i * 4 * K, b, ch + i, off, tap, nk, K, cs, C, depthwise, 2, NP);
+        i += 2;
+    }
+    if (i < nv) dw2_tile(o, xin, wt + (size_t)i * 4 * K, b, ch + i, off, tap, nk, K, cs, C, depthwise, 1, NP);
+}
+
+/* rows [t0, t1) of one block of nv vectors, whose weights wt holds */
+static inline __attribute__((always_inline))
+void dw2_rows(float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, const float *wt,
+              const uint32_t *ch, uint32_t nv, const float *b, uint32_t kt, uint32_t kf, uint32_t t0,
+              uint32_t t1, const int depthwise) {
+    const uint32_t K = kt * kf, ht = kt / 2, hf = kf / 2;
+    const size_t cs = depthwise ? C : 1;
+    /* every tap; the taps of a row's positions away from the image's two
+     * sides, which are every tap but in the first and last rows; and the
+     * taps of a position at a side */
+    ptrdiff_t off_in[E_TAPS], off_row[E_TAPS], off_at[E_TAPS];
+    uint16_t tap_in[E_TAPS], tap_row[E_TAPS], tap_at[E_TAPS];
+    for (uint32_t i = 0; i < kf; i++)
+        for (uint32_t j = 0; j < kt; j++) {
+            off_in[i * kt + j] = (((ptrdiff_t)j - ht) * F + ((ptrdiff_t)i - hf)) * (ptrdiff_t)cs;
+            tap_in[i * kt + j] = (uint16_t)(i * kt + j);
+        }
+    for (uint32_t t = t0; t < t1; t++) {
+        const uint32_t jlo = t < ht ? ht - t : 0, jhi = T - t + ht < kt ? T - t + ht : kt;
+        const ptrdiff_t *off_t = off_in;
+        const uint16_t *tap_t = tap_in;
+        uint32_t nk_t = K;
+        if (jlo || jhi < kt) {
+            nk_t = 0;
+            for (uint32_t i = 0; i < kf; i++)
+                for (uint32_t j = jlo; j < jhi; j++) {
+                    tap_row[nk_t] = tap_in[i * kt + j];
+                    off_row[nk_t++] = off_in[i * kt + j];
+                }
+            off_t = off_row;
+            tap_t = tap_row;
+        }
+        for (uint32_t f = 0; f < F; f++) {
+            const uint32_t ilo = f < hf ? hf - f : 0, ihi = F - f + hf < kf ? F - f + hf : kf;
+            const float *xin = x + ((size_t)t * F + f) * cs;
+            float *o = out + ((size_t)t * F + f) * C;
+            if (ilo || ihi < kf) {
+                uint32_t nk = 0;
+                for (uint32_t i = ilo; i < ihi; i++)
+                    for (uint32_t j = jlo; j < jhi; j++) {
+                        tap_at[nk] = tap_in[i * kt + j];
+                        off_at[nk++] = off_in[i * kt + j];
+                    }
+                dw2_at(o, xin, wt, b, ch, nv, off_at, tap_at, nk, K, cs, C, depthwise, 1);
+            } else if (E_PAIR && F - (f + 1) + hf >= kf) { /* the next is away from the sides too */
+                dw2_at(o, xin, wt, b, ch, nv, off_t, tap_t, nk_t, K, cs, C, depthwise, 2);
+                f++;
+            } else {
+                dw2_at(o, xin, wt, b, ch, nv, off_t, tap_t, nk_t, K, cs, C, depthwise, 1);
+            }
+        }
+    }
+}
+
+static void k_dwconv2d(float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, int depthwise,
+                       const float *w, const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    const uint32_t K = kt * kf;
+    if (C < 4 || K > E_TAPS) {
+        pk_kernels_ref.dwconv2d(out, x, T, F, C, depthwise, w, b, kt, kf, t0, t1);
+        return;
+    }
+    /* the vectors, and those a block of turned weights holds */
+    const uint32_t nv = (C + 3) / 4, vb = E_WT / (4 * K);
+    float wt[E_WT];
+    uint32_t ch[E_WT / 4];
+    for (uint32_t i0 = 0; i0 < nv; i0 += vb) {
+        const uint32_t n = nv - i0 < vb ? nv - i0 : vb;
+        e_turn(wt, ch, w, C, K, i0, n);
+        if (depthwise)
+            dw2_rows(out, x, T, F, C, wt, ch, n, b, kt, kf, t0, t1, 1);
+        else
+            dw2_rows(out, x, T, F, C, wt, ch, n, b, kt, kf, t0, t1, 0);
+    }
+}
+
+/* The strided convolution, the same chains over a patch's K taps, none of
+ * them outside the image. Output o reads input channel o / (Co / Ci): a
+ * vector loads the four inputs from ci[m] on and, where Co is not Ci
+ * (`same` 0), TBL puts in each lane the one its output reads. */
+#define E_PV 256                /* the vectors a block has a lane table for */
+
+static inline __attribute__((always_inline))
+void pc_tile(float *o, const float *xin, const float *wt, const float *b, const uint32_t *ch,
+             const uint32_t *ci, const uint8x16_t *lane, const ptrdiff_t *off, uint32_t K,
+             const int same, const int NV) {
+    float32x4_t acc[4];
+    uint8x16_t ln[4];
+    for (int m = 0; m < NV; m++) {
+        acc[m] = vdupq_n_f32(0.0f);
+        ln[m] = lane[m];
+    }
+    for (uint32_t n = 0; n < K; n++) {
+        const float *xn = xin + off[n], *wn = wt + 4 * (size_t)n;
+        for (int m = 0; m < NV; m++) {
+            float32x4_t v = vld1q_f32(xn + ci[m]);
+            if (!same)
+                v = vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(v), ln[m]));
+            acc[m] = vaddq_f32(acc[m], vmulq_f32(vld1q_f32(wn + (size_t)m * 4 * K), v));
+        }
+    }
+    for (int m = 0; m < NV; m++)
+        vst1q_f32(o + ch[m], vaddq_f32(acc[m], vld1q_f32(b + ch[m])));
+}
+
+static inline __attribute__((always_inline))
+void pc_rows(float *out, const float *x, uint32_t F, uint32_t Ci, uint32_t Co, const float *wt,
+             const uint32_t *ch, const uint32_t *ci, const uint8x16_t *lane, uint32_t nv, const float *b,
+             uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1, const int same) {
+    const uint32_t K = kt * kf, Fi = F * kf;
+    ptrdiff_t off[E_TAPS];
+    for (uint32_t i = 0; i < kf; i++)
+        for (uint32_t j = 0; j < kt; j++) off[i * kt + j] = (ptrdiff_t)(((size_t)j * Fi + i) * Ci);
+    for (uint32_t t = t0; t < t1; t++)
+        for (uint32_t f = 0; f < F; f++) {
+            const float *xin = x + ((size_t)t * kt * Fi + (size_t)f * kf) * Ci;
+            float *o = out + ((size_t)t * F + f) * Co;
+            uint32_t i = 0;
+            for (; i + 4 <= nv; i += 4)
+                pc_tile(o, xin, wt + (size_t)i * 4 * K, b, ch + i, ci + i, lane + i, off, K, same, 4);
+            if (i + 2 <= nv) {
+                pc_tile(o, xin, wt + (size_t)i * 4 * K, b, ch + i, ci + i, lane + i, off, K, same, 2);
+                i += 2;
+            }
+            if (i < nv)
+                pc_tile(o, xin, wt + (size_t)i * 4 * K, b, ch + i, ci + i, lane + i, off, K, same, 1);
+        }
+}
+
+static void k_patchconv(float *out, const float *x, uint32_t F, uint32_t Ci, uint32_t Co, const float *w,
+                        const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    const uint32_t K = kt * kf, g = Co / Ci;
+    /* ref's for an input of fewer than four channels, a long kernel, and
+     * widths ref's own index (c / g) would read past the position with */
+    if (Ci < 4 || Co % Ci || K > E_TAPS) {
+        pk_kernels_ref.patchconv(out, x, F, Ci, Co, w, b, kt, kf, t0, t1);
+        return;
+    }
+    const uint32_t nv = (Co + 3) / 4, vb = E_WT / (4 * K) < E_PV ? E_WT / (4 * K) : E_PV;
+    float wt[E_WT];
+    uint32_t ch[E_PV], ci[E_PV];
+    uint8x16_t lane[E_PV];
+    for (uint32_t i0 = 0; i0 < nv; i0 += vb) {
+        const uint32_t n = nv - i0 < vb ? nv - i0 : vb;
+        e_turn(wt, ch, w, Co, K, i0, n);
+        /* a vector's four inputs begin at the first it reads, or are the
+         * position's last four; lane l's is (c + l) / g, that many floats
+         * into them */
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t c = ch[i];
+            uint8_t idx[16];
+            ci[i] = c / g + 4 <= Ci ? c / g : Ci - 4;
+            for (uint32_t l = 0; l < 4; l++)
+                for (uint32_t q = 0; q < 4; q++) idx[4 * l + q] = (uint8_t)(4 * ((c + l) / g - ci[i]) + q);
+            lane[i] = vld1q_u8(idx);
+        }
+        if (g == 1)
+            pc_rows(out, x, F, Ci, Co, wt, ch, ci, lane, n, b, kt, kf, t0, t1, 1);
+        else
+            pc_rows(out, x, F, Ci, Co, wt, ch, ci, lane, n, b, kt, kf, t0, t1, 0);
+    }
+}
+
+/* ref's line on four channels: the product rounded, then the shift, then
+ * the output it is added to */
+static inline __attribute__((always_inline))
+float32x4_t cs_vec(const float *o, const float *x, const float *a, const float *b, const int shift,
+                   const int add) {
+    float32x4_t v = vmulq_f32(vld1q_f32(x), vld1q_f32(a));
+    if (shift) v = vaddq_f32(v, vld1q_f32(b));
+    if (add) v = vaddq_f32(vld1q_f32(o), v);
+    return v;
+}
+
+/* The scale and shift, four channels a vector. It works in place, so the
+ * channels past a position's last four are taken one at a time, as ref. */
+static inline __attribute__((always_inline))
+void cs_rows(float *out, const float *x, size_t P, uint32_t C, const float *a, const float *b,
+             const int shift, const int add) {
+    for (size_t p = 0; p < P; p++) {
+        const float *xp = x + p * C;
+        float *o = out + p * C;
+        uint32_t c = 0;
+        for (; c + 4 <= C; c += 4) vst1q_f32(o + c, cs_vec(o + c, xp + c, a + c, b + c, shift, add));
+        for (; c < C; c++) {
+            float v = xp[c] * a[c];
+            if (shift) v = v + b[c];
+            if (add) v = o[c] + v;
+            o[c] = v;
+        }
+    }
+}
+
+/* Sixteen lanes' sums of a row of any width, as ref's acc[i % PK_LANES]:
+ * the sixteens in four vectors, the fours past them into the vectors they
+ * fall in, and the last elements, fewer than four, into their lanes one at
+ * a time. sq: of (v - mean)^2, the product rounded and then added. */
+static inline __attribute__((always_inline))
+float ln_sum(const float *v, uint32_t n, float mean, const int sq) {
+    const float32x4_t mv = vdupq_n_f32(mean);
+    float32x4_t a[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        for (int q = 0; q < 4; q++) {
+            float32x4_t c = vld1q_f32(v + i + 4 * q);
+            if (sq) {
+                c = vsubq_f32(c, mv);
+                c = vmulq_f32(c, c);
+            }
+            a[q] = vaddq_f32(a[q], c);
+        }
+    for (int q = 0; i + 4 <= n; i += 4, q++) {
+        float32x4_t c = vld1q_f32(v + i);
+        if (sq) {
+            c = vsubq_f32(c, mv);
+            c = vmulq_f32(c, c);
+        }
+        a[q] = vaddq_f32(a[q], c);
+    }
+    if (i < n) {
+        float lane[16];
+        for (int q = 0; q < 4; q++) vst1q_f32(lane + 4 * q, a[q]);
+        for (; i < n; i++) {
+            float c = v[i];
+            if (sq) {
+                c = c - mean;
+                c = c * c;
+            }
+            lane[i % 16] += c;
+        }
+        for (int q = 0; q < 4; q++) a[q] = vld1q_f32(lane + 4 * q);
+    }
+    return lanes_sum(a[0], a[1], a[2], a[3]);
+}
+
+/* ReDimNet2's layer norm: k_layernorm's sums at any width, and each
+ * element divided by the deviation (FDIV, as ref divides), where
+ * pk_k_layernorm multiplies by its reciprocal. In place, so the elements
+ * past the last four are ref's line. */
+static void k_layernorm_div(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                            const float *w, const float *b, float eps) {
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        const float mean = ln_sum(v, n, 0.0f, 0) / (float)n;
+        const float sd = sqrtf(ln_sum(v, n, mean, 1) / (float)n + eps);
+        const float32x4_t mv = vdupq_n_f32(mean), sv = vdupq_n_f32(sd);
+        uint32_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t y = vdivq_f32(vsubq_f32(vld1q_f32(v + i), mv), sv);
+            vst1q_f32(o + i, vaddq_f32(vmulq_f32(y, vld1q_f32(w + i)), vld1q_f32(b + i)));
+        }
+        for (; i < n; i++) o[i] = (v[i] - mean) / sd * w[i] + b[i];
+    }
+}
+
+/* sqrt(2 / pi) as ref has it (backend/ref/kernels.c, PK_GELU_TANH_S) */
+#define E_GELU_S 0.7978845608028654f
+
+/* ref's k_gelu_tanh in its order: (0.5 v) (1 + tanh(s (v + 0.044715 ((v v) v)))) */
+static inline float32x4_t v_gelu_tanh(float32x4_t v) {
+    const float32x4_t v3 = vmulq_f32(vmulq_f32(v, v), v);
+    const float32x4_t u = vmulq_f32(vdupq_n_f32(E_GELU_S), vaddq_f32(v, vmulq_f32(vdupq_n_f32(0.044715f), v3)));
+    return vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), v), vaddq_f32(vdupq_n_f32(1.0f), v_tanh(u)));
+}
+
+/* Four vectors a step, as k_gelu: four chains of the polynomial and its
+ * exp in flight */
+static void k_gelu_tanh(float *x, size_t n) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        float32x4_t a = v_gelu_tanh(vld1q_f32(x + i)), b = v_gelu_tanh(vld1q_f32(x + i + 4));
+        float32x4_t c = v_gelu_tanh(vld1q_f32(x + i + 8)), d = v_gelu_tanh(vld1q_f32(x + i + 12));
+        vst1q_f32(x + i, a), vst1q_f32(x + i + 4, b), vst1q_f32(x + i + 8, c), vst1q_f32(x + i + 12, d);
+    }
+    for (; i + 4 <= n; i += 4) vst1q_f32(x + i, v_gelu_tanh(vld1q_f32(x + i)));
+    for (; i < n; i++) {
+        const float v = x[i];
+        x[i] = (0.5f * v) * (1.0f + pk_tanhf(E_GELU_S * (v + 0.044715f * (v * v * v))));
+    }
+}
+
+static void k_chanscale(float *out, const float *x, size_t P, uint32_t C, const float *a, const float *b,
+                        int add) {
+    if (b && add) cs_rows(out, x, P, C, a, b, 1, 1);
+    else if (b) cs_rows(out, x, P, C, a, b, 1, 0);
+    else if (add) cs_rows(out, x, P, C, a, a, 0, 1);
+    else cs_rows(out, x, P, C, a, a, 0, 0);
+}
+
 #if defined(PK_NEON_SME)
 /* SME2 at a streaming vector of 512 bits (core/os.c), where its product
  * measures the faster with every one of the fastest cores on it at once
@@ -2363,4 +2750,11 @@ const pk_kernels pk_kernels_neon = {
     .lstm = k_lstm,
     .stft = k_stft,
     .resample = k_resample,
+    .dwconv2d = k_dwconv2d,
+    .patchconv = k_patchconv,
+    .chanscale = k_chanscale,
+    .layernorm_div = k_layernorm_div,
+    .gelu_tanh = k_gelu_tanh,
+    /* .tanh is ref's: the embedder's 51 k values a 4 s clip in NEON were
+     * inside pi5a's spread (CLIMB.md, 2026-12-03) */
 };

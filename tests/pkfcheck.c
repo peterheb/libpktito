@@ -5,7 +5,9 @@
  * written from core/pkf.h rather than from the converter, out of the tables
  * and tensors of tests/data/tiny.pkf (`pktito-tools tiny` writes it), or of
  * tests/data/tiny-diar.pkf, the diarizer's (`pktito-tools tiny --diarizer`),
- * whose cases below are its own where a recognizer's would not apply. The
+ * or of tests/data/tiny-embed.pkf, the speaker embedder's (`pktito-tools
+ * tiny --embedder`), whose cases below are their own where a recognizer's
+ * would not apply. The
  * first check is that the writer remakes the converter's bytes exactly, so
  * the format is held to its definition from both sides. Then:
  *
@@ -34,7 +36,9 @@
  *              are not finite, the text cut at every size; the diarizer
  *              through pk_diar_run and pk_diar_feed: every length round a
  *              row's and a chunk's edges, in pieces of every size and on
- *              one thread and three, the same bits each way
+ *              one thread and three, the same bits each way; the embedder
+ *              through pk_embed_run, every length round the least it takes,
+ *              on one thread and three, the same bits each way
  *
  * and every file must load or be refused with a message - never crash,
  * never hand back a model that should have been refused. `make
@@ -61,13 +65,14 @@
 
 static int g_bad, g_cases;
 static int g_diar;                /* the tiny model is the diarizer's */
+static int g_embed;               /* the tiny model is the speaker embedder's */
 
 #define FAIL(...) do { if (g_bad++ < 40) { printf("FAIL "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 /* ------------------------------------------------------------ a writer --- */
 
 #define MAXP 64
-#define MAXT 256
+#define MAXT 512
 
 typedef struct {
     char name[PK_NAME];
@@ -265,7 +270,7 @@ static void valid_cases(const char *path) {
     int pairs = 0;
     while (pk_model_meta_at(m, pairs, &k, &v) == 0) pairs++;
     g_cases++;
-    if (strcmp(pk_model_name(m), g_diar ? "pktito-tiny-diar" : "pktito-tiny") || !pk_model_meta(m, "family")
+    if (strcmp(pk_model_name(m), g_embed ? "pktito-tiny-embed" : g_diar ? "pktito-tiny-diar" : "pktito-tiny") || !pk_model_meta(m, "family")
         || strcmp(pk_model_meta(m, "family"), "tiny") || pk_model_meta(m, "no such key") || pairs < 4)
         FAIL("the tiny model's name or metadata");
     pk_model_free(m);
@@ -400,7 +405,10 @@ static void header_cases(void) {
     CORRUPT("file_bytes one fewer", hdr(c)->file_bytes--);
     CORRUPT("another architecture", memcpy(hdr(c)->arch, "parakeet-ctc", 13));
     CORRUPT("the other model's architecture", (memset(hdr(c)->arch, 0, sizeof hdr(c)->arch),
-                                               strcpy(hdr(c)->arch, g_diar ? "parakeet-tdt" : "sortformer")));
+                                               strcpy(hdr(c)->arch, g_diar || g_embed ? "parakeet-tdt" : "sortformer")));
+    if (!g_embed)
+        CORRUPT("an embedder's architecture", (memset(hdr(c)->arch, 0, sizeof hdr(c)->arch),
+                                                strcpy(hdr(c)->arch, "redimnet2")));
     CORRUPT("architecture unterminated", memset(hdr(c)->arch, 'x', sizeof hdr(c)->arch));
     CORRUPT("bytes after the architecture", hdr(c)->arch[31] = 'x');
     CORRUPT("name empty", hdr(c)->name[0] = 0);
@@ -424,7 +432,7 @@ static void header_cases(void) {
     CORRUPT("vocab_size huge", hdr(c)->vocab_size = UINT64_MAX);
     CORRUPT("vocab_size one more", hdr(c)->vocab_size++);
     CORRUPT("vocab_size one fewer", hdr(c)->vocab_size--);
-    if (!g_diar)
+    if (!g_diar && !g_embed)
         CORRUPT("vocab_size 0", hdr(c)->vocab_size = 0);
     CORRUPT("meta_off", hdr(c)->meta_off--);
     CORRUPT("meta_size huge", hdr(c)->meta_size = UINT64_MAX - 7);
@@ -512,7 +520,13 @@ static void diar_param_cases(void) {
     expect_model("a recognizer's param", &e, 0);
 }
 
+static void embed_param_cases(void);
+
 static void param_cases(void) {
+    if (g_embed) {
+        embed_param_cases();
+        return;
+    }
     int ns = find_param(&g_m, "n_fft");
     CORRUPT("param key unterminated", memset(prm(c, 3)->key, 'x', PK_KEY));
     CORRUPT("param key empty", prm(c, 3)->key[0] = 0);
@@ -566,9 +580,10 @@ static void descriptor_cases(void) {
     CORRUPT("type huge", dsc(c, 7)->type = 0xFFFFFFFFu);
     CORRUPT("ndim 0", dsc(c, 7)->ndim = 0);
     CORRUPT("ndim 3", dsc(c, 7)->ndim = 3);
-    CORRUPT("a vector of two dims", dsc(c, find_tensor(&g_m, g_diar ? "rope.freq" : "pos.freq"))->dims[1] = 2);
+    CORRUPT("a vector of two dims",
+            dsc(c, find_tensor(&g_m, g_embed ? "stem.b" : g_diar ? "rope.freq" : "pos.freq"))->dims[1] = 2);
     CORRUPT("dim 0", dsc(c, 7)->dims[0] = 0);
-    CORRUPT("second dim 0", dsc(c, find_tensor(&g_m, "mel.fb"))->dims[1] = 0);
+    CORRUPT("second dim 0", dsc(c, find_tensor(&g_m, g_embed ? "spec.mel" : "mel.fb"))->dims[1] = 0);
     CORRUPT("offset misaligned", dsc(c, 7)->offset += 4);
     CORRUPT("offset in the tables", dsc(c, 0)->offset = 64);
     CORRUPT("offset before the data", dsc(c, 0)->offset = hdr(c)->data_off - 64);
@@ -700,6 +715,8 @@ static void poke(unsigned char *c, int t, size_t i, float v) {
 
 static void engine_cases(const pk_model *m, int deep);
 static void diar_engine_cases(const pk_model *m, int deep);
+static void embed_engine_cases(const pk_model *m, int deep);
+static void embed_meaning_cases(void);
 static void speakers_cases(const pk_model *m);
 
 static void meaning_cases(void) {
@@ -1853,6 +1870,263 @@ static void speakers_cases(const pk_model *m) {
     free(q);
 }
 
+/* ---------------------------------------------------- the speaker embedder --- */
+
+/* An embedder's params (core/model.c, bind_redimnet2): each out of its
+ * range or out of step with the tensors */
+static void embed_param_cases(void) {
+#define EP(what, key, stmt) CORRUPT(what, (void)(prm(c, find_param(&g_m, key))->stmt))
+    CORRUPT("param key unterminated", memset(prm(c, 3)->key, 'x', PK_KEY));
+    CORRUPT("param key empty", prm(c, 3)->key[0] = 0);
+    CORRUPT("a param twice", memcpy(prm(c, 4)->key, prm(c, 3)->key, PK_KEY));
+    CORRUPT("param kind 3", prm(c, 3)->kind = 3);
+    EP("sample rate 8000", "sample_rate", v.u = 8000);
+    EP("n_fft odd", "n_fft", v.u = 63);
+    EP("an n_fft the tensors do not have", "n_fft", v.u = 128);
+    EP("a window the tensors do not have", "win_length", v.u = 40);
+    EP("a window past n_fft", "win_length", v.u = 65);
+    EP("hop_length 0", "hop_length", v.u = 0);
+    EP("bands the tensors do not have", "n_mels", v.u = 24);
+    EP("feat_eps 0", "feat_eps", v.f = 0.0f);
+    EP("feat_eps NaN", "feat_eps", v.f = NAN);
+    EP("feat_eps 2", "feat_eps", v.f = 2.0f);
+    EP("norm_signal 2", "norm_signal", v.u = 2);
+    EP("no pre-emphasis, its filter there", "preemph", v.u = 0);
+    EP("channels the tensors do not have", "channels", v.u = 8);
+    EP("channels 0", "channels", v.u = 0);
+    EP("no stages", "n_stages", v.u = 0);
+    EP("9 stages", "n_stages", v.u = 9);
+    EP("a stage more than the tensors", "n_stages", v.u++);
+    EP("a stage fewer than the tensors", "n_stages", v.u--);
+    EP("a frequency stride that does not divide the bands", "s1.sf", v.u = 5);
+    EP("a time stride of 0", "s2.st", v.u = 0);
+    EP("a time stride of 17", "s2.st", v.u = 17);
+    EP("a time stride the tensors do not have", "s2.st", v.u = 3);
+    EP("a time context whose heads are not whole", "s0.red", v.u = 5);
+    EP("a time context the tensors do not have", "s1.red", v.u = 4);
+    EP("a time context past the channels", "s0.red", v.u = 49);
+    EP("no time context, its tensors there", "s0.red", v.u = 0);
+    EP("an expansion the tensors do not have", "s3.exp", v.u = 1);
+    EP("an expansion of 0", "s3.exp", v.u = 0);
+    EP("a block more than the tensors", "s2.blocks", v.u++);
+    EP("pool_2d 2", "pool_2d", v.u = 2);
+    EP("a bottleneck the tensors do not have", "bottleneck", v.u = 64);
+    EP("an embedding the tensors do not have", "embed_dim", v.u = 32);
+    EP("an embedding of 0", "embed_dim", v.u = 0);
+    EP("a float where an int is", "embed_dim", kind = PK_PARAM_F32);
+    EP("an int where a float is", "feat_eps", kind = PK_PARAM_U32);
+    EP("a param missing", "hop_length", key[9] = 'x');
+#undef EP
+    model e = g_m;
+    e.p[e.np] = e.p[find_param(&g_m, "channels")];
+    strcpy(e.p[e.np].key, "n_layers");
+    e.np++;
+    expect_model("a recognizer's param", &e, 0);
+    e = g_m;
+    e.p[e.np] = e.p[find_param(&g_m, "s0.sf")];
+    strcpy(e.p[e.np].key, "s4.sf");
+    e.np++;
+    expect_model("a stage past n_stages", &e, 0);
+}
+
+/* A byte-valid embedder's file that is not the model: a tensor missing,
+ * extra, of the wrong shape or type, a value that is not finite, a
+ * BatchNorm's variance below zero; and finite extremes the engine must
+ * run through */
+static void embed_meaning_cases(void) {
+    model e;
+    int q8 = -1;
+    for (int i = 0; i < g_m.nt && q8 < 0; i++)
+        if (g_m.t[i].type == PK_Q8)
+            q8 = i;
+    if (q8 < 0) {
+        FAIL("the tiny embedder has no q8 kernel");
+        return;
+    }
+    char q8s[PK_NAME + 8];
+    snprintf(q8s, sizeof q8s, "%s.scale", g_m.t[q8].name);
+    const char *drop[] = { "stem.w", "s0.mix", "s0.down.b", "s0.b0.bn1.var", "s2.b1.pw2.w", "s0.t.c3.dw.w",
+                           "s3.t.att.o.b", "fin.mix", "pool.l1.w", "head.bn.mean", "spec.preemph", "spec.im",
+                           "s0.proj.w", q8s };
+    for (size_t i = 0; i < sizeof drop / sizeof drop[0]; i++) {
+        e = g_m;
+        int k = find_tensor(&e, drop[i]);
+        if (k < 0) {
+            FAIL("the tiny embedder has no %s", drop[i]);
+            continue;
+        }
+        memmove(&e.t[k], &e.t[k + 1], (size_t)(e.nt - k - 1) * sizeof e.t[0]);
+        e.nt--;
+        char what[96];
+        snprintf(what, sizeof what, "no %s", drop[i]);
+        expect_model(what, &e, 0);
+    }
+    e = g_m;
+    e.t[e.nt] = e.t[find_tensor(&g_m, "stem.b")];
+    strcpy(e.t[e.nt].name, "extra.w");
+    e.nt++;
+    expect_model("a tensor that is not the model's", &e, 0);
+    e = g_m;
+    e.t[e.nt] = e.t[find_tensor(&g_m, "stem.b")];
+    e.nt++;
+    expect_invalid("a tensor twice, the copy added", &e);
+    {
+        static const unsigned char vocab[] = {
+            2, 0, 0, 0,  0, 0, 0, 0,  4, 0, 0, 0,  5, 0, 0, 0,  1, 1,
+            0xE2, 0x96, 0x81, 'a', 'b',  1, 0, 0, 0, '.' };
+        e = g_m;
+        e.vocab = vocab;
+        e.vocab_n = sizeof vocab;
+        expect_model("an embedder's file with a vocabulary", &e, 0);
+    }
+    int sw = find_tensor(&g_m, "stem.w");
+    CORRUPT("a shape transposed", (dsc(c, sw)->dims[0] = g_m.t[sw].d1, dsc(c, sw)->dims[1] = g_m.t[sw].d0));
+    {
+        int nw = find_tensor(&g_m, "stem.ln.w");
+        e = g_m;
+        e.t[nw].type = PK_Q8;
+        e.t[nw].bytes /= 4;
+        expect_model("an int8 vector where a float one is", &e, 0);
+        int sc = find_tensor(&g_m, q8s);
+        e = g_m;
+        e.t[sc].d0 /= 2;
+        e.t[sc].bytes /= 2;
+        expect_model("a scale for half the rows", &e, 0);
+        /* a q8 kernel whose padded shape is not its rows' and inputs' */
+        e = g_m;
+        e.t[q8].d0 += 16;
+        e.t[q8].bytes += (size_t)16 * e.t[q8].d1;
+        unsigned char *big = calloc(e.t[q8].bytes, 1);
+        e.t[q8].data = big;
+        expect_model("a q8 kernel of 16 rows too many", &e, 0);
+        free(big);
+    }
+    static const struct { const char *name; size_t at; float v; } bad[] = {
+        { "stem.b", 3, NAN }, { "s0.mix", 5, INFINITY }, { "spec.re", 30, NAN }, { "head.b", 0, -INFINITY },
+        { "s2.b0.bn2.var", 1, NAN }, { "pool.l2.b", 7, NAN }, { "spec.preemph", 0, INFINITY },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        size_t n;
+        unsigned char *c = fresh(&n);
+        poke(c, find_tensor(&g_m, bad[i].name), bad[i].at, bad[i].v);
+        char what[96];
+        snprintf(what, sizeof what, "%g in %s", bad[i].v, bad[i].name);
+        expect(what, c, n, 0);
+        free(c);
+    }
+    CORRUPT("a NaN scale", poke(c, find_tensor(&g_m, q8s), 0, NAN));
+    CORRUPT("a variance below zero", poke(c, find_tensor(&g_m, "s0.b0.bn1.var"), 2, -1.0f));
+    CORRUPT("a variance below zero in the head", poke(c, find_tensor(&g_m, "head.bn.var"), 9, -3.0f));
+    /* finite and extreme: the arithmetic overflows to infinity and NaN, and
+     * the engine must run through it */
+    static const struct { const char *name; size_t at; } extreme[] = {
+        { "stem.w", 0 }, { "s0.mix", 1 }, { "spec.mel", 40 }, { "s3.t.att.q.b", 2 }, { "head.w", 5 },
+        { "s2.b0.bn1.var", 0 },
+    };
+    for (size_t i = 0; i < sizeof extreme / sizeof extreme[0]; i++) {
+        size_t n;
+        unsigned char *c = fresh(&n);
+        poke(c, find_tensor(&g_m, extreme[i].name), extreme[i].at, 0x1.fffffep+127f);
+        char err[256] = "";
+        pk_model *m = pk_model_from_bytes(c, n, err, sizeof err);
+        g_cases++;
+        if (!m) {
+            FAIL("a finite extreme value in %s: %s", extreme[i].name, err);
+        } else {
+            embed_engine_cases(m, 0);
+            pk_model_free(m);
+        }
+        free(c);
+    }
+}
+
+/* 1 if two embeddings are the same bits, NaNs and all */
+static int same_embedding(const float *a, const float *b, int dim) { return !memcmp(a, b, (size_t)dim * 4); }
+
+/* The embedder through pk_embed_run: every length round the least it takes,
+ * on one thread and three, the same bits each way; a clip after a longer
+ * one as on a fresh embedder; samples that are not finite heard as 0; a
+ * clip too long refused before it is read. deep 0, for a model with
+ * extreme weights or a flipped param, runs a few and checks only that they
+ * run. */
+static void embed_engine_cases(const pk_model *m, int deep) {
+    const int dim = pk_embed_dim(m);
+    pk_embed *e1 = pk_embed_new(m, 1), *e3 = pk_embed_new(m, 3);
+    g_cases++;
+    if (!dim || !e1 || !e3) {
+        FAIL("an embedder of %d numbers could not be made", dim);
+        pk_embed_free(e1);
+        pk_embed_free(e3);
+        return;
+    }
+    const size_t N = 3 * 16000;
+    float *x = audio(N), *v1 = malloc((size_t)dim * 4), *v3 = malloc((size_t)dim * 4);
+    float *w = malloc((size_t)dim * 4);
+    if (!deep) {
+        g_cases++;
+        if (pk_embed_run(e1, x, 8000, v1) || pk_embed_run(e3, x, N, v3))
+            FAIL("the embedder refused a clip of 0.5 s or 3 s");
+    } else {
+        size_t least = 0;
+        for (size_t n = 1; n <= 400; n++) {
+            const int r1 = pk_embed_run(e1, x, n, v1), r3 = pk_embed_run(e3, x, n, v3);
+            g_cases++;
+            if (r1 != r3) {
+                FAIL("%zu samples: %d on one thread, %d on three", n, r1, r3);
+                continue;
+            }
+            if (r1) {
+                if (least)
+                    FAIL("%zu samples refused after %zu were taken", n, least);
+                continue;
+            }
+            if (!least)
+                least = n;
+            double norm = 0;
+            for (int k = 0; k < dim; k++) norm += (double)v1[k] * v1[k];
+            if (!same_embedding(v1, v3, dim))
+                FAIL("%zu samples: one thread and three differ", n);
+            else if (!(fabs(norm - 1) < 1e-5))
+                FAIL("%zu samples: an embedding of length %g", n, sqrt(norm));
+        }
+        if (!least)
+            FAIL("no clip of up to 400 samples taken");
+        /* a long clip, then a short one: the workspace kept, the result a
+         * fresh embedder's */
+        pk_embed *f = pk_embed_new(m, 2);
+        g_cases++;
+        if (!f || pk_embed_run(e3, x, N, v3) || pk_embed_run(e3, x + 777, 9000, v3)
+            || pk_embed_run(f, x + 777, 9000, w) || !same_embedding(v3, w, dim))
+            FAIL("a clip after a longer one is not a fresh embedder's");
+        pk_embed_free(f);
+        /* samples that are not finite are heard as 0 */
+        float *y = malloc(8000 * 4), *z = malloc(8000 * 4);
+        memcpy(y, x, 8000 * 4);
+        memcpy(z, x, 8000 * 4);
+        y[0] = NAN, z[0] = 0;
+        y[100] = INFINITY, z[100] = 0;
+        y[7999] = -INFINITY, z[7999] = 0;
+        g_cases++;
+        if (pk_embed_run(e1, y, 8000, v1) || pk_embed_run(e1, z, 8000, w) || !same_embedding(v1, w, dim))
+            FAIL("samples that are not finite are not heard as 0");
+        free(y);
+        free(z);
+        /* past ten minutes, refused without a read: x is far shorter */
+        g_cases++;
+        if (pk_embed_run(e1, x, (size_t)601 * 16000, v1) != -1)
+            FAIL("a clip of 601 s taken");
+        g_cases++;
+        if (pk_embed_dim(NULL) != 0 || pk_embed_new(NULL, 1))
+            FAIL("no model taken for an embedder's");
+    }
+    free(x);
+    free(v1);
+    free(v3);
+    free(w);
+    pk_embed_free(e1);
+    pk_embed_free(e3);
+}
+
 /* -------------------------------------------------------------- flipped --- */
 
 static void flip_cases(void) {
@@ -1878,7 +2152,9 @@ static void flip_cases(void) {
             loaded++;
             if (ran < 400 && it % 4 == 0) {
                 ran++;
-                if (g_diar)
+                if (g_embed)
+                    embed_engine_cases(m, 0);
+                else if (g_diar)
                     diar_engine_cases(m, 0);
                 else
                     engine_cases(m, 0);
@@ -1928,6 +2204,7 @@ int main(int argc, char **argv) {
     }
     parse(g_file, &g_m);
     g_diar = !strcmp(g_m.arch, "sortformer");
+    g_embed = !strcmp(g_m.arch, "redimnet2");
     if (g_m.nt + 2 > MAXT || g_m.np + 2 > MAXP) {
         printf("pkfcheck: %s is bigger than this test's tables\n", argv[1]);
         return 2;
@@ -1941,11 +2218,13 @@ int main(int argc, char **argv) {
     header_cases();
     param_cases();
     descriptor_cases();
-    if (!g_diar)
+    if (!g_diar && !g_embed)
         vocab_cases();
     meta_cases();
     corrupt = g_cases - at, at = g_cases;
-    if (g_diar) {
+    if (g_embed) {
+        embed_meaning_cases();
+    } else if (g_diar) {
         diar_meaning_cases();
     } else {
         meaning_cases();
@@ -1953,13 +2232,15 @@ int main(int argc, char **argv) {
     }
     meaning = g_cases - at, at = g_cases;
 #ifdef PK_QNN
-    if (!g_diar)
+    if (!g_diar && !g_embed)
         graph_cases();
 #endif
     graph = g_cases - at, at = g_cases;
     pk_model *m = pk_model_from_bytes(g_file, g_n, err, sizeof err);
     if (m) {
-        if (g_diar)
+        if (g_embed)
+            embed_engine_cases(m, 1);
+        else if (g_diar)
             diar_engine_cases(m, 1);
         else
             engine_cases(m, 1);

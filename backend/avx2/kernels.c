@@ -1959,6 +1959,272 @@ static void k_resample(float *y, const float *x, uint32_t nb, uint32_t orig, uin
         }
 }
 
+/* ------------------------------------------------- the speaker embedder --
+ *
+ * ReDimNet2's kernels (backend/kernels.h): the same arithmetic in every
+ * channel, so eight channels to a ymm do ref's operations in ref's order,
+ * each product rounded and then added as ref writes it (no FMA), and give
+ * its bits. Channels past the last eight are a masked block. */
+
+/* the taps turned tap-major on the stack, channels padded to an eight:
+ * 144 channels of 59 taps is ReDimNet2 B2's most (9,216 floats, 36 KB) */
+#define EM_TAPS_MAX (144 * 64)
+
+/* the channels a turned tap holds: a whole number of the widest vector */
+#define EM_CP(C) (((C) + 7) & ~7u)
+
+static inline __m256i em_mask(uint32_t n) {    /* the first n of eight lanes */
+    return _mm256_cmpgt_epi32(_mm256_set1_epi32((int)n), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+}
+
+/* the taps a convolution's output reads, turned: wt[k * Cp + c] = w[c * K + k] */
+static void em_turn(float *wt, const float *w, uint32_t C, uint32_t Cp, uint32_t K) {
+    for (uint32_t k = 0; k < K; k++) {
+        for (uint32_t c = 0; c < C; c++) wt[(size_t)k * Cp + c] = w[(size_t)c * K + k];
+        for (uint32_t c = C; c < Cp; c++) wt[(size_t)k * Cp + c] = 0;
+    }
+}
+
+/* NB blocks of eight channels from c of NP output positions side by side
+ * (along f: the next one's input and output a position on), over the
+ * taps [i0, i1) x [j0, j1); x + at0 would be the first position's input at
+ * tap (0, 0), channel 0, an offset that may be outside x (only the taps
+ * inside are read). dw 0: the one channel every output reads. m: a masked
+ * block's lanes. */
+static inline __attribute__((always_inline)) void em_dw_block(
+    float *o, size_t os, const float *x, ptrdiff_t at0, const float *wt, const float *b, uint32_t c, uint32_t Cp,
+    size_t rs, size_t cs, uint32_t kt, uint32_t i0, uint32_t i1, uint32_t j0, uint32_t j1, const int dw,
+    const int NB, const int NP, const int masked, __m256i m) {
+    __m256 a[2][4];
+    for (int p = 0; p < NP; p++)
+        for (int q = 0; q < NB; q++) a[p][q] = _mm256_setzero_ps();
+    for (uint32_t i = i0; i < i1; i++)
+        for (uint32_t j = j0; j < j1; j++) {
+            const float *in = x + (at0 + (ptrdiff_t)(j * rs + i * cs));
+            const float *wk = wt + ((size_t)i * kt + j) * Cp + c;
+            for (int q = 0; q < NB; q++) {
+                const __m256 wv = _mm256_loadu_ps(wk + 8 * q);
+                for (int p = 0; p < NP; p++) {
+                    const float *ip = in + (size_t)p * cs;
+                    __m256 v = !dw    ? _mm256_set1_ps(*ip)
+                               : masked ? _mm256_maskload_ps(ip + c + 8 * q, m)
+                                        : _mm256_loadu_ps(ip + c + 8 * q);
+                    a[p][q] = _mm256_add_ps(a[p][q], _mm256_mul_ps(wv, v));
+                }
+            }
+        }
+    for (int p = 0; p < NP; p++)
+        for (int q = 0; q < NB; q++) {
+            __m256 v = a[p][q];
+            if (b)
+                v = _mm256_add_ps(v, masked ? _mm256_maskload_ps(b + c + 8 * q, m) : _mm256_loadu_ps(b + c + 8 * q));
+            if (masked)
+                _mm256_maskstore_ps(o + p * os + c + 8 * q, m, v);
+            else
+                _mm256_storeu_ps(o + p * os + c + 8 * q, v);
+        }
+}
+
+static inline __attribute__((always_inline)) void em_dw_rows(
+    float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, const float *wt, const float *b,
+    uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1, const int dw) {
+    const uint32_t Cp = EM_CP(C), ht = kt / 2, hf = kf / 2;
+    const size_t cs = dw ? C : 1, rs = (size_t)F * cs;
+    const __m256i m = em_mask(C % 8);
+    for (uint32_t t = t0; t < t1; t++) {
+        const uint32_t j0 = t < ht ? ht - t : 0, j1 = T + ht - t < kt ? T + ht - t : kt;
+        for (uint32_t f = 0; f < F;) {
+            const uint32_t i0 = f < hf ? hf - f : 0, i1 = F + hf - f < kf ? F + hf - f : kf;
+            /* two positions where both have every tap along f */
+            const int np = i0 == 0 && i1 == kf && f + 1 + hf < F ? 2 : 1;
+            float *o = out + ((size_t)t * F + f) * C;
+            /* tap (0, 0)'s input: (t - ht, f - hf), outside x where that tap is */
+            const ptrdiff_t at0 = ((ptrdiff_t)t - ht) * (ptrdiff_t)rs + ((ptrdiff_t)f - hf) * (ptrdiff_t)cs;
+            uint32_t c = 0;
+            if (np == 2) {
+                for (; c + 32 <= C; c += 32) em_dw_block(o, C, x, at0, wt, b, c, Cp, rs, cs, kt, i0, i1, j0, j1, dw, 4, 2, 0, m);
+                for (; c + 8 <= C; c += 8) em_dw_block(o, C, x, at0, wt, b, c, Cp, rs, cs, kt, i0, i1, j0, j1, dw, 1, 2, 0, m);
+                if (c < C)
+                    em_dw_block(o, C, x, at0, wt, b, c, Cp, rs, cs, kt, i0, i1, j0, j1, dw, 1, 2, 1, m);
+            } else {
+                for (; c + 32 <= C; c += 32) em_dw_block(o, C, x, at0, wt, b, c, Cp, rs, cs, kt, i0, i1, j0, j1, dw, 4, 1, 0, m);
+                for (; c + 8 <= C; c += 8) em_dw_block(o, C, x, at0, wt, b, c, Cp, rs, cs, kt, i0, i1, j0, j1, dw, 1, 1, 0, m);
+                if (c < C)
+                    em_dw_block(o, C, x, at0, wt, b, c, Cp, rs, cs, kt, i0, i1, j0, j1, dw, 1, 1, 1, m);
+            }
+            f += (uint32_t)np;
+        }
+    }
+}
+
+static void k_dwconv2d(float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, int depthwise,
+                       const float *w, const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    const uint32_t Cp = EM_CP(C);
+    if ((size_t)Cp * kf * kt > EM_TAPS_MAX) {
+        pk_kernels_ref.dwconv2d(out, x, T, F, C, depthwise, w, b, kt, kf, t0, t1);
+        return;
+    }
+    float wt[EM_TAPS_MAX];
+    em_turn(wt, w, C, Cp, kf * kt);
+    if (depthwise)
+        em_dw_rows(out, x, T, F, C, wt, b, kt, kf, t0, t1, 1);
+    else
+        em_dw_rows(out, x, T, F, C, wt, b, kt, kf, t0, t1, 0);
+}
+
+/* patchconv's output o reads input channel o / g: eight outputs' inputs are
+ * within eight of (o / g), loaded masked to the row's end and spread by a
+ * permute */
+static void k_patchconv(float *out, const float *x, uint32_t F, uint32_t Ci, uint32_t Co, const float *w,
+                        const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    const uint32_t g = Co / Ci, Fi = F * kf, K = kf * kt, Cp = (Co + 7) & ~7u, nb = Cp / 8;
+    if ((size_t)Cp * K > EM_TAPS_MAX || nb > 64) {
+        pk_kernels_ref.patchconv(out, x, F, Ci, Co, w, b, kt, kf, t0, t1);
+        return;
+    }
+    float wt[EM_TAPS_MAX];
+    em_turn(wt, w, Co, Cp, K);
+    uint32_t base[64];
+    __m256i idx[64], lm[64];
+    for (uint32_t q = 0; q < nb; q++) {
+        const uint32_t o = 8 * q, first = o / g;
+        int ix[8];
+        for (int l = 0; l < 8; l++) {
+            const uint32_t ol = o + l < Co ? o + l : Co - 1;
+            ix[l] = (int)(ol / g - first);
+        }
+        base[q] = first;
+        idx[q] = _mm256_loadu_si256((const __m256i *)ix);
+        lm[q] = em_mask(Ci - first < 8 ? Ci - first : 8);
+    }
+    const __m256i sm = em_mask(Co % 8 ? Co % 8 : 8);
+    for (uint32_t t = t0; t < t1; t++)
+        for (uint32_t f = 0; f < F; f++) {
+            float *o = out + ((size_t)t * F + f) * Co;
+            for (uint32_t q = 0; q < nb; q++) {
+                __m256 a = _mm256_setzero_ps();
+                for (uint32_t i = 0; i < kf; i++)
+                    for (uint32_t j = 0; j < kt; j++) {
+                        const float *in = x + (((size_t)t * kt + j) * Fi + (size_t)f * kf + i) * Ci + base[q];
+                        __m256 v = _mm256_permutevar8x32_ps(_mm256_maskload_ps(in, lm[q]), idx[q]);
+                        a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_loadu_ps(wt + ((size_t)i * kt + j) * Cp + 8 * q), v));
+                    }
+                if (q + 1 < nb || Co % 8 == 0)
+                    _mm256_storeu_ps(o + 8 * q, _mm256_add_ps(a, _mm256_loadu_ps(b + 8 * q)));
+                else
+                    _mm256_maskstore_ps(o + 8 * q, sm, _mm256_add_ps(a, _mm256_maskload_ps(b + 8 * q, sm)));
+            }
+        }
+}
+
+static inline __attribute__((always_inline)) void em_scale(float *out, const float *x, size_t P, uint32_t C,
+                                                          const float *a, const float *b, const int add) {
+    const __m256i m = em_mask(C % 8);
+    for (size_t p = 0; p < P; p++) {
+        const float *xp = x + p * C;
+        float *op = out + p * C;
+        uint32_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xp + c), _mm256_loadu_ps(a + c));
+            if (b)
+                v = _mm256_add_ps(v, _mm256_loadu_ps(b + c));
+            if (add)
+                v = _mm256_add_ps(_mm256_loadu_ps(op + c), v);
+            _mm256_storeu_ps(op + c, v);
+        }
+        if (c < C) {
+            __m256 v = _mm256_mul_ps(_mm256_maskload_ps(xp + c, m), _mm256_maskload_ps(a + c, m));
+            if (b)
+                v = _mm256_add_ps(v, _mm256_maskload_ps(b + c, m));
+            if (add)
+                v = _mm256_add_ps(_mm256_maskload_ps(op + c, m), v);
+            _mm256_maskstore_ps(op + c, m, v);
+        }
+    }
+}
+
+static void k_chanscale(float *out, const float *x, size_t P, uint32_t C, const float *a, const float *b,
+                        int add) {
+    if (add)
+        em_scale(out, x, P, C, a, b, 1);
+    else
+        em_scale(out, x, P, C, a, b, 0);
+}
+
+/* both sums in sixteen lanes as ref's: a0 lanes 0-7, a1 8-15, the elements
+ * past the last sixteen masked into the lanes they fall in (a lane's sum
+ * is never -0, so the zeros the mask adds leave it as it was) */
+static void k_layernorm_div(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                            const float *w, const float *b, float eps) {
+    const uint32_t n16 = n & ~15u, r = n - n16;
+    const __m256i m0 = em_mask(r < 8 ? r : 8), m1 = em_mask(r > 8 ? r - 8 : 0), me = em_mask(n % 8);
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0;
+        for (uint32_t i = 0; i < n16; i += 16) {
+            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(v + i));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(v + i + 8));
+        }
+        if (r) {
+            a0 = _mm256_add_ps(a0, _mm256_maskload_ps(v + n16, m0));
+            a1 = _mm256_add_ps(a1, _mm256_maskload_ps(v + n16 + 8, m1));
+        }
+        const float mean = lanes_sum(a0, a1) / (float)n;
+        const __m256 mv = _mm256_set1_ps(mean);
+        a0 = a1 = _mm256_setzero_ps();
+        for (uint32_t i = 0; i < n16; i += 16) {
+            __m256 c0 = _mm256_sub_ps(_mm256_loadu_ps(v + i), mv);
+            __m256 c1 = _mm256_sub_ps(_mm256_loadu_ps(v + i + 8), mv);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(c0, c0));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(c1, c1));
+        }
+        if (r) {
+            __m256 c0 = _mm256_and_ps(_mm256_sub_ps(_mm256_maskload_ps(v + n16, m0), mv), _mm256_castsi256_ps(m0));
+            __m256 c1 = _mm256_and_ps(_mm256_sub_ps(_mm256_maskload_ps(v + n16 + 8, m1), mv), _mm256_castsi256_ps(m1));
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(c0, c0));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(c1, c1));
+        }
+        const __m256 sd = _mm256_set1_ps(sqrtf(lanes_sum(a0, a1) / (float)n + eps));
+        uint32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m256 y = _mm256_mul_ps(_mm256_div_ps(_mm256_sub_ps(_mm256_loadu_ps(v + i), mv), sd),
+                                     _mm256_loadu_ps(w + i));
+            _mm256_storeu_ps(o + i, _mm256_add_ps(y, _mm256_loadu_ps(b + i)));
+        }
+        if (i < n) {
+            __m256 y = _mm256_mul_ps(_mm256_div_ps(_mm256_sub_ps(_mm256_maskload_ps(v + i, me), mv), sd),
+                                     _mm256_maskload_ps(w + i, me));
+            _mm256_maskstore_ps(o + i, me, _mm256_add_ps(y, _mm256_maskload_ps(b + i, me)));
+        }
+    }
+}
+
+/* sqrt(2 / pi) as ref rounds it (backend/ref/kernels.c) */
+#define EM_GELU_TANH_S 0.7978845608028654f
+
+static void k_gelu_tanh(float *x, size_t n) {
+    const __m256 s = _mm256_set1_ps(EM_GELU_TANH_S), k = _mm256_set1_ps(0.044715f), h = _mm256_set1_ps(0.5f),
+                 one = _mm256_set1_ps(1.0f);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 c = _mm256_mul_ps(_mm256_mul_ps(v, v), v);
+        const __m256 u = _mm256_mul_ps(s, _mm256_add_ps(v, _mm256_mul_ps(k, c)));
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_mul_ps(h, v), _mm256_add_ps(one, v_tanh(u))));
+    }
+    for (; i < n; i++) {
+        const float v = x[i];
+        x[i] = (0.5f * v) * (1.0f + pk_tanhf(EM_GELU_TANH_S * (v + 0.044715f * (v * v * v))));
+    }
+}
+
+static void k_tanh(float *x, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(x + i, v_tanh(_mm256_loadu_ps(x + i)));
+    for (; i < n; i++) x[i] = pk_tanhf(x[i]);
+}
+
 #ifdef PK_AVX_VNNI
 #if defined(__AVXVNNI__)
 static const char *const needs[] = { "avx2", "fma", "avxvnni", NULL };
@@ -1997,4 +2263,10 @@ const pk_kernels pk_kernels_avx2 = {
     .lstm = k_lstm,
     .stft = k_stft,
     .resample = k_resample,
+    .dwconv2d = k_dwconv2d,
+    .patchconv = k_patchconv,
+    .chanscale = k_chanscale,
+    .layernorm_div = k_layernorm_div,
+    .gelu_tanh = k_gelu_tanh,
+    .tanh = k_tanh,
 };

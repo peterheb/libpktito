@@ -46,8 +46,8 @@ pointer into the file. It checks:
 
 - **the header**: at least 256 bytes and at most 16 GB, which bounds every sum
   below well inside 64 bits; the magic and the version; the declared size
-  equal to the real one; the architecture, "parakeet-tdt" or "sortformer"
-  (a diarizer's), and the model's name each NUL-terminated within its field
+  equal to the real one; the architecture, "parakeet-tdt", "sortformer"
+  (a diarizer's) or "redimnet2" (a speaker embedder's), and the model's name each NUL-terminated within its field
   and NUL-padded after; the reserved bytes zero; 1 to 256 params and 1 to
   4096 tensors.
 - **the layout**: the tables sit end to end in one fixed order - the params at
@@ -57,7 +57,7 @@ pointer into the file. It checks:
   each size against what is left of the file.
 - **the params**: each key NUL-terminated and padded, no key twice, a kind of
   u32, i32 or f32.
-- **the vocabulary**: none in a diarizer's file (a size of 0); in a
+- **the vocabulary**: none in a diarizer's or an embedder's file (a size of 0); in a
   recognizer's, a count of 1 to 2^20 pieces; its offset table and type
   table inside the blob; the offsets starting at 0 and never going backward,
   the last one inside the blob with four bytes left for the punctuation's
@@ -108,6 +108,16 @@ Byte-valid is not model-valid. The binder then:
   step's angles (at most its 7168 frames) inside the [-8192, 8192] that
   `pk_sincosf` is checked exact over; and binds the speakers' head
   at the speakers rounded up to a panel;
+- for a speaker embedder, reads its own params - an even n_fft, a window and
+  a hop, the bands and channels whose product is at most 65536, 1 to 8
+  stages whose frequency strides divide the bands left and whose time
+  strides multiply to at most 1024, a time context whose width is whole
+  heads, the bottleneck and the embedding at most 4096 - and holds every
+  tensor's shape to them; dequantizes its q8 kernels at load and folds each
+  BatchNorm into a scale and a shift, refusing a variance whose
+  1/sqrt(var + eps) is not a finite number; and `pk_embed_run` refuses a
+  clip past 600 s before it reads a sample, which bounds the workspace it
+  grows to (about 8 MB a second for B2);
 - in a build with ANE=1 or QNN=1, takes the param
   encoder_coreml, u32 1 and nothing else, as a slim file's (`pktito-tools
 slim`), whose encoder is a Core ML model's or the NPU's compiled graph:
@@ -261,7 +271,12 @@ the same on tests/data/tiny-diar.pkf, a diarizer's, with that architecture's
 params and tensors in place of a recognizer's: a vocabulary refused, the
 rotary frequencies at 2 ulp kept and at 3 refused, weights whose arithmetic
 overflows run, and the diarizer's engine at every length round a row's and a
-chunk's edges, fed in pieces of every size, the same bits each way.
+chunk's edges, fed in pieces of every size, the same bits each way; and on
+tests/data/tiny-embed.pkf, a speaker embedder's: each of its params out of
+range or out of step with the tensors, tensors dropped and added, a negative
+variance, a vocabulary refused, weights whose arithmetic overflows run, and
+the embedder at every length up to 400 samples on one thread and three, the
+same bits each way.
 tests/wavcheck.c runs every prefix of a valid WAV, each field of fmt wrong,
 the widest legal frame and maximum 32- and 64-bit declared lengths, every
 layout read from frames here and there against a front to back read, a seek

@@ -18,7 +18,7 @@ typedef struct {
 } ed_part;
 
 enum { ED_CPU, ED_COREML, ED_QNN };
-enum { ED_TRANSCRIBE, ED_DIARIZE };
+enum { ED_TRANSCRIBE, ED_DIARIZE, ED_EMBED };
 /* stable: offered and chosen by default. preview: listed by pktito-c
  * models --all, and run only when named */
 enum { ED_STABLE, ED_PREVIEW };
@@ -41,7 +41,7 @@ typedef struct {
 
 typedef struct {
     const char *name, *about;
-    int task, status;                 /* ED_TRANSCRIBE or ED_DIARIZE; ED_STABLE or ED_PREVIEW */
+    int task, status;                 /* ED_TRANSCRIBE, ED_DIARIZE or ED_EMBED; ED_STABLE or ED_PREVIEW */
     const char *needs;                /* the lowest pktito that loads its files; NULL: any */
     const ed_edition *editions;
     int n_editions;

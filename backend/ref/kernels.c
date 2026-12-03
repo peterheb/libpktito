@@ -280,6 +280,99 @@ static void k_resample(float *y, const float *x, uint32_t nb, uint32_t orig, uin
         }
 }
 
+/* ------------------------------------------------- the speaker embedder -- */
+
+static void k_dwconv2d(float *out, const float *x, uint32_t T, uint32_t F, uint32_t C, int depthwise,
+                       const float *w, const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    const int64_t ht = kt / 2, hf = kf / 2;
+    const size_t cs = depthwise ? C : 1;        /* the input's channels a position */
+    for (uint32_t t = t0; t < t1; t++)
+        for (uint32_t f = 0; f < F; f++) {
+            float *o = out + ((size_t)t * F + f) * C;
+            for (uint32_t c = 0; c < C; c++) o[c] = 0;
+            /* the taps in order, each into every channel: outputs innermost */
+            for (uint32_t i = 0; i < kf; i++) {
+                const int64_t fi = (int64_t)f + i - hf;
+                if (fi < 0 || fi >= F)
+                    continue;
+                for (uint32_t j = 0; j < kt; j++) {
+                    const int64_t tj = (int64_t)t + j - ht;
+                    if (tj < 0 || tj >= T)
+                        continue;
+                    const float *in = x + ((size_t)tj * F + (size_t)fi) * cs;
+                    const float *wk = w + (size_t)i * kt + j;
+                    for (uint32_t c = 0; c < C; c++)
+                        o[c] = o[c] + wk[(size_t)c * kf * kt] * in[depthwise ? c : 0];
+                }
+            }
+            if (b)
+                for (uint32_t c = 0; c < C; c++) o[c] = o[c] + b[c];
+        }
+}
+
+static void k_patchconv(float *out, const float *x, uint32_t F, uint32_t Ci, uint32_t Co, const float *w,
+                        const float *b, uint32_t kt, uint32_t kf, uint32_t t0, uint32_t t1) {
+    const uint32_t g = Co / Ci, Fi = F * kf;    /* outputs a group, the input's columns */
+    for (uint32_t t = t0; t < t1; t++)
+        for (uint32_t f = 0; f < F; f++) {
+            float *o = out + ((size_t)t * F + f) * Co;
+            for (uint32_t c = 0; c < Co; c++) o[c] = 0;
+            for (uint32_t i = 0; i < kf; i++)
+                for (uint32_t j = 0; j < kt; j++) {
+                    const float *in = x + (((size_t)t * kt + j) * Fi + (size_t)f * kf + i) * Ci;
+                    const float *wk = w + (size_t)i * kt + j;
+                    for (uint32_t c = 0; c < Co; c++)
+                        o[c] = o[c] + wk[(size_t)c * kf * kt] * in[c / g];
+                }
+            for (uint32_t c = 0; c < Co; c++) o[c] = o[c] + b[c];
+        }
+}
+
+static void k_chanscale(float *out, const float *x, size_t P, uint32_t C, const float *a, const float *b,
+                        int add) {
+    for (size_t p = 0; p < P; p++)
+        for (uint32_t c = 0; c < C; c++) {
+            float v = x[p * C + c] * a[c];
+            if (b)
+                v = v + b[c];
+            if (add)
+                v = out[p * C + c] + v;
+            out[p * C + c] = v;
+        }
+}
+
+static void k_layernorm_div(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                            const float *w, const float *b, float eps) {
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        float acc[PK_LANES] = { 0 };
+        for (uint32_t i = 0; i < n; i++) acc[i % PK_LANES] += v[i];
+        float mean = lanes_sum(acc) / (float)n;
+        memset(acc, 0, sizeof acc);
+        for (uint32_t i = 0; i < n; i++) {
+            float c = v[i] - mean;
+            acc[i % PK_LANES] += c * c;
+        }
+        float sd = sqrtf(lanes_sum(acc) / (float)n + eps);
+        for (uint32_t i = 0; i < n; i++) o[i] = (v[i] - mean) / sd * w[i] + b[i];
+    }
+}
+
+/* sqrt(2 / pi), Python's double as torch takes it into a float tensor's op */
+#define PK_GELU_TANH_S 0.7978845608028654f
+
+static void k_gelu_tanh(float *x, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const float v = x[i];
+        x[i] = (0.5f * v) * (1.0f + pk_tanhf(PK_GELU_TANH_S * (v + 0.044715f * (v * v * v))));
+    }
+}
+
+static void k_tanh(float *x, size_t n) {
+    for (size_t i = 0; i < n; i++) x[i] = pk_tanhf(x[i]);
+}
+
 static const char *const needs[] = { NULL };
 
 const pk_kernels pk_kernels_ref = {
@@ -299,4 +392,10 @@ const pk_kernels pk_kernels_ref = {
     .lstm = k_lstm,
     .stft = k_stft,
     .resample = k_resample,
+    .dwconv2d = k_dwconv2d,
+    .patchconv = k_patchconv,
+    .chanscale = k_chanscale,
+    .layernorm_div = k_layernorm_div,
+    .gelu_tanh = k_gelu_tanh,
+    .tanh = k_tanh,
 };

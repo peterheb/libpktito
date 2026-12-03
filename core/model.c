@@ -17,6 +17,7 @@
 #include "kernels.h"
 #include "os.h"
 #include "pkf.h"
+#include "vmath.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -148,9 +149,11 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
     if (h.file_bytes != n)
         return fail(err, errlen, "the header says %llu bytes and there are %zu",
                     (unsigned long long)h.file_bytes, n);
-    if (!name_ok(h.arch, sizeof h.arch) || (strcmp(h.arch, "parakeet-tdt") && strcmp(h.arch, "sortformer")))
-        return fail(err, errlen, "the architecture is neither parakeet-tdt nor sortformer");
-    const int diar = !strcmp(h.arch, "sortformer");
+    if (!name_ok(h.arch, sizeof h.arch)
+        || (strcmp(h.arch, "parakeet-tdt") && strcmp(h.arch, "sortformer") && strcmp(h.arch, "redimnet2")))
+        return fail(err, errlen, "the architecture is none of parakeet-tdt, sortformer and redimnet2");
+    /* a diarizer's file and an embedder's have no vocabulary */
+    const int diar = !strcmp(h.arch, "sortformer") || !strcmp(h.arch, "redimnet2");
     if (!name_ok(h.name, sizeof h.name))
         return fail(err, errlen, "the model's name is empty or not terminated");
     for (size_t i = 0; i < sizeof h.reserved; i++)
@@ -200,7 +203,7 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
 
     /* a recognizer's vocabulary; a diarizer has none */
     if (diar ? h.vocab_size != 0 : validate_vocab(p + h.vocab_off, h.vocab_size, err, errlen))
-        return diar ? fail(err, errlen, "a diarizer's file with a vocabulary") : -1;
+        return diar ? fail(err, errlen, "a %s file with a vocabulary", h.arch) : -1;
 
     /* key\0value\0 ...: whole strings, in pairs, no empty key */
     size_t strings = 0;
@@ -749,8 +752,350 @@ static int bind_sortformer(pk_file *f, pk_model *m) {
     return all_used(f);
 }
 
+/* ------------------------------------------------ the speaker embedder --- */
+
+/* ReDimNet2's file holds the checkpoint's tensors as they are, a kernel
+ * float32 or q8 (tools/pktito_tools/redimnet2.py): every weight here is
+ * read into float32 of the load's own, the q8 ones expanded to
+ * int8 x scale, which is the arithmetic the research that chose the model
+ * measured (core/embed.c). So the embedder's memory is its weights in
+ * float32, 15.7 MB for B2, besides the file. */
+
+/* bytes the load allocates for the model, zeroed, freed with it */
+static void *emb_alloc(pk_file *f, pk_embw *e, size_t n) {
+    if (e->n_mem == e->cap_mem) {
+        size_t cap = e->cap_mem ? 2 * e->cap_mem : 256;
+        void **mem = realloc(e->mem, cap * sizeof *mem);
+        if (!mem)
+            return fail(f->err, f->errlen, "out of memory"), NULL;
+        e->mem = mem;
+        e->cap_mem = cap;
+    }
+    void *p = calloc(n ? n : 1, 1);
+    if (!p)
+        return fail(f->err, f->errlen, "out of memory"), NULL;
+    return e->mem[e->n_mem++] = p;
+}
+
+static float *emb_floats(pk_file *f, pk_embw *e, size_t n) {
+    return emb_alloc(f, e, n * sizeof(float));
+}
+
+/* The tensor `name`, rows x cols, into dst row-major: f32 of that shape (a
+ * vector when cols is 1), or q8 padded to 16 rows and 32 columns, which is
+ * expanded, element (r, k) q(r, k) * scale[r] as core/pkf.h has it, and
+ * the padding left. Only finite values: f32t's check, and the scales'. */
+static int emb_get(pk_file *f, const char *name, uint32_t rows, uint32_t cols, float *dst) {
+    pk_tensor t;
+    if (find(f, name, &t))
+        return -1;
+    if (t.type == PK_F32) {
+        /* [n][1] is a vector as [n] is: PyTorch's shape, flattened */
+        if (t.dims[0] != rows || t.dims[1] != cols || (cols > 1 && t.ndim != 2))
+            return fail(f->err, f->errlen, "tensor %s is %ux%u; the model's is %ux%u", name,
+                        (unsigned)t.dims[0], (unsigned)t.dims[1], (unsigned)rows, (unsigned)cols);
+        const float *x = (const float *)(f->buf + t.offset);
+        for (uint64_t k = 0; k < (uint64_t)rows * cols; k++)
+            if (!isfinite(x[k]))
+                return fail(f->err, f->errlen, "tensor %s: element %llu is not finite", name,
+                            (unsigned long long)k);
+        memcpy(dst, x, (size_t)rows * cols * sizeof(float));
+        return 0;
+    }
+    const uint32_t r16 = (rows + 15) & ~15u, c32 = (cols + 31) & ~31u;
+    pk_q8 q;
+    if (q8t(f, name, r16, c32, &q))
+        return -1;
+    for (uint32_t r = 0; r < rows; r++)
+        for (uint32_t k = 0; k < cols; k++) {
+            const size_t at = ((size_t)(r / 16) * (c32 / 4) + k / 4) * 64 + (r % 16) * 4 + k % 4;
+            dst[(size_t)r * cols + k] = (float)q.q[at] * q.s[r];
+        }
+    return 0;
+}
+
+/* emb_get into an array of the load's */
+static float *emb_tensor(pk_file *f, pk_embw *e, const char *name, uint32_t rows, uint32_t cols) {
+    float *x = emb_floats(f, e, (size_t)rows * cols);
+    return x && !emb_get(f, name, rows, cols, x) ? x : NULL;
+}
+
+/* A BatchNorm's affine at inference, as torch computes it (aten's
+ * batch_norm_cpu_collect_linear_and_constant_terms): a = w / sqrt(var +
+ * eps), b = bias - mean a, from name.w, .b, .mean and .var. eps is the
+ * module's, a constant of ReDimNet2's code: 1e-5, torch's default, but for
+ * the stages' projections' 1e-6. */
+static int emb_bn(pk_file *f, pk_embw *e, const char *name, uint32_t n, float eps, float **a, float **b) {
+    char k[PK_NAME + 8];
+    float *w, *bias, *mean, *var;
+#define BN_PART(x, s) (snprintf(k, sizeof k, "%s." s, name), x = emb_tensor(f, e, k, n, 1))
+    if (!BN_PART(w, "w") || !BN_PART(bias, "b") || !BN_PART(mean, "mean") || !BN_PART(var, "var"))
+        return -1;
+#undef BN_PART
+    for (uint32_t i = 0; i < n; i++) {
+        const float invstd = 1.0f / sqrtf(var[i] + eps);
+        w[i] = invstd * w[i];
+        bias[i] = bias[i] - mean[i] * w[i];
+        if (!isfinite(w[i]) || !isfinite(bias[i]))
+            return fail(f->err, f->errlen, "%s: channel %u's variance is not one", name, (unsigned)i);
+    }
+    *a = w;
+    *b = bias;
+    return 0;
+}
+
+/* m [rows][n] row-major, and its bias (or none), into l's panels; with a
+ * and sh, the BatchNorm after it folded in: row r times a[r], its bias
+ * a[r] bias[r] + sh[r] */
+static int emb_pack(pk_file *f, pk_embw *e, pk_lin *l, const float *m, uint32_t rows, uint32_t n,
+                    const float *bias, const float *a, const float *sh) {
+    l->rows = rows;
+    l->rows16 = (rows + 15) & ~15u;
+    l->n = n;
+    if (!(l->w = emb_floats(f, e, (size_t)l->rows16 * n)) || !(l->b = emb_floats(f, e, l->rows16)))
+        return -1;
+    for (uint32_t r = 0; r < rows; r++) {
+        float *col = l->w + (size_t)(r / 16) * n * 16 + r % 16;
+        for (uint32_t k = 0; k < n; k++) col[(size_t)16 * k] = a ? a[r] * m[(size_t)r * n + k] : m[(size_t)r * n + k];
+        const float b0 = bias ? bias[r] : 0.0f;
+        l->b[r] = a ? a[r] * b0 + sh[r] : b0;
+    }
+    return 0;
+}
+
+/* A 1x1 convolution or a linear layer, name.w [rows][n] and name.b */
+static int emb_lin(pk_file *f, pk_embw *e, pk_lin *l, const char *name, uint32_t rows, uint32_t n,
+                   const float *a, const float *sh) {
+    char k[PK_NAME + 8];
+    float *w, *b;
+    snprintf(k, sizeof k, "%s.w", name);
+    if (!(w = emb_tensor(f, e, k, rows, n)))
+        return -1;
+    snprintf(k, sizeof k, "%s.b", name);
+    if (!(b = emb_tensor(f, e, k, rows, 1)))
+        return -1;
+    return emb_pack(f, e, l, w, rows, n, b, a, sh);
+}
+
+/* name [n][CF], softmaxed over n for each channel as torch's F.softmax:
+ * exp(x - max) / sum */
+static float *emb_mix(pk_file *f, pk_embw *e, const char *name, uint32_t n) {
+    const uint32_t CF = e->CF;
+    float *w = emb_tensor(f, e, name, n, CF);
+    if (!w)
+        return NULL;
+    for (uint32_t c = 0; c < CF; c++) {
+        float mx = -INFINITY, s = 0;
+        for (uint32_t i = 0; i < n; i++) mx = fmaxf(mx, w[(size_t)i * CF + c]);
+        for (uint32_t i = 0; i < n; i++) s += w[(size_t)i * CF + c] = pk_expf(w[(size_t)i * CF + c] - mx);
+        for (uint32_t i = 0; i < n; i++) w[(size_t)i * CF + c] = w[(size_t)i * CF + c] / s;
+    }
+    return w;
+}
+
+/* A stage's 2-D residual block j */
+static int emb_block(pk_file *f, pk_embw *e, uint32_t i, uint32_t j, pk_eblock *B, uint32_t c) {
+    char k[PK_NAME];
+    float *a, *sh;
+#define NM(s) (snprintf(k, sizeof k, "s%u.b%u." s, (unsigned)i, (unsigned)j), k)
+    if (!(B->dw1 = emb_tensor(f, e, NM("dw1"), c, 9)) || !(B->dw2 = emb_tensor(f, e, NM("dw2"), c, 9))
+        || emb_lin(f, e, &B->pw1, NM("pw1"), c, c, NULL, NULL)
+        || emb_bn(f, e, NM("bn1"), c, 1e-5f, &B->bn1_a, &B->bn1_b)
+        || emb_bn(f, e, NM("bn2"), c, 1e-5f, &a, &sh)
+        || emb_lin(f, e, &B->pw2, NM("pw2"), c, c, a, sh))
+        return -1;
+#undef NM
+    return 0;
+}
+
+/* A stage's time context block */
+static int emb_tcm(pk_file *f, pk_embw *e, uint32_t i, pk_etcm *t) {
+    static const uint32_t taps[PK_EMB_CNX] = { 7, 19, 31, 59 };   /* 'conv+att' */
+    const uint32_t hC = t->hC, CF = e->CF;
+    char k[PK_NAME];
+    float *a, *sh;
+#define NM(...) (snprintf(k, sizeof k, "s%u.t." __VA_ARGS__), k)
+    if (emb_lin(f, e, &t->red, NM("red", (unsigned)i), hC, CF, NULL, NULL)
+        || !(t->red_lnw = emb_tensor(f, e, NM("red.ln.w", (unsigned)i), hC, 1))
+        || !(t->red_lnb = emb_tensor(f, e, NM("red.ln.b", (unsigned)i), hC, 1)))
+        return -1;
+    for (uint32_t c = 0; c < PK_EMB_CNX; c++) {
+        pk_ecnx *x = &t->cnx[c];
+        x->k = taps[c];
+        if (!(x->dw = emb_tensor(f, e, NM("c%u.dw.w", (unsigned)i, (unsigned)c), hC, x->k))
+            || !(x->dw_b = emb_tensor(f, e, NM("c%u.dw.b", (unsigned)i, (unsigned)c), hC, 1))
+            || emb_bn(f, e, NM("c%u.bn", (unsigned)i, (unsigned)c), hC, 1e-5f, &a, &sh)
+            || emb_lin(f, e, &x->pw, NM("c%u.pw", (unsigned)i, (unsigned)c), hC, hC, NULL, NULL))
+            return -1;
+        for (uint32_t ch = 0; ch < hC; ch++) {      /* BN(conv + b) = (a w) conv + (a b + sh) */
+            for (uint32_t j = 0; j < x->k; j++) x->dw[(size_t)ch * x->k + j] = a[ch] * x->dw[(size_t)ch * x->k + j];
+            x->dw_b[ch] = a[ch] * x->dw_b[ch] + sh[ch];
+        }
+    }
+    if (emb_lin(f, e, &t->q, NM("att.q", (unsigned)i), hC, hC, NULL, NULL)
+        || emb_lin(f, e, &t->k, NM("att.k", (unsigned)i), hC, hC, NULL, NULL)
+        || emb_lin(f, e, &t->v, NM("att.v", (unsigned)i), hC, hC, NULL, NULL)
+        || emb_lin(f, e, &t->o, NM("att.o", (unsigned)i), hC, hC, NULL, NULL)
+        || !(t->ln1w = emb_tensor(f, e, NM("ln1.w", (unsigned)i), hC, 1))
+        || !(t->ln1b = emb_tensor(f, e, NM("ln1.b", (unsigned)i), hC, 1))
+        || emb_lin(f, e, &t->up, NM("up", (unsigned)i), hC, hC, NULL, NULL)
+        || emb_lin(f, e, &t->down, NM("down", (unsigned)i), hC, hC, NULL, NULL)
+        || !(t->ln2w = emb_tensor(f, e, NM("ln2.w", (unsigned)i), hC, 1))
+        || !(t->ln2b = emb_tensor(f, e, NM("ln2.b", (unsigned)i), hC, 1))
+        || emb_lin(f, e, &t->exp, NM("exp", (unsigned)i), CF, hC, NULL, NULL))
+        return -1;
+#undef NM
+    return 0;
+}
+
+/* A speaker embedder's file, "redimnet2" (core/pkf.h): the architecture's
+ * numbers from the params, every shape derived from them, and the tensors
+ * bound to those shapes. The ranges keep every size below in 32 bits and
+ * a model's weights under a few hundred MB: ReDimNet2's B6 is 12.3M. */
+static int bind_redimnet2(pk_file *f, pk_model *m) {
+    pk_embw *e = &m->ew;
+    uint32_t u[3];
+    m->embedder = 1;
+    if (u32p(f, "sample_rate", 16000, 16000, &m->sample_rate)
+        || u32p(f, "n_fft", 16, 4096, &m->n_fft)
+        || u32p(f, "win_length", 1, 4096, &e->win)
+        || u32p(f, "hop_length", 1, 4096, &m->hop)
+        || u32p(f, "n_mels", 1, 1024, &m->n_mels)
+        || f32p(f, "feat_eps", PK_EPS_MIN, 1, &e->eps)
+        || u32p(f, "norm_signal", 0, 1, &u[0]) || u32p(f, "preemph", 0, 1, &u[1])
+        || u32p(f, "channels", 1, 1024, &e->C)
+        || u32p(f, "n_stages", 1, PK_EMB_STAGES, &e->n_stages)
+        || u32p(f, "pool_2d", 0, 1, &u[2])
+        || u32p(f, "bottleneck", 1, 4096, &e->bottleneck)
+        || u32p(f, "embed_dim", 1, 4096, &e->embed_dim))
+        return -1;
+    e->norm_signal = (int)u[0];
+    e->preemph = (int)u[1];
+    e->pool_2d = (int)u[2];
+    m->win_length = e->win;
+    e->bins = m->n_fft / 2;
+    const uint32_t F = m->n_mels, C = e->C, CF = C * F;
+    if (m->n_fft % 2 || CF > 65536)
+        return fail(f->err, f->errlen, "an embedder of %u channels by %u bands, %u-point FFT",
+                    (unsigned)C, (unsigned)F, (unsigned)m->n_fft);
+    e->CF = CF;
+
+    /* the stages' shapes: each multiplies the channels by its frequency
+     * stride and divides the bands by it, so that c f is CF throughout */
+    uint32_t c = C, fb = F, stt = 1;
+    for (uint32_t i = 0; i < e->n_stages; i++) {
+        pk_estage *S = &e->st[i];
+        char k[PK_KEY];
+        uint32_t red;
+#define KEY(s) (snprintf(k, sizeof k, "s%u." s, (unsigned)i), k)
+        if (u32p(f, KEY("sf"), 1, 16, &S->sf) || u32p(f, KEY("st"), 1, 16, &S->st)
+            || u32p(f, KEY("blocks"), 0, 64, &S->blocks) || u32p(f, KEY("exp"), 1, 16, &S->exp)
+            || u32p(f, KEY("red"), 0, CF, &red))
+            return -1;
+#undef KEY
+        if (fb % S->sf || stt * S->st > 1024)
+            return fail(f->err, f->errlen, "stage %u: strides %u and %u of %u bands", (unsigned)i,
+                        (unsigned)S->sf, (unsigned)S->st, (unsigned)fb);
+        S->c_in = c;
+        S->f_in = fb;
+        S->stt = stt *= S->st;
+        c *= S->sf;
+        fb /= S->sf;
+        S->c = c;
+        S->f = fb;
+        S->cexp = c * S->exp;
+        if (red) {
+            const uint32_t hC = CF / red;
+            if (hC < PK_EMB_HEADS || hC % PK_EMB_HEADS)
+                return fail(f->err, f->errlen, "stage %u: %u channels in %d heads", (unsigned)i,
+                            (unsigned)hC, PK_EMB_HEADS);
+            if (!(S->t = emb_alloc(f, e, sizeof *S->t)))
+                return -1;
+            S->t->hC = hC;
+        }
+    }
+    e->c_last = c;
+    e->f_last = fb;
+    e->time_stride = stt;
+
+    /* the features: the pre-emphasis, the DFT's rows windowed (torch's
+     * conv1d kernels, cos then sin), the mel filterbank */
+    const uint32_t bins = e->bins, win = e->win;
+    float *dft, *mel;
+    if (e->preemph) {
+        const float *p = NULL;       /* f32t's 0 has set it, which gcc 13.3 does not see (-Wmaybe-uninitialized) */
+        if (f32t(f, "spec.preemph", 2, 1, &p))
+            return -1;
+        e->pre[0] = p[0];
+        e->pre[1] = p[1];
+    }
+    if (!(dft = emb_floats(f, e, (size_t)2 * bins * win)) || emb_get(f, "spec.re", bins, win, dft)
+        || emb_get(f, "spec.im", bins, win, dft + (size_t)bins * win)
+        || emb_pack(f, e, &e->dft, dft, 2 * bins, win, NULL, NULL, NULL)
+        || !(mel = emb_tensor(f, e, "spec.mel", F, bins))
+        || emb_pack(f, e, &e->mel, mel, F, bins, NULL, NULL, NULL))
+        return -1;
+
+    /* the stem, a 3x3 convolution from one channel and a layer norm */
+    if (!(e->stem_w = emb_tensor(f, e, "stem.w", C, 9)) || !(e->stem_b = emb_tensor(f, e, "stem.b", C, 1))
+        || !(e->stem_lnw = emb_tensor(f, e, "stem.ln.w", C, 1))
+        || !(e->stem_lnb = emb_tensor(f, e, "stem.ln.b", C, 1)))
+        return -1;
+
+    for (uint32_t i = 0; i < e->n_stages; i++) {
+        pk_estage *S = &e->st[i];
+        char k[PK_NAME];
+        float *a, *sh;
+#define NM(s) (snprintf(k, sizeof k, "s%u." s, (unsigned)i), k)
+        if (!(S->mix = emb_mix(f, e, NM("mix"), i + 1))
+            || !(S->down_w = emb_tensor(f, e, NM("down.w"), S->cexp, S->sf * S->stt))
+            || !(S->down_b = emb_tensor(f, e, NM("down.b"), S->cexp, 1)))
+            return -1;
+        if (S->blocks && !(S->b = emb_alloc(f, e, (size_t)S->blocks * sizeof *S->b)))
+            return -1;
+        for (uint32_t j = 0; j < S->blocks; j++)
+            if (emb_block(f, e, i, j, &S->b[j], S->cexp))
+                return -1;
+        if (S->exp != 1
+            && (emb_bn(f, e, NM("proj.bn"), S->c, 1e-6f, &a, &sh)
+                || emb_lin(f, e, &S->proj, NM("proj"), S->c, S->cexp, a, sh)))
+            return -1;
+#undef NM
+        if (S->t && emb_tcm(f, e, i, S->t))
+            return -1;
+    }
+
+    /* the head: the stages' mix, the attentive statistics pooling (its
+     * first layer's columns on the frames apart from those on their
+     * statistics, which are the same for every frame), a BatchNorm and
+     * the embedding's linear layer */
+    const uint32_t B = e->bottleneck, E = e->embed_dim;
+    float *l1, *l1b, *xs, *ms;
+    if (!(e->fin_mix = emb_mix(f, e, "fin.mix", e->n_stages + 1))
+        || !(l1 = emb_tensor(f, e, "pool.l1.w", B, 3 * CF)) || !(l1b = emb_tensor(f, e, "pool.l1.b", B, 1))
+        || !(xs = emb_floats(f, e, (size_t)B * CF)) || !(ms = emb_floats(f, e, (size_t)B * 2 * CF)))
+        return -1;
+    for (uint32_t r = 0; r < B; r++) {
+        memcpy(xs + (size_t)r * CF, l1 + (size_t)r * 3 * CF, CF * sizeof(float));
+        memcpy(ms + (size_t)r * 2 * CF, l1 + (size_t)r * 3 * CF + CF, 2 * CF * sizeof(float));
+    }
+    if (emb_pack(f, e, &e->l1x, xs, B, CF, NULL, NULL, NULL) || emb_pack(f, e, &e->l1s, ms, B, 2 * CF, l1b, NULL, NULL)
+        || emb_lin(f, e, &e->l2, "pool.l2", CF, B, NULL, NULL)
+        || emb_bn(f, e, "head.bn", 2 * CF, 1e-5f, &e->hbn_a, &e->hbn_b)
+        || emb_lin(f, e, &e->head, "head", E, 2 * CF, NULL, NULL))
+        return -1;
+    memcpy(m->name, f->h.name, sizeof m->name);
+    m->meta = (const char *)f->buf + f->h.meta_off;
+    m->meta_size = (size_t)f->h.meta_size;
+    return all_used(f);
+}
+
 static int bind(pk_file *f, pk_model *m) {
-    return strcmp(f->h.arch, "sortformer") ? bind_tdt(f, m) : bind_sortformer(f, m);
+    if (!strcmp(f->h.arch, "sortformer"))
+        return bind_sortformer(f, m);
+    if (!strcmp(f->h.arch, "redimnet2"))
+        return bind_redimnet2(f, m);
+    return bind_tdt(f, m);
 }
 
 /* ---------------------------------------------------------------- load --- */
@@ -879,6 +1224,8 @@ void pk_model_free(pk_model *m) {
     free(m->layers);
     free(m->lstm);
     free(m->dw.layers);
+    for (size_t i = 0; i < m->ew.n_mem; i++) free(m->ew.mem[i]);
+    free(m->ew.mem);
     if (m->raw)
         free(m->raw);
     else
@@ -908,6 +1255,8 @@ void pk_model_describe(const pk_model *m, pk_model_info *out) {
 }
 int pk_model_rate(const pk_model *m) { return (int)m->sample_rate; }
 double pk_model_frame_seconds(const pk_model *m) {
+    if (m->embedder)                /* a feature frame of an embedder's */
+        return (double)m->hop / m->sample_rate;
     if (m->diar)                   /* a row of a diarizer's probabilities */
         return (double)m->dw.stack / m->dw.upsample * m->hop / m->sample_rate;
     return 8.0 * m->hop / m->sample_rate;

@@ -13,7 +13,8 @@ holds choose()'s rules to:
 
 A model has:
 - a name;
-- its task: transcribe or diarize;
+- its task: transcribe, diarize or embed (a speaker embedder: a voice as
+  numbers, pktito-c embed);
 - its status: stable, offered by default, or preview, which pktito-c
   models --all lists and pktito-c runs only when it is named;
 - what it needs: the lowest pktito that loads its files (absent: any);
@@ -32,8 +33,8 @@ A model has:
 The rules:
 - A transcriber has one CPU edition, its whole .pkf named after it. Every
   other edition is the model's slim file and an encoder: a Core ML archive
-  (.mlmodelc.aar) or a QNN graph (.qnn). A diarizer has the CPU edition
-  alone.
+  (.mlmodelc.aar) or a QNN graph (.qnn). A diarizer and an embedder have
+  the CPU edition alone.
 - An edition's id appears in its model once.
 - A file is its bytes and a SHA-256, the same wherever its name appears.
 - A QNN chip is five numbers, with the systems it runs on.
@@ -63,7 +64,8 @@ CATALOGS = [  # (source, C file, the C names' prefix)
 ]
 MODELS = TOP / "models"
 SYSTEMS = {"android", "windows", "linux", "macos", "ios"}
-TASKS = ("transcribe", "diarize")
+TASKS = ("transcribe", "diarize", "embed")
+VOICES = {"diarize": "a diarizer", "embed": "an embedder"}  # the tasks that hear voices
 STATUSES = ("stable", "preview")
 CHANGES = ("int8",)
 PKF_MAGIC = b"PKF\x01"
@@ -165,8 +167,8 @@ def check(d, src, langs):
             fail(f"{name}: no about")
         if "languages" in m and (not m["languages"] or set(m["languages"]) - langs):
             fail(f"{name}: languages {m['languages']!r}, not core/langwords.h's")
-        if m["task"] == "diarize" and "languages" in m:
-            fail(f"{name}: a diarizer hears voices, not words: no languages")
+        if m["task"] in VOICES and "languages" in m:
+            fail(f"{name}: {VOICES[m['task']]} hears voices, not words: no languages")
         if not re.fullmatch(r"[A-Za-z0-9.-]+", m.get("license", "")):
             fail(f"{name}: license {m.get('license')!r}, a licence's short name")
         credit(m, name)
@@ -180,8 +182,8 @@ def check(d, src, langs):
         kinds = [e["runtime"]["kind"] for e in m["editions"]]
         if kinds.count("cpu") != 1:
             fail(f"{name}: not one CPU edition")
-        if m["task"] == "diarize" and kinds != ["cpu"]:
-            fail(f"{name}: a diarizer's one edition is the CPU's")
+        if m["task"] in VOICES and kinds != ["cpu"]:
+            fail(f"{name}: {VOICES[m['task']]}'s one edition is the CPU's")
         for e in m["editions"]:
             where, rt = f"{name} {e['id']}", e["runtime"]
             if not e.get("about"):

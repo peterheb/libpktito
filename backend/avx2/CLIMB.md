@@ -4007,3 +4007,98 @@ rounds: 9950X, gcc 15.2, the two jobs 0.757-0.767 s; chunks of 12
 chunk wide enough for each call's own work (the panels' weight sums,
 the copy of its columns) is too few items to fill sixteen threads'
 rounds, and each item streams all 2 MB of the layer's ff weights.
+
+## 2026-12-03 - the speaker embedder's kernels (LIB-19): hypothesis
+
+ReDimNet2 B2 on a 4 s clip (tests/data/test.wav at 10 s, `pktito-c bench
+-m redimnet2-b2-vox2-lm.pkf --at 10 --seconds 4`), 9950X, gcc 15.2,
+avx512-vnni with ref's six embedder kernels: 53.8 ms at 1 thread, 13.3 ms
+at 16. Each kernel call timed at its dispatch in backend/kernels.c (1
+thread, not committed), a run: dwconv2d 24.5 ms (46%), gemm_f32 12.8
+(24%), patchconv 7.0 (13%), chanscale 4.8 (9%, 11,110 calls, 11,088 of
+them one frame of 1440), layernorm_div 1.6, gelu_tanh 0.8, tanh 0.5.
+The shapes: dwconv2d 3x3 over 6 to 72 bands of 40, 120 or 240 channels,
+1-D taps of 7 to 59 over 48, 72 or 144 channels, and the stem's 3x3 from
+one channel to 20; patchconv to 40, 120 or 240 channels; layer norms of
+20 to 144.
+
+Hypothesis: every one of the six is the same arithmetic in each channel
+(or element) with no sum across them but layernorm_div's lanes, so eight
+channels in a ymm (sixteen in a zmm) do ref's operations in ref's order,
+products rounded and then added as ref writes them, and give its bits.
+ref's loops run one channel at a time with the weights at a stride of
+kf \* kt; turned tap-major on the stack, as k_dwconv does, the depthwise
+convolutions should be bound by the adds' latency over 5 to 30 chains,
+about 8x on dwconv2d and patchconv, which is 25 to 28 ms of the 53.8.
+chanscale's one-frame calls cost the call as much as the work, so it is
+the loop's form there and not much. The three small ones are written for
+the same reason as the family's other elementwise kernels, if they
+measure.
+
+## 2026-12-03 - the speaker embedder's kernels: results (all six kept)
+
+Measured at e9846e6 (embed with main merged), 9950X, `pktito-c bench -m
+redimnet2-b2-vox2-lm.pkf --at 20 --seconds 4 tests/data/test.wav`, best of
+20, three rounds alternating the builds, ranges over the rounds:
+
+| build               | 1 thread       | 8 threads   | default (16) |
+| ------------------- | -------------- | ----------- | ------------ |
+| gcc 15.2, ref's six | 52.97-53.00 ms | 10.97-11.04 | 12.64-12.88  |
+| gcc 15.2, these     | 22.84-22.84    | 5.91-6.05   | 10.19-10.34  |
+| clang 21.1, ref's   | 74.62-74.89    | 13.60-13.67 | 13.78-13.98  |
+| clang 21.1, these   | 24.20-24.51    | 6.02-6.10   | 10.06-10.31  |
+
+The embedding's bytes are ref's from every backend (PKTITO_KERNELS=ref,
+avx2, avx2-vnni, avx512-vnni) and both compilers, on the 4 s clip and on
+the whole of conv2.wav; tests/kcheck 2530 cases each. Per kernel at 1
+thread, a run (the dispatch timing above): dwconv2d 24.5 -> 4.4 ms,
+patchconv 7.0 -> 0.8, chanscale 4.8 -> 1.6, layernorm_div 1.6 -> 0.8,
+gelu_tanh 0.8 -> 0.04, tanh 0.5 -> 0.02; gemm_f32, not one of the six,
+12.1 ms of 23.5 is now half the run.
+
+dwconv2d, the steps (gcc, 1 thread, whole runs): eight channels a ymm in
+blocks of four, a position at a time, 54.0 -> 25.1 ms; two positions
+along f at a time where both have every tap along it, each weight
+loaded once for both, 24.3 -> 23.0, kept. In a microbenchmark of the
+costliest shape (3x3 over 396 x 72 of 40 channels, four calls a run)
+ref takes 1690 us and the ymm form 422, 74 cycles a position for its
+45 products.
+
+Rejected: dwconv2d in zmm on avx512-vnni (sixteen channels, the last
+block masked). 40 channels are two zmm and a half-empty third; at 1
+thread 24.4 -> 25.0 ms, at 16 10.0 -> 9.8, and the microbenchmark's 40
+channels 422 -> 510 us (240 channels 43 -> 37). Not a gain where the
+time is, and more code.
+
+Not the kernels': the run is fastest at 8 threads on this 16-core,
+two-CCD part, before and after (5.9-6.1 ms against 10.2-10.3 at the
+default 16). At 16 threads the kernels' thread time is about 52 ms of
+a 10.4 ms run's 166 thread-ms, and dwconv2d's grows from 4.4 ms at 1
+thread to 19.6 at 16 over 3856 items: a 4 s clip is too little work to
+pay for the second CCD. The thread count is core/embed.c's, not a
+kernel's: left to it.
+
+## 2026-12-03 - gemm_f32 at the speaker embedder's shapes (measurement; nothing changed)
+
+After a970c72, gemm_f32 is about half of B2's 4 s clip at 1 thread
+(12.1 ms of 23.5). Its time a run by shape, 9950X, gcc 15.2, avx512-vnni,
+dispatch timing (not committed): 4000 calls of 48 rows x 40 inputs x 64
+frames 3.5 ms, 514 of 128 x 120 x 64 3.1 ms, 6 of 240 x 240 x 594 1.3 ms,
+then single calls of 1440 x 128 x 396, 512 x 400 x 399, 128 x 1440 x 396
+about 0.5 ms each. A microbenchmark of the table's own gemm_f32 at those
+shapes, warm, best of 7:
+
+| shape (rows x n x T) | avx2        | avx2-vnni | avx512-vnni |
+| -------------------- | ----------- | --------- | ----------- |
+| 48 x 40 x 64         | 79.7 GMAC/s | 81.6      | 157.5       |
+| 128 x 120 x 64       | 81.6        | 81.3      | 170.5       |
+| 240 x 240 x 594      | 82.0        | 81.4      | 170.7       |
+| 1440 x 128 x 396     | 81.8        | 82.0      | 173.3       |
+
+Zen 5 issues two FMAs a cycle: 16 MACs a cycle in ymm, 32 in zmm, at
+about 5.7 GHz on one core 91 and 182 GMAC/s. The ymm form runs at 88-90%
+of that and the zmm form at 86-95%, the least at the smallest shape. The
+most a better tile could give back is the 48 x 40 x 64 calls' 14%, about
+0.4 ms of a 23 ms run, under 2%, in a kernel the recognizer and the VAD
+share. Not attempted. What remains of the embedder at 1 thread is the
+arithmetic itself.
