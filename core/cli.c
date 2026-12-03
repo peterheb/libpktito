@@ -2865,7 +2865,7 @@ static int info(pk_model *m) {
     pk_model_describe(m, &mi);
     printf("model     %s, %.1f MB\n", pk_model_name(m), mi.file_bytes / 1e6);
     if (emb) {
-        /* the embedder: the CPU's path alone, on the fast cores (pk_embed_new) */
+        /* the embedder: the CPU's path alone, on its default threads (pk_embed_new) */
         printf("embedder  a speaker embedding of %d from %u mel bands at %u Hz\n", emb, mi.n_mels, mi.sample_rate);
         printf("backend   %s, %d threads by default\n", pk_backend(), pk_os_fast_cores());
     } else {

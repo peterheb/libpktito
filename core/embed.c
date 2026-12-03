@@ -69,6 +69,7 @@
 #define EMB_MAX_SECONDS 600
 #define LIN_P 64                 /* positions a product takes at once through scratch */
 #define ATT_Q 16                 /* queries an attention item takes */
+#define EMB_THREADS 8            /* the most threads a default takes (pk_embed_new) */
 
 static uint32_t up16(uint32_t x) { return (x + 15) & ~15u; }
 
@@ -559,7 +560,15 @@ pk_embed *pk_embed_new(const pk_model *m, int threads) {
         return NULL;
     e->m = m;
     e->w = &m->ew;
-    e->pool = pk_pool_new(threads > 0 ? threads : pk_os_fast_cores());
+    /* A thread a fast core, eight at most: a 4 s clip (core/voices.c's) has
+     * no work for a ninth on any machine measured, and two of six lose with
+     * more - a 9950X's sixteen cross its two L3s (10.2 ms against 6.0 at
+     * eight), an N1X's ten under Windows take 17.1 to 18.3 ms against 13.9
+     * to 14.6. An i9-12900HK's fourteen are level with eight at 4 s and 4%
+     * ahead at 16 s (backend/neon/CLIMB.md, 2026-12-03, the embedder's
+     * default threads). */
+    int fast = pk_os_fast_cores();
+    e->pool = pk_pool_new(threads > 0 ? threads : fast < EMB_THREADS ? fast : EMB_THREADS);
     if (!e->pool) {
         free(e);
         return NULL;

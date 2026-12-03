@@ -897,8 +897,8 @@ typedef struct pk_embed pk_embed;
 
 int pk_embed_dim(const pk_model *m);
 
-/* An embedder on `threads` threads (0: one a fast core). NULL if m is not
- * an embedder's, or memory or a thread cannot be had. */
+/* An embedder on `threads` threads (0: one a fast core, eight at most).
+ * NULL if m is not an embedder's, or memory or a thread cannot be had. */
 pk_embed *pk_embed_new(const pk_model *m, int threads);
 void      pk_embed_free(pk_embed *e);
 int       pk_embed_threads(const pk_embed *e);

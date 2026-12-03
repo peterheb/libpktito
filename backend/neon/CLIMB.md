@@ -2074,3 +2074,61 @@ change that: 16 s of audio is 57.7 to 64.9 ms on six threads, 57.5 to
 65.1 on eight, 61.3 to 72.2 on ten and 67.4 to 69.3 on twenty (five
 runs). Threads beyond the fast cores lose on both boards that have slow
 ones.
+
+## 2026-12-03 - the speaker embedder's default threads: a fast core each, eight at most
+
+Hypothesis: the table above has no machine that gains past eight threads,
+and two more machines lose there, so a default of the fast cores up to
+eight costs nothing where it is level and takes back what those two lose.
+Measured at 7d98d56 with the same bench, least to most in ms.
+
+The Ryzen 9 9950X (sixteen cores in two groups of eight, an L3 each;
+gcc 15.2 under Linux, and llvm-mingw under Windows for the rows held to
+cores with `start /affinity`):
+
+| 9950X                          | 4 s            | 8 s          | 16 s         |
+| ------------------------------ | -------------- | ------------ | ------------ |
+| 8 threads, Linux               | 5.91 to 6.05   | 12.2 to 12.4 | 30.9 to 31.4 |
+| 16 threads, Linux              | 10.19 to 10.34 | 18.3 to 19.2 | 37.3 to 38.3 |
+| 8 threads on one L3, Windows   | 5.70 to 5.72   |              |              |
+| 8 threads, four on each L3     | 9.90 to 9.97   |              |              |
+| 16 threads over both L3s       | 9.66 to 9.76   |              |              |
+| 16 threads on one L3's 8 cores | 5.94 to 5.95   |              |              |
+
+It is the second L3 and not the count: sixteen threads on one group's
+cores are level with eight, and eight split over the groups lose as
+sixteen do. With PROFILE=1 every divided stage is slower at sixteen
+threads there (the sums 1.27 ms, 0.35 at eight, 0.60 at one): the pool
+hands a stage's items to whichever thread asks, so a band of rows is on
+the other group's cores half the time.
+
+An N1X under Windows (rtxspark, clang 23.1, ten X925s, five to each of
+two L3s) and GB10 (the same cores under Linux, beside its vLLM worker),
+four runs a count at 4 s, one or two at 16 s:
+
+| threads | N1X, 4 s       | N1X, 16 s | GB10, 4 s      | GB10, 16 s     |
+| ------- | -------------- | --------- | -------------- | -------------- |
+| 4       | 15.35 to 15.77 |           | 16.21 to 18.71 |                |
+| 5       | 14.00 to 14.45 | 65.95     | 15.73 to 20.93 | 62.44 to 63.88 |
+| 6       | 14.44 to 14.70 |           | 13.44 to 18.91 |                |
+| 8       | 13.92 to 14.55 | 61.05     | 14.72 to 16.86 | 57.01 to 60.39 |
+| 10      | 17.09 to 18.30 | 63.91     | 15.75 to 17.87 | 59.74 to 64.65 |
+
+Two forms of the default were weighed. The fast cores that share one L3
+(read from sysfs or Windows' cache relations) give 8 on the 9950X, 5 on
+the N1X and GB10, and every fast core where there is one L3. Eight at
+most gives 8 on all three. Five is level with eight on the N1X at 4 s and
+behind it at 16 s there and on GB10, eight threads on an N1X sit on both
+its L3s and do not lose, and a Linux that shows the 9950X's two L3s as
+one (WSL does) would keep sixteen. So: eight at most, one line in
+core/embed.c.
+
+What it costs: an i9-12900HK's fourteen are level with eight at 4 s
+(16.34 to 17.30 at eight, 16.67 to 17.26 at fourteen), 3% ahead at 8 s
+(32.7 to 32.9 against 33.9 to 34.4) and 4% at 16 s (76.0 to 76.3 against
+79.5 to 79.9). A clip the library cuts is 4 s (core/voices.c). The M4 Pro
+and pi5a keep their counts. KEPT.
+
+Not done: keeping a thread's rows its own from stage to stage, which
+would go at the crossing itself and let a second L3's cores add
+something; that is a change to the pool and to core/embed.c's items.
