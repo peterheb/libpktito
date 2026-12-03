@@ -106,6 +106,19 @@ has_gpu=0
 if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
   has_gpu=1
 fi
+# The transcripts and speakers forced onto the GPU are run where this machine takes its GPU
+# unasked, or where FORCED_GPU=1 asks (a change to gpu/ on a machine that declines its own):
+# a declined GPU is one no run uses unless told to, and it is declined for being slow. On
+# pi5a (V3D, 0.02 of its CPU's rate) check-c is 525 s without them and 1787 s with
+# (f5201fa, 2026-12-03); vkcheck and gpucheck stay, 1.5 s and 1.2 s there.
+gpu_runs=0
+if [ "$has_gpu" = 1 ]; then
+  if [ "${FORCED_GPU:-0}" = 1 ] || ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu .*not used'; then
+    gpu_runs=1
+  else
+    echo "pktito-c --gpu: this machine's default does not take its GPU - its forced runs skipped (FORCED_GPU=1 runs them)"
+  fi
+fi
 # --cpu, --gpu and --npu: one at most, and each that device or exit 1 with the reason, never
 # another device quietly. A build with no GPU path, or a machine with no GPU, refuses --gpu
 o=$(./pktito-c --cpu --gpu -m "$MODEL" tests/data/test.wav 2>&1) && { echo "pktito-c: FAIL - --cpu --gpu ran"; exit 1; }
@@ -155,7 +168,7 @@ o=$(./pktito-c embed --gpu -m $TINY_EMBED tests/data/test.wav 2>&1)
 echo "$o" | grep -q 'runs on the CPU alone' || { echo "pktito-c: FAIL - embed --gpu said: $o"; exit 1; }
 echo "pktito-c embed: --cpu or no device, and --gpu, --npu and a transcript's options end 2; a model of the wrong kind ends 1"
 def_n=3
-[ "$has_gpu" = 1 ] && def_n=10
+[ "$gpu_runs" = 1 ] && def_n=10
 ./pktito-c --cpu -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-cpu.w \
   && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def1.json \
   && grep -q '"text":' $g-def1.json
@@ -175,7 +188,7 @@ fi
 [ "$gok" = 0 ] \
   && echo "test.wav: default (auto GPU/CPU) stable $def_n/$def_n and within CPU ref ($wdiff word lines)" \
   || { rm -f $g-*; echo "test.wav: FAIL - default transcript unstable or diverged from CPU"; exit 1; }
-if [ "$has_gpu" = 1 ]; then
+if [ "$gpu_runs" = 1 ]; then
   ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g1.json \
     && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g2.json && cmp -s $g-g1.json $g-g2.json \
     && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g3.json && cmp -s $g-g1.json $g-g3.json \
@@ -194,7 +207,7 @@ else
   ./pktito-c --cpu speakers --diarizer $d tests/data/conv2.wav | cmp -s - tests/data/conv2.speakers.txt \
     && echo "conv2.wav: the diarizer's stretches of speech are ref's" \
     || { echo "conv2.wav: FAIL - the diarizer's stretches differ from tests/data/conv2.speakers.txt"; exit 1; }
-  if [ "$has_gpu" = 1 ]; then
+  if [ "$gpu_runs" = 1 ]; then
     gd=tests/gpudiar
     ./pktito-c --gpu speakers --diarizer $d tests/data/conv2.wav > $gd-1.txt \
       && ./pktito-c --gpu speakers --diarizer $d tests/data/conv2.wav > $gd-2.txt && cmp -s $gd-1.txt $gd-2.txt \
@@ -211,7 +224,7 @@ else
   # the held run as the recording is heard, against it read whole (CPU ref, plus GPU when present)
   o=$(./tests/holdcheck --cpu $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
   echo "$o" | tail -1
-  if [ "$has_gpu" = 1 ]; then
+  if [ "$gpu_runs" = 1 ]; then
     o=$(./tests/holdcheck --gpu $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
     echo "gpu $(echo "$o" | tail -1)"
   fi
@@ -273,7 +286,7 @@ for w in tests/data/test.wav $p-48k.wav; do
   [ $r = 0 ] && ./pktito-c --cpu --json -m "$MODEL" - < $w > $p-a.json \
     && cat $w | ./pktito-c --cpu --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
 done
-if [ $r = 0 ] && [ "$has_gpu" = 1 ]; then
+if [ $r = 0 ] && [ "$gpu_runs" = 1 ]; then
   ./pktito-c --json -m "$MODEL" - < tests/data/test.wav > $p-a.json \
     && cat tests/data/test.wav | ./pktito-c --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
 fi

@@ -128,6 +128,8 @@ allows.
 - A change to gpu/ runs `make check-c` (including `tests/vkcheck` and the
   GPU stability/distance checks) on a machine with Vulkan, and verifies
   `python3 gpu/gen_spv.py --check` when any `gpu/shaders/*.comp` changes.
+  Where a machine's default declines its GPU, check-c skips the runs forced
+  onto it; `make check-c FORCED_GPU=1` (`-ForcedGpu` on Windows) runs them.
 - `scripts/fmt.sh --check` before every commit: prettier, ruff, cargo fmt
   and gofmt at their defaults, as in the app and the server.
 

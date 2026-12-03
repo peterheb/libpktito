@@ -4,7 +4,7 @@
 # programs built (make check-c's prerequisites: pktito-c, the Makefile's
 # TESTS and examples/transcribe, whose transcript is the last check),
 #
-#   powershell -File tests\check-c.ps1 [-V2 v2.pkf] [-V3 v3.pkf] [-Diar d.pkf] [-Embed e.pkf] [-Model m.pkf]
+#   powershell -File tests\check-c.ps1 [-V2 v2.pkf] [-V3 v3.pkf] [-Diar d.pkf] [-Embed e.pkf] [-Model m.pkf] [-ForcedGpu]
 #
 # with -ExecutionPolicy RemoteSigned before -File where the policy is
 # Restricted (Windows 10's and 11's default), which runs no script. -V2 and
@@ -13,7 +13,9 @@
 # numbers test.wav's are held to, models\'s by default, each skipped
 # with a line when it is not there; -Model is the one kcheck and the other
 # test.wav checks use, -V2 by default. A relative path is the tree's, as
-# check-c.sh takes MODEL. The first failure ends the run.
+# check-c.sh takes MODEL. -ForcedGpu runs the transcripts forced onto the GPU
+# on a machine whose default declines it, as check-c.sh's FORCED_GPU=1. The
+# first failure ends the run.
 #
 # A program's output goes to a file through cmd's > and is compared by its
 # hash: PowerShell's own > and | decode it in the console's code page and
@@ -22,7 +24,8 @@ param([string]$V2 = 'models\parakeet-tdt-0.6b-v2.pkf',
       [string]$V3 = 'models\parakeet-tdt-0.6b-v3.pkf',
       [string]$Diar = 'models\nemotron-3-diarization.pkf',
       [string]$Embed = 'models\redimnet2-b2-vox2-lm.pkf',
-      [string]$Model = $V2)
+      [string]$Model = $V2,
+      [switch]$ForcedGpu)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $tiny = 'tests\data\tiny.pkf'
@@ -156,7 +159,12 @@ foreach ($v in @(@('v2', $V2), @('v3', $V3))) {
 $g = 'tests\gpucheck'
 $info = cmd /c "pktito-c.exe info -m `"$Model`" 2> NUL"
 $hasGpu = [bool](($info | Where-Object { $_ -match '^gpu ' -and $_ -notmatch '^gpu\s+none' }))
-$defN = if ($hasGpu) { 10 } else { 3 }
+# The transcripts and speakers forced onto the GPU are run where this machine takes its GPU
+# unasked, or where -ForcedGpu asks (a change to gpu\ on a machine that declines its own):
+# a declined GPU is one no run uses unless told to, and it is declined for being slow.
+$gpuRuns = $hasGpu -and ($ForcedGpu -or -not ($info | Where-Object { $_ -match '^gpu .*not used' }))
+if ($hasGpu -and -not $gpuRuns) { "pktito-c --gpu: this machine's default does not take its GPU - its forced runs skipped (-ForcedGpu runs them)" }
+$defN = if ($gpuRuns) { 10 } else { 3 }
 # a command line that cannot be acted on ends 2, a run that failed 1; past -- every argument
 # is a file; --fast is refused beside --gpu; a variable of core\env.c holding what it does
 # not take is refused by the model's load, and PKTITO_GPU=0 keeps --gpu off the GPU
@@ -215,7 +223,7 @@ if ($gok) {
 }
 if (-not $gok) { Remove-Item "$g-*" -ErrorAction SilentlyContinue; 'test.wav: FAIL - default transcript unstable or diverged from CPU'; exit 1 }
 "test.wav: default (auto GPU/CPU) stable $defN/$defN and within CPU ref ($wdiff word diffs)"
-if ($hasGpu) {
+if ($gpuRuns) {
     $gok = $true
     foreach ($i in 1, 2, 3) {
         if ($gok) { cmd /c "pktito-c.exe --gpu --json -m `"$Model`" tests\data\test.wav > $g-g$i.json"; $gok = -not $LASTEXITCODE }
@@ -241,7 +249,7 @@ else {
         "conv2.wav: FAIL - the diarizer's stretches differ from tests\data\conv2.speakers.txt"; exit 1
     }
     "conv2.wav: the diarizer's stretches of speech are ref's"
-    if ($hasGpu) {
+    if ($gpuRuns) {
         $gd = 'tests\gpudiar'
         $dok = $true
         foreach ($i in 1, 2, 3) {
@@ -268,7 +276,7 @@ else {
     # the held run as the recording is heard, against it read whole (CPU ref, plus GPU when present)
     $wasGpu = $env:PKTITO_GPU
     run "tests\holdcheck.exe --cpu `"$Diar`" tests\data\conv2.wav"
-    if ($hasGpu) { run "tests\holdcheck.exe --gpu `"$Diar`" tests\data\conv2.wav" }
+    if ($gpuRuns) { run "tests\holdcheck.exe --gpu `"$Diar`" tests\data\conv2.wav" }
     # what a transcriber and a diarizer say of the GPU before they hear anything, against the
     # machine's probe: as the build is, and with PKTITO_GPU=0
     if (Test-Path $Model) {
@@ -344,7 +352,7 @@ foreach ($w in 'tests\data\test.wav', "$p-48k.wav") {
     if ($ok) { cmd /c "type $w | pktito-c.exe --cpu --json -m `"$Model`" - > $p-b.json"; $ok = -not $LASTEXITCODE }
     $ok = $ok -and (same "$p-a.json" "$p-b.json")
 }
-if ($ok -and $hasGpu) {
+if ($ok -and $gpuRuns) {
     cmd /c "pktito-c.exe --json -m `"$Model`" - < tests\data\test.wav > $p-a.json"; $ok = -not $LASTEXITCODE
     if ($ok) { cmd /c "type tests\data\test.wav | pktito-c.exe --json -m `"$Model`" - > $p-b.json"; $ok = -not $LASTEXITCODE }
     $ok = $ok -and (same "$p-a.json" "$p-b.json")
