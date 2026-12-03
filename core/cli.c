@@ -579,6 +579,20 @@ static int edition_encoder(const pk_model *m, char *out, size_t cap, const ed_ed
  * leaves a whole model it has added the NPU's encoder to), else on a GPU
  * the library's probe adopts, else on the CPU. The VAD alone (encodes 0)
  * takes none. */
+/* --gpu is that device or nothing, to a run's end as at its start (asr_new,
+ * diar_new). A GPU that fails partway is dropped and the CPU finishes
+ * (pk_asr_drop_gpu), so what the run wrote is whole; what it is not is the
+ * run that was asked for, and it ends 1, saying so once. `on` is
+ * pk_asr_gpu's or pk_diar_gpu's answer when the work is done. */
+static int gpu_left;
+
+static void gpu_held(const opts *o, int on, const pk_gpu_info *gi) {
+    if (o->dev != DEV_GPU || on || gpu_left)
+        return;
+    gpu_left = 1;
+    fprintf(stderr, "pktito-c: --gpu: %s: the CPU ran the rest\n", gi->reason[0] ? gi->reason : "the GPU stopped");
+}
+
 static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     pk_asr *a = pk_asr_new(m, o->threads);
     if (!a)
@@ -1861,6 +1875,8 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
     if (dm) {    /* freed before the recognizer runs: 34 MB at -t 4 (x86-64) */
         pk_diar *dz = diar_new(o, dm);
         diar_s = diarize(dz, dm, &x, &f, path, &rb, !o->no_hold);
+        pk_gpu_info dgi;
+        gpu_held(o, pk_diar_gpu(dz, &dgi), &dgi);
         pk_diar_free(dz);
         *diar_total += diar_s;
         out.dm = dm;
@@ -1979,6 +1995,8 @@ static int transcribe(const opts *o, pk_model *m, const pk_model *dm) {
                 "real time)%s, %s, %d threads%s%s\n", audio_s, asr_s, asr_s > 0 ? audio_s / asr_s : 0.0, who,
                 pk_backend(), pk_asr_threads(a), (o->fast && !on_gpu && !npu_name) ? ", fast mode" : "", on);
     }
+    pk_gpu_info agi;
+    gpu_held(o, pk_asr_gpu(a, &agi), &agi);
     pk_asr_free(a);
     return refused ? 1 : 0;
 }
@@ -2133,6 +2151,8 @@ static int stream(const opts *o, pk_model *m) {
     pk_wav_close(w);
     pk_resampler_free(rs);
     pk_vad_free(v);
+    pk_gpu_info agi;
+    gpu_held(o, pk_asr_gpu(a, &agi), &agi);
     pk_asr_free(a);
     free(buf);
     free(probs);
@@ -2269,6 +2289,7 @@ static int bench(const opts *o, pk_model *m) {
         printf("resample  %u Hz to %d, best of 5 %.1f ms\n", (unsigned)from, rate, rs_s * 1e3);
     free(c);
     free(all);
+    gpu_held(o, pk_asr_gpu(a, &gi), &gi);
     pk_asr_free(a);
     return 0;
 }
@@ -2313,6 +2334,7 @@ static int bench_diar(const opts *o, const pk_model *dm) {
     free(rb.p);
     pk_held_free(&rb.held);
     free(all);
+    gpu_held(o, pk_diar_gpu(dz, &gi), &gi);
     pk_diar_free(dz);
     return 0;
 }
@@ -2354,6 +2376,8 @@ static int diar_probs(const opts *o, const pk_model *dm) {
         pk_held_free(&rb.held);
     }
     close_audio(&f);
+    pk_gpu_info gi;
+    gpu_held(o, pk_diar_gpu(dz, &gi), &gi);
     pk_diar_free(dz);
     return 0;
 }
@@ -2447,6 +2471,8 @@ static int speakers(const opts *o, const pk_model *dm) {
     free(seg);
     free(rb.p);
     pk_held_free(&rb.held);
+    pk_gpu_info gi;
+    gpu_held(o, pk_diar_gpu(dz, &gi), &gi);
     pk_diar_free(dz);
     return 0;
 }
@@ -2727,5 +2753,5 @@ int main(int argc, char **argv) {
     pk_model_free(m);
     pk_model_free(dm);
     free(o.ins);
-    return rc;
+    return rc ? rc : gpu_left;
 }

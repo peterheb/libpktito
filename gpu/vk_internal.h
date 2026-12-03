@@ -171,6 +171,12 @@ typedef struct {
     VkCommandBuffer  xfer_cmd;
     VkFence          xfer_fen;
 
+    /* A submission's proof that it ran to its end (pk_vk_cmd_done,
+     * pk_vk_submit_done): four bytes the host writes in done_src, which the
+     * submission's last command copies to done_dst. Under q_lock. */
+    pk_vk_buf        done_src, done_dst;
+    uint32_t         done_seq;
+
     pk_vk_pipes      pipes;
     pk_gpu_info      info;
 } pk_vk_ctx;
@@ -195,6 +201,8 @@ void pk_vk_pipe_free(pk_vk_ctx *c, pk_vk_pipe *p);
 
 void pk_vk_write_ds(pk_vk_ctx *c, VkDescriptorSet ds, uint32_t n, const VkBuffer *bufs);
 int  pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen);
+int  pk_vk_cmd_done(pk_vk_ctx *c, VkCommandBuffer cmd);
+int  pk_vk_submit_done(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen);
 
 /* Barrier helpers inside a recorded command buffer */
 void pk_vk_barrier_compute(pk_vk_ctx *c, VkCommandBuffer cmd);

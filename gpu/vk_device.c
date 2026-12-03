@@ -463,8 +463,8 @@ void pk_vk_write_ds(pk_vk_ctx *c, VkDescriptorSet ds, uint32_t n, const VkBuffer
     c->vkUpdateDescriptorSets(c->dev, n, wds, 0, NULL);
 }
 
-int pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen) {
-    pk_lock_take(c->q_lock);
+/* cmd submitted and waited for, the queue's lock held by the caller */
+static VkResult submit_locked(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen) {
     c->vkResetFences(c->dev, 1, &fen);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -473,8 +473,79 @@ int pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen) {
     VkResult vr = c->vkQueueSubmit(c->queue, 1, &si, fen);
     if (vr == VK_SUCCESS)
         vr = c->vkWaitForFences(c->dev, 1, &fen, VK_TRUE, UINT64_MAX);
+    return vr;
+}
+
+int pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen) {
+    pk_lock_take(c->q_lock);
+    VkResult vr = submit_locked(c, cmd, fen);
     pk_lock_give(c->q_lock);
     return vr == VK_SUCCESS ? 0 : -1;
+}
+
+/* A submission that says it finished may not have. An Adreno X2-85's driver
+ * (Vulkan 1.4.295, Windows 11 on Arm) stops a submission that has run 2.5 s
+ * and reports it done: vkQueueSubmit, vkWaitForFences and vkDeviceWaitIdle
+ * all VK_SUCCESS, its buffers as far as it got, and the device lost to the
+ * submissions after it. 7 of 20 transcriptions of test.wav there held a
+ * chunk of that (gpu/CLIMB.md, 2026-12-03). Vulkan allows the fence's
+ * VK_SUCCESS for a lost device, so the results say nothing. What does: the
+ * last command of the submission copies four bytes the host chose
+ * (pk_vk_cmd_done), and pk_vk_submit_done reads them back. A submission cut
+ * off never reaches the copy. */
+static void flush_done(pk_vk_ctx *c, pk_vk_buf *b, int to_host) {
+    if (b->coherent)
+        return;
+    VkMappedMemoryRange r = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, b->mem, 0, VK_WHOLE_SIZE };
+    if (to_host && c->vkInvalidateMappedMemoryRanges)
+        c->vkInvalidateMappedMemoryRanges(c->dev, 1, &r);
+    else if (!to_host && c->vkFlushMappedMemoryRanges)
+        c->vkFlushMappedMemoryRanges(c->dev, 1, &r);
+}
+
+/* The copy that ends a submission pk_vk_submit_done is to run: recorded
+ * after everything else, and before vkEndCommandBuffer. -1 where the two
+ * buffers cannot be had. */
+int pk_vk_cmd_done(pk_vk_ctx *c, VkCommandBuffer cmd) {
+    pk_lock_take(c->q_lock);
+    int ok = c->done_src.mapped && c->done_dst.mapped;
+    if (!ok) {
+        pk_vk_buf_free(c, &c->done_src);
+        pk_vk_buf_free(c, &c->done_dst);
+        ok = pk_vk_buf_alloc(c, &c->done_src, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1) == 0
+             && pk_vk_buf_alloc(c, &c->done_dst, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1) == 0
+             && c->done_src.mapped && c->done_dst.mapped;
+    }
+    pk_lock_give(c->q_lock);
+    if (!ok)
+        return -1;
+    VkBufferCopy reg = { 0, 0, 4 };
+    c->vkCmdCopyBuffer(cmd, c->done_src.buf, c->done_dst.buf, 1, &reg);
+    pk_vk_barrier_xfer_to_host(c, cmd);
+    return 0;
+}
+
+/* pk_vk_submit_sync for a submission that ends in pk_vk_cmd_done: 0 where
+ * it ran to that end, -1 where Vulkan says it failed or the copy was never
+ * made */
+int pk_vk_submit_done(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen) {
+    pk_lock_take(c->q_lock);
+    if (!c->done_src.mapped || !c->done_dst.mapped) {   /* never pk_vk_cmd_done's */
+        pk_lock_give(c->q_lock);
+        return -1;
+    }
+    uint32_t want = ++c->done_seq, got = 0;
+    if (!want)
+        want = ++c->done_seq;       /* 0 is what the host leaves in done_dst */
+    memcpy(c->done_src.mapped, &want, sizeof want);
+    memcpy(c->done_dst.mapped, &got, sizeof got);
+    flush_done(c, &c->done_src, 0);
+    flush_done(c, &c->done_dst, 0);
+    VkResult vr = submit_locked(c, cmd, fen);
+    flush_done(c, &c->done_dst, 1);
+    memcpy(&got, c->done_dst.mapped, sizeof got);
+    pk_lock_give(c->q_lock);
+    return vr == VK_SUCCESS && got == want ? 0 : -1;
 }
 
 void pk_vk_barrier_compute(pk_vk_ctx *c, VkCommandBuffer cmd) {
@@ -708,6 +779,8 @@ static void destroy_device_only(pk_vk_ctx *c) {
     if (!c->dev) return;
     if (c->vkDeviceWaitIdle) c->vkDeviceWaitIdle(c->dev);
     free_pipes_locked(c);
+    pk_vk_buf_free(c, &c->done_src);
+    pk_vk_buf_free(c, &c->done_dst);
     if (c->xfer_fen)  { c->vkDestroyFence(c->dev, c->xfer_fen, NULL); c->xfer_fen = 0; }
     if (c->xfer_pool) { c->vkDestroyCommandPool(c->dev, c->xfer_pool, NULL); c->xfer_pool = 0; c->xfer_cmd = NULL; }
     c->vkDestroyDevice(c->dev, NULL);

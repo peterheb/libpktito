@@ -584,7 +584,7 @@ static void diar_drop_gpu(pk_diar *d, const char *reason) {
     d->gpu_tried = 1;
     d->gpu_info.status = PK_GPU_REJECTED;
     snprintf(d->gpu_info.reason, sizeof d->gpu_info.reason, "%s",
-             reason ? reason : "GPU diarizer failed — fell back to CPU");
+             reason ? reason : "GPU diarizer failed");
 }
 
 /* The step's T stacked frames in d->in to each 10 ms frame's speaker
@@ -599,7 +599,7 @@ static void forward(pk_diar *d, uint32_t T) {
             if ((gpu_p = malloc(n * sizeof *gpu_p)))
                 memcpy(gpu_p, d->prob, n * sizeof *gpu_p);
         } else {
-            diar_drop_gpu(d, "GPU diarizer step failed — fell back to CPU");
+            diar_drop_gpu(d, "GPU diarizer step failed");
         }
     }
     const pk_diarw *w = d->w;

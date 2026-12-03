@@ -2,7 +2,8 @@
  * Runs 2D subsampling (conv0 -> dw1 -> pw1 -> dw2 -> pw2 -> sub_out),
  * sinusoidal relative position table, and all Conformer layers (FF1,
  * Transformer-XL relative FlashAttention, fused GLU+DWConv+BN+SiLU, FF2,
- * out LayerNorm) in a single vkQueueSubmit + vkWaitForFences per chunk.
+ * out LayerNorm) in one vkQueueSubmit + vkWaitForFences per batch of chunks,
+ * or several where one would run long (PK_VK_PART_S).
  *
  * Weights are cached read-only per (pk_model*, tier) and released when
  * pk_model_free() calls pk_vk_parakeet_release().
@@ -463,7 +464,51 @@ struct pk_vk_asr {
     VkDescriptorSet ds_gludw;
     VkDescriptorSet ds_pos;
     VkDescriptorSet ds_relattn;
+
+    /* seconds one layer took a frame, in the last submission that held
+     * layers; 0 before the first (part_layers) */
+    double layer_s;
 };
+
+/* An encode goes to the GPU in submissions of about PK_VK_PART_S each, not
+ * as one. A driver may stop a submission that runs too long: Windows resets
+ * a GPU that has not answered in 2 s (its TdrDelay), and an Adreno X2-85's
+ * driver stops one at 2.5 s and calls it done (pk_vk_submit_done). One
+ * 30 s chunk there is 0.75 s of work that takes 1.8 to 2.6 s when the CPU
+ * sleeps through the wait (gpu/CLIMB.md, 2026-12-03, "A submission cut
+ * off"), so the size leaves that factor of three and as much again: 0.4 s.
+ * A GPU that encodes a batch in less still sends one submission, after the
+ * first encode's two, at under 1 ms an encode for the proof and 2 ms for
+ * that first one (N1X, same entry). */
+#define PK_VK_PART_S 0.4
+
+/* How many of the `left` layers the next submission holds, over Ttot
+ * frames: what PK_VK_PART_S has room for at the last measured pace, and one
+ * where nothing is measured yet, so that the next is */
+static uint32_t part_layers(const pk_vk_asr *g, uint32_t Ttot, uint32_t left) {
+    if (g->layer_s <= 0.0)
+        return 1;
+    const double n = PK_VK_PART_S / (g->layer_s * (double)Ttot);
+    return n < 1.0 ? 1u : n >= (double)left ? left : (uint32_t)n;
+}
+
+/* One submission of an encode: cmd ended with its proof (pk_vk_cmd_done),
+ * run and waited for. The seconds it ran over `layers` layers of Ttot
+ * frames are the pace the next is sized by; the first of an encode also
+ * holds the subsampling and reads slow by that much, which errs short. */
+static int run_part(pk_vk_asr *g, VkCommandBuffer cmd, uint32_t layers, uint32_t Ttot, double *spent) {
+    pk_vk_ctx *c = g->c;
+    if (pk_vk_cmd_done(c, cmd) != 0)
+        return -1;
+    c->vkEndCommandBuffer(cmd);
+    const double t0 = pk_os_now();
+    if (pk_vk_submit_done(c, cmd, g->fen) != 0)
+        return -1;
+    const double s = pk_os_now() - t0;
+    g->layer_s = s / ((double)layers * (double)Ttot);
+    *spent += s;
+    return 0;
+}
 
 static void free_ws(pk_vk_asr *g) {
     pk_vk_ctx *c = g->c;
@@ -972,7 +1017,11 @@ int pk_vk_asr_encode_batch(pk_vk_asr *g, uint32_t B, const float *const *feats,
     cmd_qcast(c, cmd, g->ds_qcast_pe, Rpos, D, q_mode, 0u);
     pk_vk_barrier_compute(c, cmd);
 
-    /* 3. All Conformer layers over Ttot = B * T3_max frames in lockstep */
+    /* 3. All Conformer layers over Ttot = B * T3_max frames in lockstep, a
+     * submission ending after layer part_end - 1 (PK_VK_PART_S) */
+    double   spent = 0.0;
+    uint32_t part_first = 0, parts = 1;
+    uint32_t part_end = part_layers(g, Ttot, am->n_layers);
     for (uint32_t l = 0; l < am->n_layers; l++) {
         const vk_layer *L = &am->layers[l];
 
@@ -1042,6 +1091,15 @@ int pk_vk_asr_encode_batch(pk_vk_asr *g, uint32_t B, const float *const *feats,
         cmd_ln(c, cmd, g->ds_ln_x, Ttot, D, L->out_nw, L->out_nb, 0u, eps);
         if (l + 1u < am->n_layers)
             pk_vk_barrier_compute(c, cmd);
+        if (l + 1u == part_end && l + 1u < am->n_layers) {
+            if (run_part(g, cmd, l + 1u - part_first, Ttot, &spent) != 0)
+                return -1;
+            part_first = l + 1u;
+            part_end = part_first + part_layers(g, Ttot, am->n_layers - part_first);
+            parts++;
+            c->vkResetCommandBuffer(cmd, 0);
+            c->vkBeginCommandBuffer(cmd, &bi);
+        }
     }
 
     const VkDeviceSize total_out_bytes = (VkDeviceSize)Ttot * D * sizeof(float);
@@ -1053,15 +1111,11 @@ int pk_vk_asr_encode_batch(pk_vk_asr *g, uint32_t B, const float *const *feats,
     } else {
         pk_vk_barrier_compute_to_host(c, cmd);
     }
-    c->vkEndCommandBuffer(cmd);
-
-    double t_sub0 = pk_os_now();
-    if (pk_vk_submit_sync(c, cmd, g->fen) != 0)
+    if (run_part(g, cmd, am->n_layers - part_first, Ttot, &spent) != 0)
         return -1;
     if (pk_env_on("PKTITO_GPU_PROFILE")) {
-        fprintf(stderr, "vk batch B=%u T3_max=%u (tier %d): %.2f ms (%.2f ms/chunk)\n",
-                B, T3_max, tier, (pk_os_now() - t_sub0) * 1000.0,
-                (pk_os_now() - t_sub0) * 1000.0 / (double)B);
+        fprintf(stderr, "vk batch B=%u T3_max=%u (tier %d): %.2f ms (%.2f ms/chunk) in %u submission%s\n",
+                B, T3_max, tier, spent * 1000.0, spent * 1000.0 / (double)B, parts, parts == 1u ? "" : "s");
     }
 
     pk_vk_buf *rd = g->b_x.mapped ? &g->b_x : &g->b_out;

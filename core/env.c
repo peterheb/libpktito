@@ -22,7 +22,7 @@ static const struct {
     { "PKTITO_GPU", 0, 0, NULL, "0, which keeps every model off the GPU" },
     { "PKTITO_GPU_DEV", 0, 15, NULL, "a device's number as Vulkan lists them, 0 to 15" },
     { "PKTITO_GPU_TIER", 1, 3, NULL, "a tier of gpu/CLIMB.md, 1 to 3" },
-    { "PKTITO_GPU_BATCH", 1, 4, NULL, "the chunks of one submit, 1 to 4" },
+    { "PKTITO_GPU_BATCH", 1, 4, NULL, "the chunks encoded together, 1 to 4" },
     { "PKTITO_GPU_CHECK", 1, 1, NULL, "1" },
     { "PKTITO_GPU_PROFILE", 1, 1, NULL, "1" },
     { "PKTITO_ANE_INFLIGHT", 1, 4, NULL, "the predictions in flight, 1 to 4" },

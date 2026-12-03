@@ -1039,6 +1039,28 @@ static void test_diar_ops(vk_runner *r) {
     }
 }
 
+/* pk_vk_submit_done's answer is whether a submission reached its last
+ * command (gpu/vk_device.c). A driver that stops one early cannot be had
+ * on request; a submission recorded without that command can, and is the
+ * same to pk_vk_submit_done: refused, where the one that has it passes. */
+static void test_submit_done(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
+    for (int with = 1; with >= 0; with--) {
+        c->vkResetCommandBuffer(r->cmd, 0);
+        c->vkBeginCommandBuffer(r->cmd, &bi);
+        const int recorded = with ? pk_vk_cmd_done(c, r->cmd) : 0;
+        c->vkEndCommandBuffer(r->cmd);
+        const int rc = recorded == 0 ? pk_vk_submit_done(c, r->cmd, r->fen) : -2;
+        g_cases++;
+        if (rc != (with ? 0 : -1)) {
+            g_fail++;
+            printf("FAIL submit_done: a submission %s its last command answered %d\n", with ? "with" : "without", rc);
+        }
+    }
+}
+
 int main(void) {
     kr = &pk_kernels_ref;
 
@@ -1068,6 +1090,7 @@ int main(void) {
     test_rel_attn(&r);
     test_rope_attn(&r);
     test_diar_ops(&r);
+    test_submit_done(&r);
 
     runner_free(&r);
     printf("vkcheck: %s (%s, T1=%d T2=%d T3=%d), %d checks: %s\n",

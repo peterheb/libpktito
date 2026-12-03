@@ -470,8 +470,13 @@ per-model so a GPU is only used where it wins on speed for the model it runs:
   jitter across runs. Unlisted unified iGPUs auto-adopt the diarizer when GPU
   beats CPU by ≥1.50× and stay on CPU for Parakeet (pass `--gpu` to force).
 
-Both encoders run end-to-end in a single `vkQueueSubmit` per pass with
-read-only GPU weight caching per `pk_model`:
+Both encoders run end-to-end on the GPU, with read-only GPU weight caching
+per `pk_model`. A diarizer's step is one `vkQueueSubmit`. A Parakeet encode
+is one where the GPU finishes it in about 0.4 s and several of that size
+where it does not, because a driver may stop a submission that runs for
+seconds; each submission's last command is a four-byte copy the host reads
+back, and one that never made it is a failed encode, which the CPU then
+runs (`gpu/CLIMB.md`, 2026-12-03, "A submission cut off"):
 
 - **Parakeet TDT 0.6B (`gpu/vk_parakeet.c`):** 2D subsampling, shared
   sinusoidal positions, and all 24 Conformer layers, with multi-chunk batching
@@ -507,7 +512,9 @@ Control and introspection:
 
 `--cpu`, `--gpu` and `--npu` each name where the encoder runs, one at most,
 and mean that device or nothing: pktito-c says why and exits 1 where it
-cannot, and never runs another quietly. Without one it chooses (an NPU's
+cannot, and never runs another quietly. A GPU that fails partway through a
+`--gpu` run leaves the rest to the CPU, so the output is whole, and the run
+says so and ends 1. Without one it chooses (an NPU's
 edition that is all here, else a GPU the probe adopts, else the CPU) and
 `-v` says which. `PKTITO_GPU=0` in the environment keeps every model of the
 process off the GPU, whatever a program built on the library asks of it:
@@ -548,9 +555,9 @@ They are for a check or a measurement, and may change between versions:
 | `PKTITO_KERNELS=NAME`                         | the CPU backend, by the name `pktito-c info` prints (`ref`, `neon`, `avx2`, ...); refused where the build lacks it or the CPU cannot run it |
 | `PKTITO_GPU_DEV=N`                            | the GPU, by its place in Vulkan's list, 0 to 15, where the probe would pick among several                                                   |
 | `PKTITO_GPU_TIER=1\|2\|3`                     | the GPU's arithmetic, a tier of `gpu/CLIMB.md`, where the probe would pick                                                                  |
-| `PKTITO_GPU_BATCH=N`                          | the chunks encoded in one submit, 1 to 4                                                                                                    |
+| `PKTITO_GPU_BATCH=N`                          | the chunks encoded together, 1 to 4                                                                                                         |
 | `PKTITO_GPU_CHECK=1`                          | the CPU's encoder run beside the GPU's, and how far apart they are, on stderr                                                               |
-| `PKTITO_GPU_PROFILE=1`                        | each submit's time on stderr                                                                                                                |
+| `PKTITO_GPU_PROFILE=1`                        | each encode's time on the GPU on stderr                                                                                                     |
 | `PKTITO_ANE_INFLIGHT=N`                       | the Neural Engine's predictions in flight, 1 to 4 (2)                                                                                       |
 | `PKTITO_ANE_LOG=1`                            | each step of opening and loading a Core ML encoder on stderr, with its time                                                                 |
 | `PKTITO_QNN_CHECK=1`                          | the CPU's encoder run beside the NPU's, and how far apart they are                                                                          |

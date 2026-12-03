@@ -180,7 +180,7 @@ void pk_asr_drop_gpu(pk_asr *a, const char *reason) {
     a->gpu_tried = 1;
     a->gpu_info.status = PK_GPU_REJECTED;
     snprintf(a->gpu_info.reason, sizeof a->gpu_info.reason, "%s",
-             reason ? reason : "GPU encode failed — fell back to CPU");
+             reason ? reason : "GPU encode failed");
 }
 
 int pk_asr_set_gpu(pk_asr *a, int mode) {
@@ -837,7 +837,7 @@ static int gpu_encode_fallback(pk_asr *a, uint32_t B, const uint32_t *T0s,
                                float *const *dst_x, long *Tes) {
     /* Permanently drop GPU on this transcriber once an encode fails so later
      * batches stay on CPU and pk_asr_gpu() reflects the fallback cleanly. */
-    pk_asr_drop_gpu(a, "GPU encode failed — fell back to CPU");
+    pk_asr_drop_gpu(a, "GPU encode failed");
     const size_t M = a->m->n_mels, D = a->m->d_model;
     for (uint32_t b = 0; b < B; b++) {
         if (T0s[b] == 0) {

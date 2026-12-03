@@ -259,6 +259,93 @@ version, and 2, "cannot check", where they differ under another.
 (tier 1), 0 warnings; `vkcheck` on the N1X under Windows (80 checks) and on
 both Adrenos (72, with the line above).
 
+### `2026-12-03` — A submission cut off: the X2-85's wrong transcripts
+
+Found by the Windows session rerunning `0a4e20d` on the X2 Elite: `--gpu`
+gave a wrong transcript of `test.wav` in 7 runs of 20 (one chunk garbled,
+cosine 0.21 to the CPU's encoder output), at every `PKTITO_GPU_BATCH`, and
+never on the X1-85 or with `PKTITO_GPU_TIER=3`. No run left to choose
+reaches that GPU, so it was `--gpu`'s alone.
+
+**What it was not.** The tier-2 product: `gemm_q8_t2` and `gemm_w8a16_t3`
+at Parakeet's sizes, six cases, 100 runs each, gave one result every time
+on the X2-85. One pass of every kernel passes there.
+
+**What it was.** An encode was one submission. Ending the command buffer
+and submitting at the barriers of any one of a layer's four modules, or
+once every 12 layers, gave 20 right of 20 (30 of 30 once a layer); splitting
+only the subsampling did not (14 of 20). With each submission's time printed beside
+the transcript's hash, every wrong run held a submission of 2.52 to 2.57 s,
+no right run held one over 2.42 s, and after it the run printed no more:
+the next submission fails at once and the CPU takes over. The driver stops a
+submission at 2.5 s and reports it finished: `vkQueueSubmit`,
+`vkWaitForFences` and `vkDeviceWaitIdle` all `VK_SUCCESS`, the buffers as
+far as it got. Windows' event log has no display-driver reset for it, and
+`TdrDelay` is not set there.
+
+**Why a 0.75 s encode takes 2.5 s.** The same 30 s chunk is 0.75 s or 1.8
+to 2.6 s on that GPU. It is the CPU: with a thread polling the fence
+(`vkWaitForFences` with no timeout, in a loop) instead of sleeping in it,
+the 30 s chunks of a 480 s recording were 0.63 to 0.76 s each, and
+sleeping, 1.4 to 2.7 s, whatever rest the machine had before. The whole
+recording, `--gpu` against `--cpu`: 15.4 s polling, 39.4 s sleeping, 4.05 s
+on the CPU (X2 Elite on mains, Windows' "best performance"). So the 154.7x
+the entry above gives for ch01 forced cannot have been the GPU's: 640 s is
+16 s of encoding there at the least, and a run then went to the CPU at its
+first cut-off submission and said nothing. The probe's 0.13x was the better
+figure, and the question that entry left open is closed: at its best the
+X2-85 is a quarter of its CPU's speed on Parakeet, and the diarizer on it,
+which the Windows session timed, is 8 to 12 times slower than the CPU's.
+Polling is not adopted: a core spent to make a GPU lose by less.
+
+**The change.** Two parts, each for every GPU.
+
+- `pk_vk_cmd_done` / `pk_vk_submit_done` (`gpu/vk_device.c`): the last
+  command of a submission copies four bytes the host chose, and the host
+  reads them back. A submission that was cut off never reaches the copy,
+  and is a failed encode, whatever Vulkan returned. `tests/vkcheck` holds a
+  submission without the copy to be refused and one with it to pass.
+- `PK_VK_PART_S` (`gpu/vk_parakeet.c`): a Parakeet encode is submitted in
+  parts of about 0.4 s, sized by the pace of the part before, a part
+  ending between two layers. The first encode of a transcriber sends one
+  layer first to have a pace. A diarizer's step stays one submission.
+
+After it, X2 Elite, `--gpu`: 70 of 70 runs of `test.wav` the CPU's words
+(30 and 20 with the submissions printed, 5 to 9 an encode; 20 more on the
+build that is committed), and the 480 s recording one hash in four runs.
+X Elite: 20 of 20, and `speakers --gpu` 5 of 5.
+
+What it costs where an encode never came near the limit (`test.wav`,
+`--gpu`, the wait alone, six runs each way on the N1X under Windows):
+
+| Encode                      | one submission | after   |
+| --------------------------- | -------------- | ------- |
+| first, B=2 (two parts)      | 68.4 ms        | 70.3 ms |
+| later, B=1 (40 frames, one) | 23.4 ms        | 24.1 ms |
+
+The Iris Xe's first 30 s chunk is 3 submissions (0.46 s) and its later ones
+1 (0.44 s); GB10's are 2 and 1.
+
+**`--gpu` to the end.** A failed encode has always dropped the GPU and gone
+on on the CPU, right for a run left to choose. Under `--gpu` it was the
+other device run quietly: `pktito-c` now ends such a run 1, with
+`--gpu: GPU encode failed: the CPU ran the rest`, its output whole. Held by
+hand, with a submission made to fail in a scratch build on GB10: exit 1 and
+the line for a transcriber and for `speakers`, exit 0 and no line without
+`--gpu`.
+
+**Seen on the way, open.** On the N1X `quant_cast`'s int8 output was one
+step from `ref`'s in one value (byte 9,650, 0xb2 for 0xb3) under other
+random inputs than `vkcheck`'s own, which pass: the shader's `127.0 / amax`
+is a division the GPU need not round as the CPU does. Tier 2 "exact" on
+NVIDIA is exact on `vkcheck`'s data, then, and not proven beyond it; the
+transcripts and WER above are measured through it.
+
+`make check-c` after these: the M4 Pro, the i9-12900HK (Iris Xe, 74
+checks), GB10 (82), the N1X under Windows (`check-c.sh` and `check-c.ps1`,
+82), 0 warnings each; `vkcheck` (74, with tier 2's line) and
+`tests/gpucheck` on both Adrenos.
+
 ## Shader Verification (`tests/vkcheck`, 11/11 GPUs)
 
 Every compute shader (including uneven `B=3` batching `T = {37, 19, 7}` for

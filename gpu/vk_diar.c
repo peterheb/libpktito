@@ -930,10 +930,14 @@ int pk_vk_diar_step(pk_vk_diar *g, const float *in, uint32_t T, float *prob_out)
     } else {
         pk_vk_barrier_compute_to_host(c, cmd);
     }
+    /* a step is a window of the recording, far under what a driver stops
+     * (gpu/vk_parakeet.c, PK_VK_PART_S): one submission, and its proof */
+    if (pk_vk_cmd_done(c, cmd) != 0)
+        return -1;
     c->vkEndCommandBuffer(cmd);
 
     double t0 = pk_os_now();
-    if (pk_vk_submit_sync(c, cmd, g->fen) != 0)
+    if (pk_vk_submit_done(c, cmd, g->fen) != 0)
         return -1;
     if (pk_env_on("PKTITO_GPU_PROFILE")) {
         fprintf(stderr, "vk diar T=%u (tier %d): %.2f ms\n", T, tier, (pk_os_now() - t0) * 1000.0);
