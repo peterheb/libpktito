@@ -154,8 +154,10 @@ What differs from the Mac's:
 - **No first run.** Nothing is compiled or kept between runs: each loads
   the graph onto the NPU, 1.2 s for v2's 0.7 GB, and test.wav's minute
   then takes 0.52 s.
-- **stderr** carries the driver's `DSP_INFO UNSUPPORTED_KEY` lines
-  (README); stdout, the transcript, doesn't.
+- **stderr** carries the driver's `DSP_INFO UNSUPPORTED_KEY` lines on an
+  X Elite, once a process (README): the examples leave their stderr as it
+  is, where pktito-c turns its own to NUL. stdout, the transcript,
+  doesn't.
 
 `make check-ffi QNN=1 QNN_SDK=~/qairt/2.51.0.260929
 MODEL=models/parakeet-tdt-0.6b-v2-slim.pkf

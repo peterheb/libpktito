@@ -434,11 +434,13 @@ where Python or Node loads it; or in a folder on PATH, as the examples'
 own programs find them (examples/README.md), but never in the current
 folder. Without the skel and its .cat beside QnnHtp.dll the NPU runs its
 driver's own older QNN, which refuses the graph ("Can't read future
-blob"), and the error says which is missing. Each run writes
-`DSP_INFO UNSUPPORTED_KEY: 49`, 50 and 51 to stderr, twice: the Snapdragon
-driver's QnnSystemInfo.dll, which QnnHtp.dll asks for the chip, doesn't
-know three of the keys QAIRT 2.51 asks it for. They are harmless, and
-stdout is the transcript alone. A run first loads the graph onto the
+blob"), and the error says which is missing. The Snapdragon driver's
+FastRPC writes `DSP_INFO UNSUPPORTED_KEY: 49`, 50 and 51 to stderr, twice,
+the first time a process reaches the NPU (an X Elite's; an X2 Elite's
+writes none): harmless, and pktito-c sends them to NUL unless
+`PKTITO_QNN_LOG` asks for QNN's messages. A program of yours on libpktito
+sees them on its own stderr, and turns it as pktito-c does if it wants
+them gone (core/cli.c, hush_begin). A run first loads the graph onto the
 NPU, 1.2 s; then test.wav's minute takes 0.52 s (tools/qnn/CLIMB.md,
 2026-11-08).
 

@@ -43,6 +43,8 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #include <shellapi.h>
 
@@ -355,6 +357,52 @@ static int can_run(const ed_edition *e) {
 
 static char qnn_why[256];    /* why QNN named no chip, for pktito-c models */
 
+/* Windows on Snapdragon: the FastRPC under QNN's stub writes lines of its
+ * own to stderr, past QNN's log, the first time a process reaches the DSP:
+ * "DSP_INFO UNSUPPORTED_KEY: 49" to 51, twice, on snappy's X1E78100 and
+ * none on the X2E84100 (2026-12-03). A program's stderr is its own, so
+ * pktito-c, not the library, turns it to NUL for that first reach, unless
+ * PKTITO_QNN_LOG asks for what QNN says: the descriptor and the process's
+ * handle, as pktito-app's model.rs (hushed) turns them. One thread runs
+ * here; the library's reasons come back in err, printed after. */
+#if defined(_WIN32) && defined(PK_QNN)
+static int npu_reached;    /* the DSP's lines come once a process */
+static int hush_fd = -1;   /* descriptor 2 as it was, while hushed */
+
+static void hush_begin(void) {
+    const char *log = utf8_getenv("PKTITO_QNN_LOG");
+    if (npu_reached++ || (log && *log))
+        return;
+    const int nul = _open("NUL", _O_WRONLY);
+    if (nul < 0)
+        return;
+    fflush(stderr);
+    hush_fd = _dup(2);
+    if (hush_fd < 0) {    /* no descriptor 2 to turn */
+        _close(nul);
+        return;
+    }
+    _dup2(nul, 2);
+    _close(nul);
+    SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+}
+
+static void hush_end(void) {
+    if (hush_fd < 0)
+        return;
+    fflush(stderr);
+    _dup2(hush_fd, 2);
+    _close(hush_fd);
+    hush_fd = -1;
+    /* turning descriptor 2 closed the handle it stood on: the one to put
+     * back is the descriptor's new one */
+    SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+}
+#else
+static void hush_begin(void) {}
+static void hush_end(void) {}
+#endif
+
 static int qnn_chip(char *chip, unsigned cap) {
     return pk_qnn_chip(chip, cap, qnn_why, sizeof qnn_why);
 }
@@ -364,8 +412,11 @@ static int qnn_chip(char *chip, unsigned cap) {
 static const ed_device *device(void) {
     static ed_device d;
     static int asked;
-    if (!asked)
+    if (!asked) {
+        hush_begin();
         ed_this_device(&d, qnn_chip), asked = 1;
+        hush_end();
+    }
     return &d;
 }
 
@@ -635,7 +686,10 @@ static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
                 "says where to get it)", model_path, e->about, last_slash(here) ? last_slash(here) + 1 : here);
     }
     if (npu) {
-        if (pk_asr_use_encoder(a, npu, err, sizeof err))
+        hush_begin();
+        const int rc = pk_asr_use_encoder(a, npu, err, sizeof err);
+        hush_end();
+        if (rc)
             die("%s: %s", npu, err);
         const size_t n = strlen(npu);
         npu_name = n > 4 && !strcmp(npu + n - 4, ".qnn") ? "the Hexagon NPU" : "Apple's Neural Engine";
@@ -643,7 +697,10 @@ static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     }
     if (build) {
         const char *cache = utf8_getenv("PKTITO_QNN_CACHE");
-        if (pk_asr_use_qnn(a, 1, cache, err, sizeof err))
+        hush_begin();
+        const int rc = pk_asr_use_qnn(a, 1, cache, err, sizeof err);
+        hush_end();
+        if (rc)
             die("--npu: %s", err);
         npu_name = "the Hexagon NPU";
         snprintf(npu_file, sizeof npu_file, "%s", cache ? cache : "the graph built here");
