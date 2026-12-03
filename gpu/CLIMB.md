@@ -346,6 +346,42 @@ checks), GB10 (82), the N1X under Windows (`check-c.sh` and `check-c.ps1`,
 82), 0 warnings each; `vkcheck` (74, with tier 2's line) and
 `tests/gpucheck` on both Adrenos.
 
+### `2026-12-03` — The proof's copy waits for what it proves
+
+Found reading the entry above against the Vulkan specification, not on a
+GPU. Two commands of one command buffer are ordered only where a barrier
+says so, and none recorded ahead of `pk_vk_cmd_done`'s four-byte copy made
+a transfer command wait: the layers' barriers are compute to compute, a
+submission's last is compute or transfer to the host. A driver was free to
+run the copy ahead of the dispatches, and a submission cut off after it
+would then have passed for whole. No driver here does: the X2-85's cut
+submissions were all refused before this change (the entry above).
+
+**The change.** One barrier ahead of the copy that names no memory, compute
+and transfer to transfer: every dispatch and copy recorded so far has
+finished before the four bytes move.
+
+**Measured.** The X2-85 with an encode sent as one submission again
+(`PK_VK_PART_S` 100 in a scratch build, `--gpu`, `test.wav`): 7 runs of 20
+cut off, each ended 1 with `--gpu: GPU encode failed: the CPU ran the
+rest` and the CPU's transcript; the other 13 ended 0 with the same text. As
+built, 30 of 30 there and 20 of 20 on the X1-85 give one transcript and
+end 0, `speakers --gpu` 5 of 5 on the X1-85.
+
+The wait for an encode (`test.wav`, `--gpu`, five runs each way, the range):
+
+| Encode           | GPU  | before          | after           |
+| ---------------- | ---- | --------------- | --------------- |
+| first, B=2 (two) | N1X  | 67.9 to 69.4 ms | 68.8 to 73.4 ms |
+| later, B=1 (one) | N1X  | 23.4 to 24.1 ms | 23.5 to 24.2 ms |
+| first, B=2 (two) | GB10 | 66.9 to 71.4 ms | 67.7 to 68.9 ms |
+| later, B=1 (one) | GB10 | 23.6 to 25.7 ms | 24.2 to 26.3 ms |
+
+Nothing outside the spread between runs. `make check-c` after it: the
+i9-12900HK (Iris Xe, 74 checks), GB10 (82), the N1X under Windows
+(`check-c.sh` and `check-c.ps1`, 82), 0 warnings each; `vkcheck` (74) and
+`tests/gpucheck` on both Adrenos.
+
 ## Shader Verification (`tests/vkcheck`, 11/11 GPUs)
 
 Every compute shader (including uneven `B=3` batching `T = {37, 19, 7}` for

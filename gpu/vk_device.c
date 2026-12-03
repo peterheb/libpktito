@@ -519,6 +519,15 @@ int pk_vk_cmd_done(pk_vk_ctx *c, VkCommandBuffer cmd) {
     pk_lock_give(c->q_lock);
     if (!ok)
         return -1;
+    /* Vulkan orders two commands only where a barrier says so, and no
+     * barrier recorded before this point makes a copy wait: the layers' are
+     * compute to compute, a submission's last is compute or transfer to the
+     * host. This one names no memory and says that alone: every dispatch and
+     * copy recorded so far has finished before the copy below starts. No
+     * driver measured runs the four bytes ahead of the dispatches, but
+     * without this one may, and the proof would then prove nothing. */
+    c->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
     VkBufferCopy reg = { 0, 0, 4 };
     c->vkCmdCopyBuffer(cmd, c->done_src.buf, c->done_dst.buf, 1, &reg);
     pk_vk_barrier_xfer_to_host(c, cmd);
