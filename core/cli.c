@@ -2322,15 +2322,15 @@ static double bench_resample(const char *path, int rate, uint32_t *from) {
 }
 
 #ifdef PK_PROFILE
-/* make PROFILE=1: each named stage's mean time over bench's five runs, and
- * its share of theirs */
+/* make PROFILE=1: each named stage's mean time over bench's runs, and its
+ * share of theirs */
 typedef struct { int i; const char *name; } prof_row;
 
-static void print_profile(const prof_row *r, int n) {
+static void print_profile(const prof_row *r, int n, int runs) {
     double total = 0;
     for (int k = 0; k < n; k++) total += pk_prof[r[k].i];
     for (int k = 0; k < n; k++)
-        printf("  %-16s %7.1f ms a run  %5.1f%%\n", r[k].name, pk_prof[r[k].i] / 5 * 1e3,
+        printf("  %-16s %7.*f ms a run  %5.1f%%\n", r[k].name, runs > 5 ? 2 : 1, pk_prof[r[k].i] / runs * 1e3,
                100 * pk_prof[r[k].i] / total);
 }
 #endif
@@ -2384,7 +2384,7 @@ static int bench(const opts *o, pk_model *m) {
         { PK_P_FF, "feed-forward" }, { PK_P_QKV, "q k v pos" }, { PK_P_ATT, "attention" },
         { PK_P_ATTO, "attention out" }, { PK_P_CONV, "conv pw1 pw2" }, { PK_P_DW, "glu + depthwise" },
         { PK_P_DEC, "decoder" } };
-    print_profile(stage, (int)(sizeof stage / sizeof *stage));
+    print_profile(stage, (int)(sizeof stage / sizeof *stage), 5);
 #endif
     printf("model     %s\n", pk_model_name(m));
     printf("backend   %s, %d threads\n", pk_backend(), pk_asr_threads(a));
@@ -2437,7 +2437,7 @@ static int bench_diar(const opts *o, const pk_model *dm) {
         { PK_P_NORM, "layer norm" }, { PK_P_QUANT, "norm + quantize" }, { PK_P_QKV, "q k v, keys" },
         { PK_P_ATT, "attention" }, { PK_P_ATTO, "attention out" },
         { PK_P_FF, "ff + GELU" }, { PK_P_HEAD, "head" }, { PK_P_CACHE, "cache" } };
-    print_profile(stage, (int)(sizeof stage / sizeof *stage));
+    print_profile(stage, (int)(sizeof stage / sizeof *stage), 5);
 #endif
     printf("model     %s\n", pk_model_name(dm));
     printf("backend   %s, %d threads\n", pk_backend(), pk_diar_threads(dz));
@@ -2839,6 +2839,15 @@ static int bench_embed(const opts *o, const pk_model *em) {
             sum += dt;
         }
     }
+#ifdef PK_PROFILE
+    /* the 21 runs' stages, the one that warmed with them; a stage is a
+     * kernel's (core/passes.h), the products pk_k_gemm_f32's */
+    static const prof_row stage[] = { { PK_P_MEL, "features" }, { PK_P_DW, "depthwise 3x3" },
+        { PK_P_LIN, "products" }, { PK_P_SCALE, "batch norms" }, { PK_P_ADD, "sums" }, { PK_P_MIX, "mixes" },
+        { PK_P_PATCH, "strided convs" }, { PK_P_NORM, "layer norms" }, { PK_P_CONV, "time convs" },
+        { PK_P_ACT, "GELUs, tanh" }, { PK_P_ATT, "attention" }, { PK_P_HEAD, "pooling" } };
+    print_profile(stage, (int)(sizeof stage / sizeof *stage), 21);
+#endif
     printf("model     %s\n", pk_model_name(em));
     printf("backend   %s, %d threads\n", pk_backend(), pk_embed_threads(e));
     printf("compiler  %s\n", pk_compiler());
