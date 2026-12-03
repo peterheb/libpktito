@@ -8,6 +8,7 @@
  * Weights and RoPE cos/sin tables are cached read-only per (pk_model*, tier)
  * and released when pk_model_free() calls pk_vk_diar_release().
  */
+#include "env.h"
 #include "model.h"
 #include "os.h"
 #include "pkf.h"
@@ -934,7 +935,7 @@ int pk_vk_diar_step(pk_vk_diar *g, const float *in, uint32_t T, float *prob_out)
     double t0 = pk_os_now();
     if (pk_vk_submit_sync(c, cmd, g->fen) != 0)
         return -1;
-    if (getenv("PKTITO_VK_PROF")) {
+    if (pk_env_on("PKTITO_GPU_PROFILE")) {
         fprintf(stderr, "vk diar T=%u (tier %d): %.2f ms\n", T, tier, (pk_os_now() - t0) * 1000.0);
     }
 

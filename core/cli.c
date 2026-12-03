@@ -18,12 +18,13 @@
  * "Transcribing a recording"). --no-context and --no-retry leave those
  * out: each chunk NeMo's transcript of it.
  *
- * With a diarizer's model named by -m (--speakers says so too) the
- * diarizer (core/diar.c) hears the whole file first, and each word goes to
- * a speaker by NeMo's rule (pk_speakers), the speakers numbered from 1 in
- * the order they first say a word; a change of speaker ends a sentence and
- * a subtitle's cue (pk_sentences, pk_captions). --speakers without a
- * diarizer's -m takes models/'s, as a recognizer is found (find_diarizer).
+ * With --speakers (--diarizer, which names the diarizer's model, says so
+ * too) the diarizer (core/diar.c) hears the whole file first, and each
+ * word goes to a speaker by NeMo's rule (pk_speakers), the speakers
+ * numbered from 1 in the order they first say a word; a change of speaker
+ * ends a sentence and a subtitle's cue (pk_sentences, pk_captions).
+ * --speakers without --diarizer takes models/'s, as a recognizer is found
+ * (find_diarizer).
  */
 #include "pktito.h"
 #include "asr.h"
@@ -122,24 +123,28 @@ static const char *utf8_getenv(const char *name) {    /* the environment is the 
 
 static const char *usage =
     "usage: pktito-c [options] FILE...        transcribe, a sentence a line\n"
-    "       pktito-c bench [options] FILE     time a transcription\n"
+    "       pktito-c bench [options] FILE     time a transcription, or with\n"
+    "                                         --speakers the diarizer alone\n"
     "       pktito-c segments [options] FILE  speech start and end times (s)\n"
     "       pktito-c probs [options] FILE     the speech probability every 32 ms, or\n"
-    "                                         with a diarizer's -m, each speaker's\n"
+    "                                         with --speakers, each speaker's\n"
     "                                         every 10 ms\n"
     "       pktito-c speakers [options] FILE  each turn's start, end (s) and speaker\n"
-    "       pktito-c info [options]           describe the model\n"
+    "       pktito-c info [options]           describe the model, with --speakers\n"
+    "                                         the diarizer's\n"
     "       pktito-c models [--all]           the model files for this machine, and\n"
     "                                         where to get them; --all every one\n"
     "FILE is WAV or AIFF, or - for stdin; several print a line each: name, tab, text.\n"
+    "Past --, every argument is a FILE.\n"
     "\n"
-    "  -m, --model FILE    model (default: $PKTITO_MODEL, else the only model in\n"
-    "                      ./models or in models/ beside pktito-c, in its edition\n"
-    "                      for this machine where that is all there: pktito-c models;\n"
-    "                      a preview runs only when named); twice, a recognizer's and\n"
-    "                      a diarizer's\n"
+    "  -m, --model FILE    the recognizer's model (default: $PKTITO_MODEL, else\n"
+    "                      the only model in ./models or in models/ beside\n"
+    "                      pktito-c, in its edition for this machine where that\n"
+    "                      is all there: pktito-c models; a preview runs only\n"
+    "                      when named)\n"
     "  -t, --threads N     threads (default: one per core)\n"
-    "      --fast          up to 7% faster; transcripts may differ slightly\n"
+    "      --fast          on the CPU, up to 7% faster; transcripts may differ\n"
+    "                      slightly (not with --gpu or --npu)\n"
     "      --cpu, --gpu, --npu\n"
     "                      where the encoder runs, and nowhere else: pktito-c says\n"
     "                      why and stops where it cannot. Without one it chooses:\n"
@@ -161,7 +166,8 @@ static const char *usage =
     "      --no-context    don't extend a cut made mid-sentence\n"
     "                      (with --no-retry: each chunk exactly as NeMo has it)\n"
     "      --speakers      who said what, each turn named, with the diarizer's model\n"
-    "                      in models/ (nemotron-3-diarization.pkf) or named by -m\n"
+    "                      in models/ (nemotron-3-diarization.pkf)\n"
+    "      --diarizer FILE the diarizer's model by name (and says --speakers)\n"
     "      --no-hold       give every voice a speaker's number as it is heard, a\n"
     "                      few seconds of an ad's too (the model as NeMo runs it)\n"
     "      --json          the transcript as JSON (pktito/1): sentences, words,\n"
@@ -169,7 +175,12 @@ static const char *usage =
     "      --srt, --vtt    subtitles\n"
     "      --stream        transcribe FILE as it arrives, a line per pause\n"
     "      --pause MS      with --stream, the pause that ends a line (1000)\n"
-    "  -v, --verbose       report the input and timings on stderr (and in --json)\n";
+    "  -v, --verbose       report the input and timings on stderr (and in --json)\n"
+    "\n"
+    "pktito-c ends 0, or 1 where the run failed (a file, a model or a device\n"
+    "that is not there), or 2 where the command line cannot be acted on.\n"
+    "PKTITO_GPU=0 in the environment keeps every model off the GPU (README,\n"
+    "\"Environment variables\", has the others).\n";
 
 enum { SUBS_SRT = 1, SUBS_VTT = 2 };
 
@@ -179,9 +190,9 @@ enum { DEV_CPU = 1, DEV_GPU, DEV_NPU };
 
 typedef struct {
     const char *cmd, *in, *npu;      /* npu: --encoder's file */
-    const char *models[2];           /* -m's, a recognizer's and a diarizer's, in any order */
+    const char *model, *diarizer;    /* -m's file, a recognizer's, and --diarizer's */
     const char **ins;                /* every input file; in is the first */
-    int nmodels, nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, all;   /* subs: SUBS_SRT or SUBS_VTT */
+    int nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, all;   /* subs: SUBS_SRT or SUBS_VTT */
     int speakers, dev;               /* dev: 0, pktito-c's choice, or DEV_CPU, DEV_GPU, DEV_NPU */
     double max_chunk, pause_ms;
 } opts;
@@ -194,6 +205,20 @@ static void die(const char *fmt, ...) {
     fputc('\n', stderr);
     va_end(ap);
     exit(1);
+}
+
+/* A command line that cannot be acted on, on any machine: an option not
+ * known, a value it does not take, two that contradict, no input. It ends 2,
+ * where a run that failed - a file, a model, a device not there - ends 1
+ * (die), so that a script can tell a call to correct from one to retry. */
+static void bad(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "pktito-c: ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(2);
 }
 
 /* pk_wav_open's reason; on Windows, for a name with a wildcard in it, the
@@ -213,7 +238,7 @@ static double num(const char *flag, const char *s, double lo, double hi) {
     char *end;
     double v = s ? strtod(s, &end) : 0;
     if (!s || end == s || *end || !(v >= lo && v <= hi))
-        die("%s wants a number in [%g, %g], not '%s'", flag, lo, hi, s ? s : "");
+        bad("%s wants a number in [%g, %g], not '%s'", flag, lo, hi, s ? s : "");
     return v;
 }
 
@@ -227,14 +252,24 @@ static void parse(int argc, char **argv, opts *o) {
     o->ins = calloc((size_t)argc, sizeof *o->ins);
     if (!o->ins)
         die("out of memory");
+    int names = 0;                   /* past --, every argument is a file's name */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "-h") || !strcmp(a, "--help")) { fputs(usage, stdout); exit(0); }
+        if (names) o->ins[o->nin++] = a;
+        else if (!strcmp(a, "--")) names = 1;
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { fputs(usage, stdout); exit(0); }
         else if (!strcmp(a, "--version")) { puts("pktito-c " PKTITO_VERSION); exit(0); }
         else if (!strcmp(a, "-m") || !strcmp(a, "--model")) {
-            if (!v) die("%s wants a file", a);
-            if (o->nmodels == 2) die("-m at most twice: a recognizer's model and a diarizer's");
-            o->models[o->nmodels++] = v;
+            if (!v) bad("%s wants a file", a);
+            if (o->model) bad("one -m, the recognizer's model; the diarizer's is --diarizer's");
+            o->model = v;
+            i++;
+        }
+        else if (!strcmp(a, "--diarizer")) {
+            if (!v) bad("%s wants a file", a);
+            if (o->diarizer) bad("one --diarizer");
+            o->diarizer = v;
+            o->speakers = 1;
             i++;
         }
         else if (!strcmp(a, "--speakers")) o->speakers = 1;
@@ -248,17 +283,17 @@ static void parse(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--fast")) o->fast = 1;
         else if (!strcmp(a, "--cpu") || !strcmp(a, "--gpu") || !strcmp(a, "--npu")) {
             const int d = a[2] == 'c' ? DEV_CPU : a[2] == 'g' ? DEV_GPU : DEV_NPU;
-            if (o->dev && o->dev != d) die("one of --cpu, --gpu and --npu");
+            if (o->dev && o->dev != d) bad("one of --cpu, --gpu and --npu");
             o->dev = d;
         }
-        else if (!strcmp(a, "--encoder")) { if (!v) die("%s wants an NPU's encoder: a .mlmodelc or a .qnn", a); o->npu = v; i++; }
+        else if (!strcmp(a, "--encoder")) { if (!v) bad("%s wants an NPU's encoder: a .mlmodelc or a .qnn", a); o->npu = v; i++; }
         else if (!strcmp(a, "--all")) o->all = 1;
-        else if (!strcmp(a, "--qnn")) die("--qnn is --npu now, which builds the graph where none is beside the model");
+        else if (!strcmp(a, "--qnn")) bad("--qnn is --npu now, which builds the graph where none is beside the model");
         else if (!strcmp(a, "--no-retry")) o->no_retry = 1;
         else if (!strcmp(a, "--no-hold")) o->no_hold = 1;
         else if (!strcmp(a, "--no-context")) o->no_context = 1;
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) o->verbose = 1;
-        else if (a[0] == '-' && a[1]) die("unknown option %s", a);
+        else if (a[0] == '-' && a[1]) bad("unknown option %s", a);
         else if (!o->nin && !strcmp(o->cmd, "text") && (!strcmp(a, "bench") || !strcmp(a, "info")
                  || !strcmp(a, "segments") || !strcmp(a, "probs") || !strcmp(a, "models")
                  || !strcmp(a, "speakers")))
@@ -267,25 +302,39 @@ static void parse(int argc, char **argv, opts *o) {
     }
     o->in = o->nin ? o->ins[0] : NULL;
     if (o->npu && o->dev && o->dev != DEV_NPU)
-        die("--encoder names an NPU's encoder: with --npu, not %s", o->dev == DEV_CPU ? "--cpu" : "--gpu");
+        bad("--encoder names an NPU's encoder: with --npu, not %s", o->dev == DEV_CPU ? "--cpu" : "--gpu");
     if (o->npu)
         o->dev = DEV_NPU;
+    /* --fast is how the CPU's encoder adds up (pk_asr_set_fast_mode): with
+     * no device named it holds wherever the CPU is the one chosen, and -v
+     * says where it did */
+    if (o->fast && o->dev > DEV_CPU)
+        bad("--fast is the CPU's arithmetic: with --cpu or no device named, not %s",
+            o->dev == DEV_GPU ? "--gpu" : "--npu");
     const char *subs = o->subs == SUBS_VTT ? "--vtt" : "--srt";
     if (o->json && o->subs)
-        die("--json or %s, not both", subs);
+        bad("--json or %s, not both", subs);
     if (o->nin > 1 && (o->subs || o->stream || strcmp(o->cmd, "text")))
-        die("one input file for %s", o->subs ? subs : o->stream ? "--stream" : o->cmd);
+        bad("one input file for %s", o->subs ? subs : o->stream ? "--stream" : o->cmd);
     if (o->stream && o->subs)
-        die("--stream or %s, not both", subs);
+        bad("--stream or %s, not both", subs);
     if (o->all && strcmp(o->cmd, "models"))
-        die("--all is for pktito-c models");
+        bad("--all is for pktito-c models");
     if (o->speakers && o->stream)
-        die("--speakers with --stream: not yet");
-    if (o->speakers && strcmp(o->cmd, "text") && strcmp(o->cmd, "speakers"))
-        die("--speakers is for a transcript, not %s", o->cmd);
+        bad("--speakers with --stream: not yet");
+    /* --speakers (which --diarizer says too) is the diarizer's turn of a
+     * command: in a transcript who said what, of probs and bench the
+     * diarizer's own, of info its model. There a recognizer has no part
+     * but in the transcript, and in info, which describes both. */
+    const int text = !strcmp(o->cmd, "text"), spk = !strcmp(o->cmd, "speakers");
+    if (o->speakers && (!strcmp(o->cmd, "segments") || !strcmp(o->cmd, "models")))
+        bad("--speakers is for a transcript, pktito-c speakers, probs, bench and info; not %s", o->cmd);
+    if (o->model && (spk || (o->speakers && !text && strcmp(o->cmd, "info"))))
+        bad("-m is a recognizer's model, and %s%s hears the diarizer alone: --diarizer names its model", o->cmd,
+            spk ? "" : " --speakers");
     if (!o->in && strcmp(o->cmd, "info") && strcmp(o->cmd, "models")) {
         fputs(usage, stderr);
-        exit(1);
+        exit(2);
     }
 }
 
@@ -468,17 +517,16 @@ static pk_model *load_model(const char *flag, const char *argv0) {
         p = find_model(argv0, found, sizeof found);
     pk_model *m = open_model(p);
     if (pk_model_speakers(m))
-        die("%s is a diarizer's model, which says who speaks when, not what is said: --speakers takes it "
-            "beside a recognizer's", p);
+        die("%s is a diarizer's model, which says who speaks when, not what is said: --diarizer takes it", p);
     model_path = p;
     return m;
 }
 
-/* The diarizer where --speakers or pktito-c speakers has no -m for one: in
+/* The diarizer where --speakers or pktito-c speakers has no --diarizer: in
  * ./models, else models/ beside pktito-c, the .pkf of each of models.json's
  * diarizers that pktito-c takes unasked (stable, and no newer than it), as
- * find_model finds a recognizer; one, or -m says which. A recording is
- * diarized only where --speakers, or a diarizer's -m, asks. */
+ * find_model finds a recognizer; one, or --diarizer says which. A recording
+ * is diarized only where --speakers, or --diarizer, asks. */
 static pk_model *find_diarizer(const char *what, const char *argv0) {
     char dir[4096], p[4608], found[4608] = "", why[64];
     for (int d = 0; d < 2 && !found[0]; d++) {
@@ -491,12 +539,12 @@ static pk_model *find_diarizer(const char *what, const char *argv0) {
             if (file_size(p) < 0)
                 continue;
             if (found[0])
-                die("two diarizers' models, %s and %s: say which with -m", found, p);
+                die("two diarizers' models, %s and %s: say which with --diarizer", found, p);
             snprintf(found, sizeof found, "%s", p);
         }
     }
     if (!found[0])
-        die("%s needs a diarizer's model: -m FILE.pkf, or one in models/, such as nemotron-3-diarization.pkf "
+        die("%s needs a diarizer's model: --diarizer FILE.pkf, or one in models/, such as nemotron-3-diarization.pkf "
             "(pktito-c models says where to get it; README, \"Who said what\", makes it)", what);
     pk_model *m = open_model(found);
     if (!pk_model_speakers(m))
@@ -2641,51 +2689,35 @@ int main(int argc, char **argv) {
         free(o.ins);
         return rc;
     }
-    /* -m's models, a recognizer's and a diarizer's, told apart by what
-     * they are */
+    /* --diarizer's model, or with --speakers alone models/'s; the
+     * recognizer's is opened where a command hears one (load_model) */
     pk_model *m = NULL, *dm = NULL;
-    for (int i = 0; i < o.nmodels; i++) {
-        pk_model *x = open_model(o.models[i]);
-        if (pk_model_speakers(x)) {
-            if (dm)
-                die("two diarizers' models: -m one of them");
-            dm = x;
-        } else {
-            if (m)
-                die("two models, %s and %s: -m one of them", model_path, o.models[i]);
-            m = x;
-            model_path = o.models[i];
-        }
+    const char *what = !strcmp(o.cmd, "speakers") ? "pktito-c speakers" : "--speakers";
+    if (o.diarizer) {
+        dm = open_model(o.diarizer);
+        if (!pk_model_speakers(dm))
+            die("%s is not a diarizer's model: -m takes a recognizer's", o.diarizer);
+    } else if (o.speakers || !strcmp(o.cmd, "speakers")) {
+        dm = find_diarizer(what, argv[0]);
     }
     int rc;
     if (!strcmp(o.cmd, "speakers")) {
-        if (!dm)
-            dm = find_diarizer("pktito-c speakers", argv[0]);
         rc = speakers(&o, dm);
     } else if (!strcmp(o.cmd, "info")) {
-        if (!m && !dm)
-            m = load_model(NULL, argv[0]);
+        if (o.model || !dm)
+            m = load_model(o.model, argv[0]);
         rc = m ? info(m) : 0;
         if (dm) {
             if (m)
                 putchar('\n');
             rc |= info(dm);
         }
-    } else if (!strcmp(o.cmd, "probs") && dm && !m) {
+    } else if (!strcmp(o.cmd, "probs") && dm) {
         rc = diar_probs(&o, dm);
-    } else if (!strcmp(o.cmd, "bench") && dm && !m) {
+    } else if (!strcmp(o.cmd, "bench") && dm) {
         rc = bench_diar(&o, dm);
     } else {
-        /* a diarizer's -m asks for --speakers, as the flag does */
-        if (dm && o.stream)
-            die("a diarizer's model with --stream: not yet");
-        if (dm && strcmp(o.cmd, "text"))
-            die("a diarizer's model is for a transcript with --speakers, pktito-c speakers or probs; not %s",
-                o.cmd);
-        if (o.speakers && !dm)
-            dm = find_diarizer("--speakers", argv[0]);
-        if (!m)
-            m = load_model(NULL, argv[0]);
+        m = load_model(o.model, argv[0]);
         rc = !strcmp(o.cmd, "bench") ? bench(&o, m)
            : !strcmp(o.cmd, "segments") || !strcmp(o.cmd, "probs") ? vad(&o, m)
            : o.stream ? stream(&o, m) : transcribe(&o, m, dm);

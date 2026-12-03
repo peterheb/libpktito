@@ -61,9 +61,9 @@ foreach ($a in '--srt tests\pkfcheck.wav', 'tests\pkfcheck.wav tests\pkfcheck.wa
 if ($r) { 'pktito-c: FAIL on the tiny model'; exit 1 }
 'pktito-c: the tiny model through the CLI, chunked, four ways'
 $r = 0
-foreach ($a in "-m $tiny -m $tinydiar --json tests\pkfcheck.wav", "-m $tiny -m $tinydiar tests\pkfcheck.wav tests\pkfcheck.wav",
-               "-m $tiny -m $tinydiar --srt tests\pkfcheck.wav", "-m $tinydiar speakers --json tests\pkfcheck.wav",
-               "-m $tinydiar probs tests\pkfcheck.wav") {
+foreach ($a in "-m $tiny --diarizer $tinydiar --json tests\pkfcheck.wav", "-m $tiny --diarizer $tinydiar tests\pkfcheck.wav tests\pkfcheck.wav",
+               "-m $tiny --diarizer $tinydiar --srt tests\pkfcheck.wav", "--diarizer $tinydiar speakers --json tests\pkfcheck.wav",
+               "--diarizer $tinydiar probs tests\pkfcheck.wav") {
     if (-not $r) { cmd /c "pktito-c.exe $a > NUL"; $r = $LASTEXITCODE }
 }
 if ($r) { 'pktito-c: FAIL on the tiny models with --speakers'; exit 1 }
@@ -132,6 +132,27 @@ $g = 'tests\gpucheck'
 $info = cmd /c "pktito-c.exe info -m `"$Model`" 2> NUL"
 $hasGpu = [bool](($info | Where-Object { $_ -match '^gpu ' -and $_ -notmatch '^gpu\s+none' }))
 $defN = if ($hasGpu) { 10 } else { 3 }
+# a command line that cannot be acted on ends 2, a run that failed 1; past -- every argument
+# is a file; --fast is refused beside --gpu; a variable of core\env.c holding what it does
+# not take is refused by the model's load, and PKTITO_GPU=0 keeps --gpu off the GPU
+function rc([int]$want, [string]$cmd) {
+    cmd /c "$cmd > NUL 2>&1"
+    if ($LASTEXITCODE -ne $want) { "pktito-c: FAIL - $cmd ended $LASTEXITCODE, not $want"; exit 1 }
+}
+rc 2 "pktito-c.exe --nope -m `"$Model`" tests\data\test.wav"
+rc 2 "pktito-c.exe --cpu --gpu -m `"$Model`" tests\data\test.wav"
+rc 2 "pktito-c.exe --fast --gpu -m `"$Model`" tests\data\test.wav"
+rc 2 "pktito-c.exe -m `"$Model`" -m `"$Model`" tests\data\test.wav"
+rc 1 "pktito-c.exe -m `"$Model`" tests\data\no-such.wav"
+rc 1 "pktito-c.exe -m `"$Model`" --diarizer `"$Model`" tests\data\test.wav"
+rc 0 "pktito-c.exe --cpu -m `"$Model`" -- tests\data\test.wav"
+$wasGpuEnv = $env:PKTITO_GPU
+$env:PKTITO_GPU = '1'
+rc 1 "pktito-c.exe -m `"$Model`" tests\data\test.wav"
+$env:PKTITO_GPU = '0'
+rc 1 "pktito-c.exe --gpu -m `"$Model`" tests\data\test.wav"
+$env:PKTITO_GPU = $wasGpuEnv
+'pktito-c: ends 2 for a command line it cannot act on and 1 for a run that failed; PKTITO_GPU=0 keeps --gpu off the GPU'
 cmd /c "pktito-c.exe --cpu -m `"$Model`" tests\data\test.wav > $g-cpu.txt"
 $gok = -not $LASTEXITCODE
 if ($gok) { cmd /c "pktito-c.exe --json -m `"$Model`" tests\data\test.wav > $g-def1.json"; $gok = -not $LASTEXITCODE }
@@ -170,7 +191,7 @@ Remove-Item "$g-*" -ErrorAction SilentlyContinue
 # diarizer's stretches of speech, and v2's words with their speakers
 if (-not $Diar -or -not (Test-Path $Diar)) { "conv2.wav: no $Diar - skipped" }
 else {
-    cmd /c "pktito-c.exe --cpu speakers -m `"$Diar`" tests\data\conv2.wav > tests\t.txt"
+    cmd /c "pktito-c.exe --cpu speakers --diarizer `"$Diar`" tests\data\conv2.wav > tests\t.txt"
     if (-not (same tests\t.txt tests\data\conv2.speakers.txt)) {
         "conv2.wav: FAIL - the diarizer's stretches differ from tests\data\conv2.speakers.txt"; exit 1
     }
@@ -179,7 +200,7 @@ else {
         $gd = 'tests\gpudiar'
         $dok = $true
         foreach ($i in 1, 2, 3) {
-            if ($dok) { cmd /c "pktito-c.exe --gpu speakers -m `"$Diar`" tests\data\conv2.wav > $gd-$i.txt"; $dok = -not $LASTEXITCODE }
+            if ($dok) { cmd /c "pktito-c.exe --gpu speakers --diarizer `"$Diar`" tests\data\conv2.wav > $gd-$i.txt"; $dok = -not $LASTEXITCODE }
         }
         if ($dok) { $dok = (same "$gd-1.txt" "$gd-2.txt") -and (same "$gd-1.txt" "$gd-3.txt") }
         if ($dok) {
@@ -201,13 +222,8 @@ else {
     }
     # the held run as the recording is heard, against it read whole (CPU ref, plus GPU when present)
     $wasGpu = $env:PKTITO_GPU
-    $env:PKTITO_GPU = '0'
-    run "tests\holdcheck.exe `"$Diar`" tests\data\conv2.wav"
-    if ($hasGpu) {
-        $env:PKTITO_GPU = '1'
-        run "tests\holdcheck.exe `"$Diar`" tests\data\conv2.wav"
-    }
-    $env:PKTITO_GPU = $wasGpu
+    run "tests\holdcheck.exe --cpu `"$Diar`" tests\data\conv2.wav"
+    if ($hasGpu) { run "tests\holdcheck.exe --gpu `"$Diar`" tests\data\conv2.wav" }
     # what a transcriber and a diarizer say of the GPU before they hear anything, against the
     # machine's probe: as the build is, and with PKTITO_GPU=0
     if (Test-Path $Model) {
@@ -219,7 +235,7 @@ else {
     Remove-Item tests\t.txt
     if (-not $V2 -or -not (Test-Path $V2)) { "conv2.wav: no $V2 - skipped" }
     else {
-        cmd /c "pktito-c.exe --cpu --speakers --json -m `"$V2`" -m `"$Diar`" tests\data\conv2.wav > tests\t.json"
+        cmd /c "pktito-c.exe --cpu --speakers --json -m `"$V2`" --diarizer `"$Diar`" tests\data\conv2.wav > tests\t.json"
         if (-not (same tests\t.json tests\data\conv2.v2.json)) {
             "conv2.wav: FAIL - v2 --speakers transcript differs from tests\data\conv2.v2.json"; exit 1
         }
@@ -227,7 +243,7 @@ else {
         Remove-Item tests\t.json
         foreach ($x in 'txt', 'srt', 'vtt') {
             $o = if ($x -eq 'txt') { '' } else { "--$x" }
-            cmd /c "pktito-c.exe --cpu $o -m `"$V2`" -m `"$Diar`" tests\data\conv2.wav > tests\t.$x"
+            cmd /c "pktito-c.exe --cpu $o -m `"$V2`" --diarizer `"$Diar`" tests\data\conv2.wav > tests\t.$x"
             if (-not (same tests\t.$x tests\data\conv2.v2.$x)) {
                 "conv2.wav: FAIL - v2 --speakers $x differs from tests\data\conv2.v2.$x"; exit 1
             }
@@ -250,8 +266,8 @@ else {
         cmd /c "tests\streamcheck.exe tests\data\conv2.wav 48000 $q-48k.wav $q-16k.wav"
         $ok = -not $LASTEXITCODE
         foreach ($w in 'tests\data\conv2.wav', "$q-48k.wav") {
-            if ($ok) { cmd /c "pktito-c.exe --cpu --speakers --json -m `"$V2`" -m `"$Diar`" - < $w > $q-a.json"; $ok = -not $LASTEXITCODE }
-            if ($ok) { cmd /c "type $w | pktito-c.exe --cpu --speakers --json -m `"$V2`" -m `"$Diar`" - > $q-b.json"; $ok = -not $LASTEXITCODE }
+            if ($ok) { cmd /c "pktito-c.exe --cpu --speakers --json -m `"$V2`" --diarizer `"$Diar`" - < $w > $q-a.json"; $ok = -not $LASTEXITCODE }
+            if ($ok) { cmd /c "type $w | pktito-c.exe --cpu --speakers --json -m `"$V2`" --diarizer `"$Diar`" - > $q-b.json"; $ok = -not $LASTEXITCODE }
             $ok = $ok -and (same "$q-a.json" "$q-b.json")
         }
         Remove-Item "$q-48k.wav", "$q-16k.wav", "$q-a.json", "$q-b.json" -ErrorAction SilentlyContinue

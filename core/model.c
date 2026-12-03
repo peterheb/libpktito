@@ -12,6 +12,7 @@
  * no such check: every byte is a valid one.
  */
 #include "model.h"
+#include "env.h"
 #include "gpu.h"
 #include "kernels.h"
 #include "os.h"
@@ -777,7 +778,7 @@ static int open_buffer(pk_model *m, char *why, size_t whylen) {
  * refused, rather than taking another one quietly. */
 static int cpu_ok(char *err, size_t errlen) {
     char why[160];
-    if (pk_kernels_pick(why, sizeof why))
+    if (!pk_env_problem(why, sizeof why) && pk_kernels_pick(why, sizeof why))
         return 0;
     return fail(err, errlen, "%s", why);
 }

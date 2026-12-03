@@ -21,7 +21,8 @@ room for a future zero-runtime-DLL direct CUDA Driver API backend in `gpu/`).
 3. **On by default on Linux & Windows:** `VULKAN ?= 1` on Linux/Windows; `0`
    on macOS (`Darwin`, where SME2 + ANE dominate) and Android cross-builds.
    Override at build time with `VULKAN=0/1`, or at runtime with `--cpu` /
-   `--gpu`, `PKTITO_GPU=0|auto|1`, or `pk_asr_set_gpu` / `pk_diar_set_gpu`.
+   `--gpu` or `pk_asr_set_gpu` / `pk_diar_set_gpu`; `PKTITO_GPU=0` in the
+   environment keeps every model off the GPU whatever those say.
 4. **Full introspection:** `pk_gpu_describe(&info)` (safe before loading any
    model) and per-instance `pk_asr_gpu` / `pk_diar_gpu` expose status, API,
    device, driver, tier, measured GMAC/s, and human-readable reason for
@@ -164,6 +165,27 @@ o1a, o1b` registers cut `rel_attn` time by **3.4×–3.6×**:
    pipeline compilation (`pk_vk_ensure_model_pipes`).
 
 ---
+
+### `2026-12-02` — one off switch, and the measuring switches under one name
+
+The environment's part, as it stands for 1.0 (`core/env.c`, README
+"Environment variables"). Rows above this one use the names of their day:
+
+- `PKTITO_GPU` takes `0` alone, and it wins: every open is refused, whatever
+  mode `pk_asr_set_gpu` set, so a program that sets a mode of its own still
+  leaves its user a way off a driver that fails. `PKTITO_GPU=1` and the ten
+  other spellings are gone: putting a model on the GPU is `--gpu` or
+  `pk_asr_set_gpu(a, 2)`, where a failure has somewhere to be reported.
+- `PKTITO_VK_CHECK` is `PKTITO_GPU_CHECK=1`, `PKTITO_VK_PROF` is
+  `PKTITO_GPU_PROFILE=1`; `PKTITO_GPU_TIER` takes `1`, `2` or `3`.
+- A variable that holds anything else is refused by `pk_model_load` with what
+  it takes, where before `PKTITO_GPU_DEV=x` or `PKTITO_GPU_TIER=teir1` ran as
+  if unset.
+
+`make check-c` on the Mac (no Vulkan), GB10 and the i9-12900HK's Iris Xe
+after the change: the same transcripts and hashes as before it, and
+`tests/gpucheck` under `PKTITO_GPU=0` finds a transcriber told the GPU
+opening nothing.
 
 ## Shader Verification (`tests/vkcheck`, 11/11 GPUs)
 

@@ -2,6 +2,7 @@
  * Always compiled into libpktito so callers can query pk_gpu_describe() on
  * every platform, including macOS or VULKAN=0 builds. */
 #include "gpu.h"
+#include "env.h"
 #include "pktito.h"
 
 #include <ctype.h>
@@ -13,30 +14,29 @@
 #include "vk_internal.h"
 #endif
 
-static int env_gpu_mode(void) {
-    const char *e = getenv("PKTITO_GPU");
-    if (!e || !*e || !strcmp(e, "auto"))
-        return PK_GPU_MODE_AUTO;
-    if (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "false") || !strcmp(e, "no") || !strcmp(e, "cpu"))
-        return PK_GPU_MODE_OFF;
-    if (!strcmp(e, "1") || !strcmp(e, "2") || !strcmp(e, "force") || !strcmp(e, "on")
-        || !strcmp(e, "true") || !strcmp(e, "yes") || !strcmp(e, "vulkan"))
-        return PK_GPU_MODE_FORCE;
-    return PK_GPU_MODE_AUTO;
+#ifdef PK_VULKAN
+/* PKTITO_GPU=0: no model of this process on a GPU, whatever mode a caller
+ * sets. It is for whoever runs a program built on the library where the
+ * machine's Vulkan driver fails, and that program may have set a mode of its
+ * own: so it is asked at every open, not once as a default. */
+static int env_off(pk_gpu_info *out) {
+    if (pk_env_int("PKTITO_GPU", 1) != 0)
+        return 0;
+    if (out) {
+        out->status = PK_GPU_OFF;
+        snprintf(out->reason, sizeof out->reason, "off: PKTITO_GPU=0");
+    }
+    return 1;
 }
-
-int pk_gpu_default_mode(void) { return env_gpu_mode(); }
+#endif
 
 void pk_gpu_probe(pk_gpu_info *out) {
     if (!out)
         return;
     memset(out, 0, sizeof *out);
 #ifdef PK_VULKAN
-    if (env_gpu_mode() == PK_GPU_MODE_OFF) {
-        out->status = PK_GPU_OFF;
-        snprintf(out->reason, sizeof out->reason, "disabled by PKTITO_GPU=0");
+    if (env_off(out))
         return;
-    }
     pk_vk_probe(out);
 #else
     out->status = PK_GPU_OFF;
@@ -60,11 +60,13 @@ pk_gpu_asr *pk_gpu_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out) 
     if (mode == PK_GPU_MODE_OFF) {
         if (info_out) {
             info_out->status = PK_GPU_OFF;
-            snprintf(info_out->reason, sizeof info_out->reason, "disabled (--cpu or PKTITO_GPU=0)");
+            snprintf(info_out->reason, sizeof info_out->reason, "off: the caller's mode");
         }
         return NULL;
     }
 #ifdef PK_VULKAN
+    if (env_off(info_out))
+        return NULL;
     return (pk_gpu_asr *)pk_vk_asr_open(m, mode, info_out);
 #else
     (void)m;
@@ -123,11 +125,13 @@ pk_gpu_diar *pk_gpu_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out
     if (mode == PK_GPU_MODE_OFF) {
         if (info_out) {
             info_out->status = PK_GPU_OFF;
-            snprintf(info_out->reason, sizeof info_out->reason, "disabled (--cpu or PKTITO_GPU=0)");
+            snprintf(info_out->reason, sizeof info_out->reason, "off: the caller's mode");
         }
         return NULL;
     }
 #ifdef PK_VULKAN
+    if (env_off(info_out))
+        return NULL;
     return (pk_gpu_diar *)pk_vk_diar_open(m, mode, info_out);
 #else
     (void)m;

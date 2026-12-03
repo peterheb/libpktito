@@ -120,7 +120,7 @@ cost. Then:
 ./pktito-c --json talk.wav                 # the transcript as JSON (below, "JSON")
 ./pktito-c --srt talk.wav > talk.srt       # subtitles (--vtt for WebVTT), cut where they read best
 ./pktito-c a.wav b.wav c.wav               # several: a line each, the name, a tab, the text
-./pktito-c -m models/nemotron-3-diarization.pkf talk.wav   # who said what (below, "Who said what")
+./pktito-c --speakers talk.wav             # who said what (below, "Who said what")
 ffmpeg -i talk.mp4 -f wav - | ./pktito-c -  # any format ffmpeg reads, down a pipe
 arecord -f S16_LE -r 16000 -c 1 -t wav | ./pktito-c --stream -     # live, a line a pause
 ./pktito-c segments talk.wav               # Silero VAD's speech segments, as vadito prints them
@@ -136,7 +136,11 @@ mid-sentence heard past, and speech the model wrote no word for heard again;
 chunk ("Transcribing a recording").
 `--stream`'s lines end at a pause of `--pause` (1000 ms). Both defaults are
 measured below. `--fast` trades a little of the transcript's nearness to
-float32's for up to 7% of the time (README, "Why int8").
+float32's for up to 7% of the time (README, "Why int8"); it is the CPU's
+arithmetic, and refused beside `--gpu` or `--npu`. Past `--`, every argument
+is a file. pktito-c ends 0, or 1 where the run failed (a file, a model or a
+device that is not there), or 2 where the command line cannot be acted on,
+so that a script can tell a call to correct from a run to look into.
 
 ## How close to NeMo
 
@@ -503,9 +507,10 @@ Control and introspection:
 and mean that device or nothing: pktito-c says why and exits 1 where it
 cannot, and never runs another quietly. Without one it chooses (an NPU's
 edition that is all here, else a GPU the probe adopts, else the CPU) and
-`-v` says which. `PKTITO_GPU=0` and `PKTITO_GPU=1` set the mode a
-transcriber starts in for a program with no such flag (the checks' test
-programs, an app); there `1` runs on the CPU where no GPU is found.
+`-v` says which. `PKTITO_GPU=0` in the environment keeps every model of the
+process off the GPU, whatever a program built on the library asks of it:
+it is for a machine whose Vulkan driver fails, under a program that has no
+`--cpu` to give. `--gpu` then stops and names the variable.
 
 From C / Rust / Python / Go, `pk_gpu_describe(&info)` reports the machine
 probe for CLI or GUI About dialogs without loading a model, and
@@ -517,6 +522,40 @@ hears; `pk_asr_gpu_open` and `pk_diar_gpu_open` open it at once and give the
 same answer, for a program that must say what it runs on, or refuse to
 start, before any audio arrives (`tests/gpucheck`). See `gpu/CLIMB.md` for full shader design, accuracy
 tables, and per-board benchmarks across 10 GPUs.
+
+## Environment variables
+
+What a run does is said on the command line, or through the library's
+calls. The environment holds three settings, and switches for testing.
+Each takes what is listed and nothing else: `pk_model_load` refuses a model
+where one holds anything other (`PKTITO_GPU=off`, say), with the variable
+and what it takes as its reason, so a switch misspelt is not a run believed
+switched (`core/env.c`).
+
+| Setting                 | Read by     |                                                                                |
+| ----------------------- | ----------- | ------------------------------------------------------------------------------ |
+| `PKTITO_MODEL=FILE`     | pktito-c    | the recognizer's model, where no `-m` names one                                |
+| `PKTITO_QNN_CACHE=FILE` | pktito-c    | where `--npu` keeps a graph it builds, and finds it the next time              |
+| `PKTITO_GPU=0`          | the library | every model off the GPU, whatever the program asks ("Vulkan GPU acceleration") |
+
+The switches pin what the library would have chosen, or show its working.
+They are for a check or a measurement, and may change between versions:
+
+| Switch                                        |                                                                                                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PKTITO_KERNELS=NAME`                         | the CPU backend, by the name `pktito-c info` prints (`ref`, `neon`, `avx2`, ...); refused where the build lacks it or the CPU cannot run it |
+| `PKTITO_GPU_DEV=N`                            | the GPU, by its place in Vulkan's list, 0 to 15, where the probe would pick among several                                                   |
+| `PKTITO_GPU_TIER=1\|2\|3`                     | the GPU's arithmetic, a tier of `gpu/CLIMB.md`, where the probe would pick                                                                  |
+| `PKTITO_GPU_BATCH=N`                          | the chunks encoded in one submit, 1 to 4                                                                                                    |
+| `PKTITO_GPU_CHECK=1`                          | the CPU's encoder run beside the GPU's, and how far apart they are, on stderr                                                               |
+| `PKTITO_GPU_PROFILE=1`                        | each submit's time on stderr                                                                                                                |
+| `PKTITO_ANE_INFLIGHT=N`                       | the Neural Engine's predictions in flight, 1 to 4 (2)                                                                                       |
+| `PKTITO_ANE_LOG=1`                            | each step of opening and loading a Core ML encoder on stderr, with its time                                                                 |
+| `PKTITO_QNN_CHECK=1`                          | the CPU's encoder run beside the NPU's, and how far apart they are                                                                          |
+| `PKTITO_QNN_LOG=N`                            | QNN's messages on stderr, 1 (errors) to 5 (debug), and the chip as QNN names it                                                             |
+| `PKTITO_QNN_PROFILE=1\|optrace`               | QNN's profile of the compile and of each run (`npu/qnn.c`)                                                                                  |
+| `PKTITO_QNN_LAYERS=K`                         | the graph through layer K only, to find where the NPU's numbers leave the CPU's                                                             |
+| `PKTITO_QNN_TARGET=soc,arch,vtcm,dlbc,signed` | a graph built for another chip than this one                                                                                                |
 
 ## Transcribing a recording
 
@@ -1195,15 +1234,16 @@ up to eight.
 
 Its file is made from NVIDIA's checkpoint as a recognizer's is. With it in
 `models/`, `--speakers` finds it as the recognizer is found, and a
-recording is diarized only where `--speakers` asks; a diarizer's `-m`
-names another, and asks for `--speakers` by itself:
+recording is diarized only where `--speakers` asks; `--diarizer FILE`
+names another, and asks for `--speakers` by itself (`-m` is always the
+recognizer's):
 
 ```sh
 .venv/bin/hf download nvidia/Nemotron-3-Diarization Nemotron-3-Diarization.nemo README.md \
     --local-dir models/src/Nemotron-3-Diarization
 .venv/bin/python tools/pktito-tools convert \
     models/src/Nemotron-3-Diarization/Nemotron-3-Diarization.nemo models/nemotron-3-diarization.pkf  # 100 MB
-./pktito-c -m models/nemotron-3-diarization.pkf talk.wav
+./pktito-c --diarizer models/nemotron-3-diarization.pkf talk.wav
 ```
 
 Its numerics are Parakeet's: every matrix int8 with a scale a row, the
@@ -1488,7 +1528,8 @@ core/        the model (encoder.c, decoder.c, mel.c), the file (model.c, pkf.h),
              segment.c), the diarizer (diar.c, speakers.c), the WAV and AIFF
              library (wav.c, resample.c), the captions and sentences
              (captions.c, sentences.c), the math (vmath.h), the pool and the
-             passes over it (pool.c, passes.c), the CLI (cli.c)
+             passes over it (pool.c, passes.c), the environment's variables
+             (env.c), the CLI (cli.c)
 backend/     the seam (kernels.h, and kernels.c, which picks the backend that
              runs) and ref/, neon/ (and neon-dp/, neon-dp-a76/, neon-i8mm/,
              neon-sve/, neon-sme/), avx2/ (and avx2-vnni/, avx512-vnni/,

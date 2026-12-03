@@ -7,6 +7,7 @@
  * Weights are cached read-only per (pk_model*, tier) and released when
  * pk_model_free() calls pk_vk_parakeet_release().
  */
+#include "env.h"
 #include "model.h"
 #include "os.h"
 #include "pkf.h"
@@ -1052,7 +1053,7 @@ int pk_vk_asr_encode_batch(pk_vk_asr *g, uint32_t B, const float *const *feats,
     double t_sub0 = pk_os_now();
     if (pk_vk_submit_sync(c, cmd, g->fen) != 0)
         return -1;
-    if (getenv("PKTITO_VK_PROF")) {
+    if (pk_env_on("PKTITO_GPU_PROFILE")) {
         fprintf(stderr, "vk batch B=%u T3_max=%u (tier %d): %.2f ms (%.2f ms/chunk)\n",
                 B, T3_max, tier, (pk_os_now() - t_sub0) * 1000.0,
                 (pk_os_now() - t_sub0) * 1000.0 / (double)B);

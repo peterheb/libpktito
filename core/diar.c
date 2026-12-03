@@ -46,6 +46,7 @@
  * gives ref's. The rotation, the means and the cache's cut are plain loops
  * here, the same bits on every machine under -ffp-contract=off.
  */
+#include "env.h"
 #include "gpu.h"
 #include "kernels.h"
 #include "mel.h"
@@ -592,7 +593,7 @@ static void forward(pk_diar *d, uint32_t T) {
     float *gpu_p = NULL;
     if (diar_ensure_gpu(d)) {
         if (pk_gpu_diar_step(d->gpu, d->in, T, d->prob) == 0) {
-            if (!getenv("PKTITO_VK_CHECK"))
+            if (!pk_env_on("PKTITO_GPU_CHECK"))
                 return;
             const size_t n = (size_t)d->U * T * d->S;
             if ((gpu_p = malloc(n * sizeof *gpu_p)))
@@ -968,7 +969,7 @@ pk_diar *pk_diar_new(const pk_model *m, int threads) {
     d->wide = d->nth;
     d->fast = threads > 0 ? d->nth : pk_os_cores_but_slowest();
     d->tune = d->fast > 1 && d->fast < d->nth ? TUNE_STEPS : 0;     /* a lone core is not raced (layers) */
-    d->gpu_mode = pk_gpu_default_mode();
+    d->gpu_mode = PK_GPU_MODE_AUTO;
     d->tws = calloc((size_t)d->nth, sizeof *d->tws);
     if (!d->tws) {
         pk_diar_free(d);
@@ -1080,7 +1081,7 @@ int pk_diar_gpu(const pk_diar *d, pk_gpu_info *out) {
         if (out) {
             memset(out, 0, sizeof *out);
             out->status = PK_GPU_OFF;
-            snprintf(out->reason, sizeof out->reason, "disabled (--cpu or PKTITO_GPU=0)");
+            snprintf(out->reason, sizeof out->reason, "off: the caller's mode");
         }
         return 0;
     }

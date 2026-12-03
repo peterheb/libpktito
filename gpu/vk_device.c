@@ -10,6 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "vk_internal.h"
+#include "env.h"
 #include "kernels.h"
 #include "os.h"
 #include "pool.h"
@@ -1253,25 +1254,18 @@ static VkPhysicalDevice g_best_phys = NULL;
 static int              g_best_tier = PK_VK_TIER_NONE;
 static int              g_best_exact = 0;
 
+/* PKTITO_GPU_TIER=1|2|3 and PKTITO_GPU_DEV=N pin the tier and the device
+ * for a measurement (core/env.c holds what each takes) */
 static int env_want_tier(void) {
-    const char *e = getenv("PKTITO_GPU_TIER");
-    if (!e || !*e) return 0;
-    if (!strcmp(e, "1") || !strcmp(e, "tier1") || !strcmp(e, "w8a16") || !strcmp(e, "coop"))
-        return PK_VK_TIER_1_W8A16;
-    if (!strcmp(e, "2") || !strcmp(e, "tier2") || !strcmp(e, "q8") || !strcmp(e, "dot4x8"))
-        return PK_VK_TIER_2_Q8_DOT4X8;
-    if (!strcmp(e, "3") || !strcmp(e, "tier3") || !strcmp(e, "fp16"))
-        return PK_VK_TIER_3_W8A16;
+    switch (pk_env_int("PKTITO_GPU_TIER", 0)) {
+    case 1: return PK_VK_TIER_1_W8A16;
+    case 2: return PK_VK_TIER_2_Q8_DOT4X8;
+    case 3: return PK_VK_TIER_3_W8A16;
+    }
     return 0;
 }
 
-static int env_want_dev(void) {
-    const char *e = getenv("PKTITO_GPU_DEV");
-    if (!e || !*e) return -1;
-    char *end = NULL;
-    long v = strtol(e, &end, 10);
-    return (end && end != e && *end == 0 && v >= 0 && v < 16) ? (int)v : -1;
-}
+static int env_want_dev(void) { return pk_env_int("PKTITO_GPU_DEV", -1); }
 
 /* Unified-memory GPUs measured offline and verified against their host CPU in
  * gpu/CLIMB.md. On unified memory, package TDP sharing and overlapping GEMM
@@ -1282,7 +1276,7 @@ static int env_want_dev(void) {
  * both secondary tier probes and the CPU race) so the same machine always picks
  * the same tier, batch size, and backend regardless of transient load. Unlisted
  * unified GPUs auto-adopt the diarizer at >= 1.50x and keep Parakeet on CPU
- * (pass --gpu / PKTITO_GPU=1 to force). */
+ * (pk_asr_set_gpu(a, 2), pktito-c's --gpu, to put it there). */
 typedef struct {
     uint32_t    vendor_id;
     const char *name_sub;

@@ -149,7 +149,7 @@ ifeq ($(PROFILE),1)
 endif
 
 INC := -Icore -Ibackend -Inpu -Igpu
-LIB_SRC := core/model.c core/os.c core/pool.c core/passes.c core/mel.c core/encoder.c core/diar.c core/speakers.c core/hold.c core/decoder.c \
+LIB_SRC := core/model.c core/env.c core/os.c core/pool.c core/passes.c core/mel.c core/encoder.c core/diar.c core/speakers.c core/hold.c core/decoder.c \
            core/tokens.c core/asr.c core/transcribe.c core/vad.c core/segment.c core/wav.c core/resample.c core/captions.c core/sentences.c \
            core/language.c gpu/gpu.c
 BACK_OBJ := $(foreach b,$(BACKENDS) ref,backend/$(b)/kernels.o) backend/kernels.o
@@ -498,7 +498,7 @@ FUZZ_CFLAGS  := $(FUZZ_SAN) -std=c11 -ffp-contract=off -fno-math-errno -Wall -We
 FUZZ_NAMES   := pkf_bytes wav_bytes resample state audio_pipeline model_semantic diar
 FUZZ_BINS    := $(addprefix $(FUZZ_DIR)/,$(FUZZ_NAMES))
 FUZZ_KERNELS := backend/ref/kernels.c backend/kernels.c
-FUZZ_REF     := $(FUZZ_KERNELS) core/os.c
+FUZZ_REF     := $(FUZZ_KERNELS) core/os.c core/env.c
 # Every header, for each target: one clang call compiles and links a target,
 # and -MMD keeps only its last source's dependencies.
 FUZZ_HDRS    := $(wildcard core/*.h backend/*.h backend/*/*.h tests/fuzz/*.h)

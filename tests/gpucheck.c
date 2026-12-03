@@ -9,8 +9,9 @@
  *     reason the probe cannot know);
  *   - told the GPU (mode 2), it runs there wherever the probe found one;
  *   - the answer is the same asked twice, and pk_asr_gpu's after it;
- *   - in a build without a GPU path, or with PKTITO_GPU=0 (which sets the
- *     mode a transcriber starts in), one left as it was made opens nothing.
+ *   - in a build without a GPU path, or with PKTITO_GPU=0 (which keeps
+ *     every model off the GPU, whatever mode is set), one opens nothing,
+ *     left as it was made or told the GPU.
  * tests/check-c.sh runs it as the build is, and again with PKTITO_GPU=0. */
 #include "pktito.h"
 
@@ -50,6 +51,8 @@ int main(int argc, char **argv) {
     if (mach.status == PK_GPU_OFF) {
         CHECK(pk_asr_gpu_open(a, &gi) == 0 && gi.status == PK_GPU_OFF, "off: a transcriber as it was made opens nothing");
         CHECK(pk_asr_gpu(a, &gj) == 0 && gj.status == PK_GPU_OFF, "off: pk_asr_gpu says the same");
+        CHECK(pk_asr_set_gpu(a, 2) == 0 && pk_asr_gpu_open(a, &gi) == 0 && gi.status == PK_GPU_OFF
+              && !strcmp(gi.reason, mach.reason), "off: told the GPU it opens nothing, for the machine's reason");
         printf("gpucheck: machine off (%s)\n", mach.reason);
         pk_asr_free(a);
         pk_model_free(m);

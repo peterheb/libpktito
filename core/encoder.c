@@ -31,6 +31,7 @@
  * is the same bits on any number of threads.
  */
 #include "asr.h"
+#include "env.h"
 #include "gpu.h"
 #include "kernels.h"
 #include "passes.h"
@@ -450,7 +451,7 @@ uint32_t pk_encode(pk_asr *a, uint32_t T0) {
     float *npu = NULL;
     if (a->qnn && T0 <= pk_qnn_frames(a->qnn)) {
         const uint32_t Te = pk_qnn_encode(a->qnn, a->feat, T0, a->x);
-        if (Te && (m->encoder_coreml || !getenv("PKTITO_QNN_CHECK")))
+        if (Te && (m->encoder_coreml || !pk_env_on("PKTITO_QNN_CHECK")))
             return Te;
         if (Te && (npu = malloc((size_t)Te * D * sizeof *npu)))
             memcpy(npu, a->x, (size_t)Te * D * sizeof *npu);
@@ -463,7 +464,7 @@ uint32_t pk_encode(pk_asr *a, uint32_t T0) {
     float *gpu_x = NULL;
     if (pk_asr_ensure_gpu(a)) {
         const uint32_t Te = pk_gpu_asr_encode(a->gpu, a->feat, T0, a->x);
-        if (Te && !getenv("PKTITO_VK_CHECK"))
+        if (Te && !pk_env_on("PKTITO_GPU_CHECK"))
             return Te;
         if (!Te)
             pk_asr_drop_gpu(a, "GPU encode failed — fell back to CPU");

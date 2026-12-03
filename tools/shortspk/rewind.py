@@ -77,7 +77,7 @@ def probs(a):
     w.writeframes(a.tobytes())
     w.close()
     out = subprocess.run(
-        [PK, "probs", "--no-hold", "-m", DIAR, p],
+        [PK, "probs", "--no-hold", "--diarizer", DIAR, p],
         capture_output=True,
         text=True,
         check=True,

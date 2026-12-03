@@ -5,6 +5,7 @@
  * MB of it at Parakeet 0.6B's widths, most of it the encoder's activations.
  */
 #include "asr.h"
+#include "env.h"
 #include "gpu.h"
 #include "kernels.h"
 #include "mel.h"
@@ -135,7 +136,7 @@ static pk_asr *transcriber(const pk_model *m, int threads) {
     a->wide = a->nth;
     a->fast = threads > 0 ? a->nth : pk_os_fast_cores();
     a->tune = a->fast > 0 && a->fast < a->nth ? PK_TUNE_AT : 0;
-    a->gpu_mode = pk_gpu_default_mode();
+    a->gpu_mode = PK_GPU_MODE_AUTO;
     return a;
 }
 
@@ -212,7 +213,7 @@ int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
         if (out) {
             memset(out, 0, sizeof *out);
             out->status = PK_GPU_OFF;
-            snprintf(out->reason, sizeof out->reason, "disabled (--cpu or PKTITO_GPU=0)");
+            snprintf(out->reason, sizeof out->reason, "off: the caller's mode");
         }
         return 0;
     }
@@ -697,9 +698,7 @@ static int ane_chunks(pk_asr *a, const pk_audio *x, const chunk_list *l, size_t 
  * PKTITO_ANE_INFLIGHT (1 to 4, 1 the one-at-a-time path) is for measuring
  * a chip again. */
 static int ane_depth(void) {
-    const char *v = getenv("PKTITO_ANE_INFLIGHT");
-    const int d = v ? atoi(v) : 2;
-    return d < 1 ? 1 : d > 4 ? 4 : d;
+    return pk_env_int("PKTITO_ANE_INFLIGHT", 2);
 }
 #endif
 
@@ -747,11 +746,9 @@ static int run_chunks(pk_asr *a, const pk_audio *x, const chunk_list *l, size_t 
 }
 
 static int gpu_batch_max(const pk_asr *a) {
-    const char *v = getenv("PKTITO_GPU_BATCH");
-    if (v) {
-        const int b = atoi(v);
-        return b < 1 ? 1 : b > PK_GPU_ASR_MAX_BATCH ? PK_GPU_ASR_MAX_BATCH : b;
-    }
+    const int b = pk_env_int("PKTITO_GPU_BATCH", 0);
+    if (b)
+        return b;
     pk_gpu_info gi;
     pk_asr_gpu(a, &gi);
     /* Compact unified iGPUs (e.g. Vega 8, Intel N97, Iris Xe) saturate their
@@ -1021,7 +1018,7 @@ int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
 #endif
     const int has_gpu = !a->ane && !a->qnn && pk_asr_ensure_gpu(a);
     const int gbatch = has_gpu ? gpu_batch_max(a) : 1;
-    if (has_gpu && n > 1 && gbatch > 1 && !getenv("PKTITO_VK_CHECK"))
+    if (has_gpu && n > 1 && gbatch > 1 && !pk_env_on("PKTITO_GPU_CHECK"))
         return gpu_chunks(a, x, c, n, most, gbatch, each, arg);
     /* one lane with the Neural Engine, NPU, or GPU: a lane's transcriber
      * has the CPU's encoder, and GPU runs best with one encoder stream
