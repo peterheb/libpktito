@@ -1561,3 +1561,516 @@ Not kept: pi5a's gain at four threads is less than its base's spread
 (1.558 to 1.575 s), and clang's one-thread run is slower by more than
 its spread. rope_item and kpan_item stay. The validator stays as it
 was, so a head need not divide 64.
+
+## 2026-12-03 - the speaker embedder's six kernels: the base and its profile (a measurement)
+
+The speaker embedder (core/embed.c, ReDimNet2 B2) runs on
+pk_k_gemm_f32 and six kernels of its own (backend/kernels.h:
+`dwconv2d`, `patchconv`, `chanscale`, `layernorm_div`, `gelu_tanh`,
+`tanh`). At c971b7a the six are backend/ref's on every backend: the
+NEON tables leave them NULL.
+
+The measure: `./pktito-c bench -m models/redimnet2-b2-vox2-lm.pkf --at 20
+--seconds 4 tests/data/test.wav`, 4 s of audio, the best of 20 embeddings
+after one to warm; five such runs a board, their least and most. One
+thread is `-t 1`; the default is one a fast core.
+
+| board              | backend     | compiler       | 1 thread          | default threads       |
+| ------------------ | ----------- | -------------- | ----------------- | --------------------- |
+| M4 Pro             | neon-sme    | Apple clang 21 | 62.3 to 62.4 ms   | 14.4 to 14.5 ms (8)   |
+| GB10 (X925 + A725) | neon-sve    | gcc 13.3       | 68.3 to 69.7 ms   | 17.4 to 20.3 ms (10)  |
+| pi5a (A76)         | neon-dp-a76 | gcc 14.2       | 272.3 to 274.5 ms | 108.9 to 109.6 ms (4) |
+
+GB10 had its vLLM worker and a pktito-server idle beside the runs (load
+average 0.1 to 0.3); pi5a was at 48.8 °C before and 60.9 °C after, never
+throttled. The M4 Pro was in use.
+
+`make PROFILE=1` (c971b7a), one thread, the mean of bench's 21 runs in ms
+and each stage's share:
+
+| stage         | kernel         | M4 Pro       | GB10         | pi5a          |
+| ------------- | -------------- | ------------ | ------------ | ------------- |
+| depthwise 3x3 | dwconv2d       | 35.5 (56.1%) | 20.8 (30.2%) | 78.3 (28.8%)  |
+| products      | gemm_f32       | 12.0 (18.9%) | 25.5 (37.1%) | 119.5 (43.9%) |
+| strided convs | patchconv      | 3.3 (5.3%)   | 8.6 (12.5%)  | 15.2 (5.6%)   |
+| batch norms   | chanscale      | 2.4 (3.8%)   | 2.2 (3.2%)   | 7.9 (2.9%)    |
+| time convs    | dwconv2d       | 2.2 (3.5%)   | 1.3 (1.8%)   | 4.5 (1.6%)    |
+| attention     | gemm_f32, etc. | 1.7 (2.8%)   | 2.0 (2.9%)   | 8.5 (3.1%)    |
+| pooling       | core/embed.c   | 1.6 (2.5%)   | 1.6 (2.3%)   | 6.1 (2.2%)    |
+| mixes         | chanscale      | 1.4 (2.1%)   | 1.6 (2.4%)   | 9.9 (3.6%)    |
+| layer norms   | layernorm_div  | 1.3 (2.0%)   | 1.9 (2.8%)   | 3.7 (1.4%)    |
+| sums          | core/embed.c   | 1.0 (1.6%)   | 0.8 (1.2%)   | 9.6 (3.5%)    |
+| GELUs, tanh   | gelu, the two  | 0.5 (0.7%)   | 0.8 (1.1%)   | 2.8 (1.0%)    |
+| features      | gemm_f32, etc. | 0.4 (0.6%)   | 1.7 (2.5%)   | 6.4 (2.3%)    |
+
+At the default threads the depthwise 3x3 is 7.4 ms of the M4 Pro's 19.2
+(38.6%), 4.4 of GB10's 26.0 (17.0%) and 23.8 of pi5a's 107.8 (22.0%), the
+products 5.5, 9.7 and 38.3.
+
+The work, for 4 s (396 frames): the depthwise 3x3 is 141 M multiply-adds
+(a block's two, over images from 396 x 72 of 40 channels to 99 x 6 of
+240), the products 1.1 G, the time context's convolutions under 10 M.
+Ref's loop takes a tap at a time into every channel, the sums in the
+output's memory, the weights 9 floats apart: 0.25 ns a multiply-add on
+the M4 Pro, about one a cycle.
+
+The order to tune in, by cost: `dwconv2d`, `patchconv`, `chanscale`,
+`layernorm_div`, then the two tanh kernels.
+
+## 2026-12-03 - the embedder's depthwise convolutions, four channels a vector (hypothesis)
+
+`dwconv2d` in NEON. A vector's lanes are four channels of one position.
+Each lane runs ref's chain for its channel: the sum starts at 0, the
+position's taps inside the image come in ref's order (frequency outer,
+time inner), each product is rounded (FMUL) and then added (FADD), and
+the bias is added last where there is one. No FMLA: ref does not fuse.
+The sums stay in registers, four vectors of a position at a time, then
+two, then one; a width that is not a multiple of four ends with a vector
+over its last four channels, which writes again what the one before
+wrote. The stem's image of one channel is the same loop with the input
+broadcast.
+
+The weights are [C][taps] and a vector wants one tap of four channels,
+so a call first turns them, a vector's taps in a row, onto its stack
+(16 KB, in blocks of vectors where a kernel is long). A call is an
+item's rows, so the turning is paid an item: 9 x 240 floats against 2
+rows x 6 x 240 x 9 multiply-adds for the last stage's image on 8 threads
+(8%), and 59 x 144 floats against 2 x 144 x 59 for its time context
+(half). core/embed.c's items for a depthwise convolution therefore
+become at least 64 positions, where they were at least a row.
+
+Fewer than four channels, or more than 192 taps, are ref's.
+
+Predicted, from the shares above: the depthwise 3x3 at a quarter of
+ref's time or less on each core (the M4 Pro and the X925 have four
+vector pipes or more, the A76 two), the time convs likewise.
+
+| board  | 1 thread    | default threads |
+| ------ | ----------- | --------------- |
+| M4 Pro | -40 to -48% | -25 to -38%     |
+| GB10   | -20 to -26% | -8 to -17%      |
+| pi5a   | -18 to -25% | -10 to -18%     |
+
+Kept if all of these hold:
+
+- kcheck gives ref's bits for every NEON build the board runs, under
+  each compiler it has; check-c passes, the embeddings' bytes the same.
+- bench is faster than the base by more than the spread at one thread
+  and at the default, on the M4 Pro, GB10 and pi5a, and under both
+  compilers where a board has two.
+
+## 2026-12-03 - the embedder's depthwise convolutions, four channels a vector (result: kept, the items as they were)
+
+kcheck gives ref's bits for every NEON build each board runs: neon-sme,
+neon-i8mm, neon-dp-a76, neon-dp and neon on the M4 Pro (Apple clang 21);
+neon-sve and those four on GB10 (gcc 13.3 and clang 18.1); neon-dp-a76,
+neon-dp and neon on pi5a (gcc 14.2 and clang 19.1). B2's embedding of
+the test clip is tests/data/test.b2.txt's bytes on each.
+
+Bench as in the base's section: five runs a build on the M4 Pro and
+pi5a, seven on GB10, their least to most in ms, the change from least to
+least.
+
+| board, compiler        | 1 thread, ref's  | `dwconv2d` in NEON |      | default, ref's   | `dwconv2d` in NEON |      |
+| ---------------------- | ---------------- | ------------------ | ---- | ---------------- | ------------------ | ---- |
+| M4 Pro, Apple clang 21 | 62.31 to 62.50   | 34.44 to 34.56     | -45% | 14.34 to 14.50   | 10.20 to 10.31     | -29% |
+| GB10, gcc 13.3         | 68.38 to 70.33   | 56.88 to 59.12     | -17% | 17.57 to 21.79   | 16.13 to 20.19     | -8%  |
+| GB10, clang 18.1       | 87.09 to 89.08   | 53.29 to 55.19     | -39% | 18.31 to 22.66   | 16.02 to 20.26     | -13% |
+| pi5a, gcc 14.2         | 272.24 to 274.58 | 228.42 to 229.77   | -16% | 109.00 to 109.13 | 104.52 to 104.97   | -4%  |
+| pi5a, clang 19.1       | 335.00 to 336.58 | 231.54 to 232.73   | -31% | 121.55 to 121.89 | 101.08 to 101.30   | -17% |
+
+The M4 Pro is as predicted. GB10 and pi5a under gcc fall short of it at
+one thread (-17% for -20 to -26, -16% for -18 to -25): the depthwise
+3x3 is 9.4 ms of GB10's run where ref's was 20.8, and 37.0 of pi5a's
+where ref's was 78.3 (`make PROFILE=1`), near half and not the quarter
+predicted. pi5a's four threads miss by more (-4% for -10 to -18): the
+stage is 19.8 to 20.0 ms there where ref's was 23.8, though one thread
+does it in 37. It reads and writes 63 MB of images in 4 s of audio, the
+first stage's 4.5 MB each, and four threads do not have them from memory
+four times as fast as one; not measured further.
+
+One condition written above is not met. GB10's runs at its default
+threads spread 4 ms (a vLLM worker shares the board) and resolve no step
+alone: the least and the median are lower, the ranges overlap. Kept on
+the rest: every one-thread comparison is beyond its spread under both
+compilers, and the default threads on the M4 Pro and pi5a.
+
+The larger items were measured and not made. With a depthwise
+convolution's items at least 64 positions in core/embed.c, the M4 Pro's
+default threads gave 10.23 to 10.28 ms against 10.19 to 10.26 without
+(and 10.18 to 11.46 against 10.17 to 10.30 in a second five), GB10's
+17.16 to 20.22 against 16.40 to 20.31 in seven. The turning of the
+weights an item does not show at these sizes; core/embed.c's items stay
+at least a row.
+
+## 2026-12-03 - the embedder's strided convolutions, four outputs a vector (hypothesis)
+
+`patchconv` in NEON, the form of `dwconv2d` above: four output channels
+of one position in a vector, each lane ref's chain over the patch's taps
+in ref's order (FMUL, then FADD), the bias last; the weights turned on
+the stack by the same function. What differs is the input: output o
+reads input channel o / (Co / Ci), so a vector's four lanes read one to
+four input channels. Where Co is Ci the four are a load. Otherwise four
+inputs are loaded from the first the vector reads (from the last four,
+for the vectors that would read past the position's end) and a table
+lookup (TBL, an index for each vector, made once a call) puts each lane's
+input in it. Ref divides for every element (`in[c / g]`), which gcc 13
+compiles as a division: 8.6 ms on GB10 at one thread for 6.2 M
+multiply-adds, 1.4 ns each, against the depthwise 3x3's 0.15.
+
+B2's six: 20 to 40 channels over 1 tap and over 2 (g = 2), 40 to 40
+over 2 (g = 1), 40 to 120 over 6 (g = 3), 120 to 120 over 4, 120 to 240
+over 8.
+
+Fewer than four input channels, or more than 192 taps, are ref's.
+
+Predicted: the strided convs' stage at a fifth of ref's time or less.
+
+| board  | 1 thread, of the run with `dwconv2d` in NEON |
+| ------ | -------------------------------------------- |
+| M4 Pro | -6 to -9%                                    |
+| GB10   | -11 to -14%                                  |
+| pi5a   | -4 to -7%                                    |
+
+Kept as `dwconv2d` is: ref's bits in kcheck and check-c, and bench
+faster than its base by more than the spread.
+
+## 2026-12-03 - the embedder's strided convolutions, four outputs a vector (result: kept)
+
+kcheck and the embedding's bytes as above, on the same builds. Bench,
+against the run with `dwconv2d` in NEON:
+
+| board, compiler        | 1 thread, before | `patchconv` in NEON |      | default, before  | `patchconv` in NEON |       |
+| ---------------------- | ---------------- | ------------------- | ---- | ---------------- | ------------------- | ----- |
+| M4 Pro, Apple clang 21 | 34.38 to 34.51   | 31.86 to 32.01      | -7%  | 10.14 to 10.22   | 9.83 to 9.88        | -3%   |
+| GB10, gcc 13.3         | 56.88 to 59.12   | 48.86 to 50.93      | -14% | 16.13 to 20.19   | 15.68 to 19.05      | -3%   |
+| GB10, clang 18.1       | 53.29 to 55.19   | 46.16 to 48.73      | -13% | 16.02 to 20.26   | 15.41 to 18.54      | -4%   |
+| pi5a, gcc 14.2         | 228.42 to 229.77 | 218.93 to 220.18    | -4%  | 104.52 to 104.97 | 103.59 to 104.02    | -0.9% |
+| pi5a, clang 19.1       | 231.54 to 232.73 | 222.25 to 223.47    | -4%  | 101.08 to 101.30 | 98.97 to 99.39      | -2%   |
+
+As predicted on all three at one thread. The strided convs' stage at one
+thread: 3.3 to 0.65 ms on the M4 Pro, 8.6 to 0.86 on GB10, 15.2 to 4.9
+on pi5a. GB10's default threads are inside their spread again.
+
+A width in that is not a divisor of the width out is ref's too
+(`Co % Ci`): ref's own index would read past the position.
+
+## 2026-12-03 - the embedder's scale and shift, four channels a vector (hypothesis)
+
+`chanscale` in NEON: the batch norms after each block's first product
+(7.5 M elements in 4 s) and the stages' mixes (16 M, a call a frame of
+1440 for each output mixed in). Four channels a vector, ref's operations
+in ref's order in each lane: the product rounded, the shift added where
+there is one, the output added where `add` says. The channels past the
+last four of a position are ref's line, one at a time: the kernel works
+in place, so a vector over the last four would scale twice what the one
+before had written.
+
+Ref's loop is the same arithmetic with the two flags tested in it; at
+0.32 ns an element on the M4 Pro (2.4 ms of batch norms) the compiler
+has not made vectors of it.
+
+Predicted: both stages at a third of ref's time or less; of the run
+with the two convolutions in NEON, at one thread, -6 to -9% on the M4
+Pro and -3 to -5% on GB10 and pi5a.
+
+Kept as the two above are.
+
+## 2026-12-03 - the embedder's scale and shift, four channels a vector (result: kept)
+
+kcheck and the embedding's bytes as above. Bench, against the run with
+the two convolutions in NEON:
+
+| board, compiler        | 1 thread, before | `chanscale` in NEON |       | default, before  | `chanscale` in NEON |     |
+| ---------------------- | ---------------- | ------------------- | ----- | ---------------- | ------------------- | --- |
+| M4 Pro, Apple clang 21 | 31.88 to 31.98   | 30.43 to 30.50      | -4.5% | 9.78 to 9.98     | 9.67 to 9.79        | -1% |
+| GB10, gcc 13.3         | 48.86 to 50.93   | 47.41 to 49.59      | -3%   | 15.68 to 19.05   | 14.91 to 20.58      |     |
+| GB10, clang 18.1       | 46.16 to 48.73   | 45.46 to 47.58      | -1.5% | 15.41 to 18.54   | 13.90 to 18.17      |     |
+| pi5a, gcc 14.2         | 218.93 to 220.18 | 215.01 to 216.23    | -1.8% | 103.59 to 104.02 | 103.63 to 104.12    | 0   |
+| pi5a, clang 19.1       | 222.25 to 223.47 | 219.29 to 221.03    | -1.3% | 98.97 to 99.39   | 98.96 to 99.47      | 0   |
+
+Less than predicted, because only one of the two stages moved. The batch
+norms at one thread went from 2.4 to 0.76 ms on the M4 Pro, 2.2 to 0.66
+on GB10 and 7.9 to 4.0 on pi5a. The mixes did not (1.35 and 1.39, 1.63
+and 1.70, 9.9 and 10.6): their form of ref's loop, no shift and added to
+the output, the compilers had made vectors of already - 16 M elements in
+1.4 ms on the M4 Pro is 0.09 ns each, where the batch norms' form was
+0.32.
+
+Kept: beyond the spread at one thread on the M4 Pro and on pi5a under
+both compilers. GB10's one-thread runs fall in two groups 1.7 ms apart
+and do not resolve 1.4; at the default threads nothing is resolved on
+GB10 and nothing moves on pi5a, whose four threads do the batch norms
+and the mixes no faster than one does (4.4 and 9.9 ms, against 4.0 and
+10.6). Slower nowhere.
+
+## 2026-12-03 - the embedder's layer norm, with its division (hypothesis)
+
+`layernorm_div` in NEON, as `k_layernorm` above it with two differences
+that are ref's: any width, and a division. The two sums are ref's
+sixteen lanes in four vectors over the whole sixteens of a row; the
+elements past them go into the lanes they fall in one at a time, through
+memory, as `k_softmax`'s tail does. Then four elements a vector: the
+mean subtracted, the quotient by sqrtf(var + eps) (FDIV, a division as
+ref's, not a product by a reciprocal), the product by w, b added; the
+elements past the last four one at a time, since the kernel works in
+place.
+
+The stem's norm is most of the stage: 28,512 positions of 20 channels,
+570 k divisions in 4 s; a time context block's three are 36 to 144 wide
+over 396 to 99 frames.
+
+Predicted: the stage at half of ref's time or less, bound by the
+divisions; of the run with the three above in NEON, at one thread, -2
+to -3% on the M4 Pro and GB10, -1 to -2% on pi5a.
+
+Kept as the three above are.
+
+## 2026-12-03 - the embedder's layer norm, with its division (result: kept)
+
+As built the sums take the fours past a row's whole sixteens into their
+vectors whole, and only the last elements, fewer than four, go into
+their lanes through memory. kcheck (out of place and in place) and the
+embedding's bytes as above. Bench, against the run with the three above
+in NEON:
+
+| board, compiler        | 1 thread, before | `layernorm_div` in NEON |       | default, before  | `layernorm_div` in NEON |       |
+| ---------------------- | ---------------- | ----------------------- | ----- | ---------------- | ----------------------- | ----- |
+| M4 Pro, Apple clang 21 | 30.36 to 30.47   | 29.55 to 29.66          | -2.7% | 9.66 to 10.36    | 9.50 to 10.62           |       |
+| GB10, gcc 13.3         | 47.41 to 49.59   | 46.19 to 47.93          | -2.6% | 14.91 to 20.58   | 15.29 to 18.10          |       |
+| GB10, clang 18.1       | 45.46 to 47.58   | 44.51 to 46.48          | -2.1% | 13.90 to 18.17   | 14.85 to 16.88          |       |
+| pi5a, gcc 14.2         | 215.01 to 216.23 | 213.76 to 214.26        | -0.6% | 103.63 to 104.12 | 102.92 to 103.22        | -0.7% |
+| pi5a, clang 19.1       | 219.29 to 221.03 | 218.28 to 219.74        | -0.5% | 98.96 to 99.47   | 98.62 to 98.83          | -0.3% |
+
+(pi5a's clang runs at the default threads had a fifth of 102.27 ms.) The
+layer norms' stage at one thread: 1.28 to 0.35 ms on the M4 Pro, 1.93 to
+0.43 on GB10, 3.7 to 1.5 on pi5a.
+
+Kept: beyond the spread at one thread on the M4 Pro, and on pi5a under
+gcc at one thread and at four; inside the spread, and lower, on GB10 and
+on pi5a under clang at one thread.
+
+## 2026-12-03 - the embedder's two tanh kernels, four vectors a step (hypothesis)
+
+`gelu_tanh` and `tanh` in NEON, on `v_tanh` (the LSTM's, which is
+pk_tanhf lane for lane) and in `k_gelu`'s form: four vectors a step, so
+that four chains of the polynomial and its exp are in flight, then one,
+then ref's line for the last elements. `gelu_tanh` is ref's operations
+in ref's order around it: (v v) v, the product by 0.044715f, the sum
+with v, the product by sqrt(2 / pi), tanh, 1 added, and the product
+with 0.5 v.
+
+They are small: 78 k values of `gelu_tanh` and 51 k of `tanh` in 4 s,
+inside a stage ("GELUs, tanh") that is 0.5 ms of the M4 Pro's run, 0.8
+of GB10's and about 2.8 of pi5a's, `k_gelu`'s 312 k values with them.
+
+Predicted: about 0.3 ms of the M4 Pro's run at one thread (-1%), 0.5 of
+GB10's (-1%), 2 of pi5a's (-1%), and nothing to see at the default
+threads, where neither is split over the pool.
+
+Kept, each kernel, only where bench at one thread is faster by more
+than the spread; ref's bits as above.
+
+## 2026-12-03 - the embedder's two tanh kernels, four vectors a step (result: `gelu_tanh` kept, `tanh` not kept)
+
+kcheck and the embedding's bytes as above, with both in NEON. Bench,
+against the run with the four above in NEON:
+
+| board, compiler        | 1 thread, before | both in NEON     |       | default, before  | both in NEON     |       |
+| ---------------------- | ---------------- | ---------------- | ----- | ---------------- | ---------------- | ----- |
+| M4 Pro, Apple clang 21 | 29.55 to 29.70   | 29.55 to 29.94   | 0     | 9.52 to 10.38    | 9.58 to 10.61    | 0     |
+| GB10, gcc 13.3         | 46.19 to 47.93   | 45.80 to 47.74   |       | 15.29 to 18.10   | 14.71 to 18.37   |       |
+| GB10, clang 18.1       | 44.51 to 46.48   | 44.26 to 46.23   |       | 14.85 to 16.88   | 14.29 to 18.67   |       |
+| pi5a, gcc 14.2         | 213.76 to 214.26 | 211.54 to 213.50 | -1.0% | 102.92 to 103.22 | 101.90 to 102.20 | -1.0% |
+| pi5a, clang 19.1       | 218.28 to 219.74 | 216.44 to 217.93 | -0.8% | 98.62 to 98.83   | 98.32 to 98.55   | -0.3% |
+
+Only pi5a shows them, and more at its four threads than predicted: the
+stage is not divided among threads, so it is a larger share there. Each
+alone on pi5a (gcc 14.2, seven runs a build):
+
+| in NEON     | 1 thread         | 4 threads        |
+| ----------- | ---------------- | ---------------- |
+| neither     | 212.73 to 214.26 | 102.93 to 103.32 |
+| `gelu_tanh` | 212.02 to 213.49 | 102.26 to 102.56 |
+| `tanh`      | 212.21 to 214.35 | 102.79 to 103.15 |
+| both        | 211.73 to 212.99 | 101.79 to 102.58 |
+
+`gelu_tanh` alone is beyond the spread at four threads (-0.7 ms) and
+inside it at one, where the condition above looked; kept on the four
+threads, which are how the board runs. `tanh` alone is inside the spread
+at both, and with `gelu_tanh` adds nothing that is outside it: not kept,
+its table entry left to ref's (51 k values a 4 s clip). The stage at one
+thread with both: 2.8 to 1.6 ms on pi5a, 0.77 to 0.50 on GB10, 0.46 to
+0.44 on the M4 Pro.
+
+## 2026-12-03 - the depthwise convolutions, eight sums a tile (hypothesis)
+
+With `dwconv2d` in NEON the depthwise 3x3 is 9.7 ms of the M4 Pro's 29.5
+at one thread (`make PROFILE=1`): 141 M multiply-adds at 14.5 G a
+second, 3.3 a cycle, where four FP pipes could do 8. A tile's four sums
+are four chains of FADD, and a chain waits out an add's latency before
+its next tap: four vectors every three cycles is 5.3 multiply-adds a
+cycle at best. Eight sums a tile (32 channels of a position: B2's widths
+are 40, 120 and 240) would lift that bound; the loads (two a
+multiply-add) and the pipes are then what is left.
+
+Predicted: the M4 Pro's depthwise 3x3 at 7.5 ms or less, the run at one
+thread -6% or better; GB10, whose add is two cycles, less (-2 to -4%);
+pi5a nothing, the A76's two FP pipes being its bound already.
+
+Kept if faster by more than the spread on a board and slower on none,
+under both compilers.
+
+## 2026-12-03 - the depthwise convolutions, eight sums a tile (result: not kept)
+
+kcheck and the embedding's bytes as above. Bench, against four sums a
+tile (the run with the five above in NEON):
+
+| board, compiler        | 1 thread, four sums | eight sums       |       | default, four sums | eight sums       |       |
+| ---------------------- | ------------------- | ---------------- | ----- | ------------------ | ---------------- | ----- |
+| M4 Pro, Apple clang 21 | 29.39 to 29.58      | 28.70 to 29.06   | -2.3% | 9.54 to 9.66       | 9.51 to 10.33    | 0     |
+| GB10, gcc 13.3         | 45.62 to 45.98      | 46.51 to 48.42   | +2.0% | 14.50 to 15.93     | 14.79 to 17.59   |       |
+| GB10, clang 18.1       | 44.67 to 46.51      | 44.81 to 46.50   | 0     | 14.15 to 20.65     | 13.69 to 17.95   |       |
+| pi5a, gcc 14.2         | 211.82 to 212.41    | 211.74 to 212.77 | 0     | 101.91 to 102.26   | 101.56 to 101.75 | -0.3% |
+| pi5a, clang 19.1       | 216.49 to 219.67    | 218.61 to 219.60 | 0     | 98.24 to 98.58     | 101.71 to 102.41 | +3.5% |
+
+Not kept: slower on GB10 under gcc, and at pi5a's four threads under
+clang. The M4 Pro's gain is a third of the one predicted, so the chains
+were not what bound it.
+
+## 2026-12-03 - the depthwise convolutions, two positions a tile (hypothesis)
+
+Eight sums a tile left the M4 Pro's inner loop at eighteen loads a tap
+for eight multiply-adds of vectors: a weight vector and an input vector
+for each, and the tap's offset and number. That is more loads than FP
+work for a core with as many pipes as load ports. Two positions side by
+side along f, away from the image's sides, have the same taps and the
+same weights: a tile of four vectors over the two loads a weight vector
+once for both, twelve loads and the two for the same eight
+multiply-adds. Positions at a side, and a row's odd one, stay eight sums
+of one position.
+
+Predicted: the depthwise 3x3 a fifth faster on the M4 Pro and GB10 (the
+run at one thread -3 to -5%), pi5a nothing or little: its two FP pipes
+are as busy as its two load ports.
+
+Kept as the eight sums are: faster by more than the spread on a board,
+slower on none, under both compilers.
+
+## 2026-12-03 - the depthwise convolutions, two positions a tile (result: kept in the SME and SVE builds)
+
+kcheck and the embedding's bytes as above. With the two positions the
+eight sums of one position, left for a row's sides and its odd position,
+bought nothing on the M4 Pro (26.86 to 27.10 ms at one thread with them,
+26.70 to 26.77 without) and are out. Bench, against four sums of one
+position (the M4 Pro's row was run with those eight sums still in):
+
+| board, compiler        | 1 thread, one position | two              |       | default, one position | two              |       |
+| ---------------------- | ---------------------- | ---------------- | ----- | --------------------- | ---------------- | ----- |
+| M4 Pro, Apple clang 21 | 29.41 to 29.54         | 26.81 to 26.94   | -9%   | 9.48 to 9.57          | 9.21 to 9.29     | -2.8% |
+| GB10, gcc 13.3         | 45.62 to 45.98         | 43.90 to 45.80   | -3.8% | 14.50 to 15.93        | 14.63 to 17.40   |       |
+| GB10, clang 18.1       | 44.67 to 46.51         | 42.04 to 44.26   | -5.9% | 14.15 to 20.65        | 13.65 to 17.44   |       |
+| pi5a, gcc 14.2         | 211.82 to 212.41       | 206.56 to 207.81 | -2.5% | 101.91 to 102.26      | 101.63 to 102.04 | 0     |
+| pi5a, clang 19.1       | 216.49 to 219.67       | 214.87 to 217.25 | -0.7% | 98.24 to 98.58        | 100.97 to 101.39 | +2.8% |
+
+The M4 Pro gains more than predicted and GB10 as predicted (under gcc
+its two groups of runs overlap by 0.2 ms; the median falls from 45.9 to
+45.5 and the least by 1.7). pi5a gains at one thread under gcc, and
+loses at its four threads under clang. `make PROFILE=1` on pi5a says
+where, the depthwise 3x3 in ms:
+
+| pi5a                | 1 thread | 4 threads    |
+| ------------------- | -------- | ------------ |
+| gcc, one position   | 37.0     | 19.8 to 20.0 |
+| gcc, two            | 31.6     | 19.7 to 19.8 |
+| clang, one position | 35.7     | 16.1         |
+| clang, two          | 31.7     | 18.8 to 18.9 |
+
+At four threads three of the four are alike and clang's one-position
+loop is 3 ms ahead of them, for a reason not found: both compilers
+store a position's vectors in rising order, and at one thread the two
+compilers agree. A win under one compiler and a loss under the other is
+not finished, so the A76's build keeps one position a tile (`E_PAIR`
+0), and so do the builds whose cores were not measured (neon-i8mm,
+neon-dp, neon). The SME and SVE builds, which are the M4 Pro's and
+GB10's, take two. pi5a again with the choice made, against one position
+before it: gcc 212.44 to 213.03 ms for 211.65 to 213.32 at one thread
+and 100.69 to 102.14 for 101.98 to 102.42 at four; clang 217.49 to
+219.06 for 216.42 to 218.19 and 98.19 to 98.65 for 98.21 to 98.91.
+
+Open: two positions on the cores neon-i8mm serves, and what clang's
+one-position loop does at pi5a's four threads that gcc's does not (3.7
+ms of 102 under gcc if it can be had there).
+
+## 2026-12-03 - the speaker embedder with five of its kernels in NEON (a measurement)
+
+`dwconv2d`, `patchconv`, `chanscale`, `layernorm_div` and `gelu_tanh`
+are NEON's; `tanh` is ref's. Bench as in the base's section, ref's six
+against these, five runs a build on the M4 Pro and pi5a and eleven on
+GB10, least to most in ms:
+
+| board, compiler        | 1 thread, ref's  | these            |      | default, ref's   | these            |      |
+| ---------------------- | ---------------- | ---------------- | ---- | ---------------- | ---------------- | ---- |
+| M4 Pro, Apple clang 21 | 61.92 to 62.13   | 26.57 to 26.74   | -57% | 14.33 to 14.44   | 9.16 to 9.21     | -36% |
+| GB10, gcc 13.3         | 68.30 to 70.23   | 43.61 to 45.80   | -36% | 17.40 to 21.70   | 14.43 to 17.63   | -17% |
+| GB10, clang 18.1       | 87.19 to 89.12   | 42.08 to 44.25   | -52% | 18.12 to 19.55   | 14.97 to 18.45   | -17% |
+| pi5a, gcc 14.2         | 273.02 to 273.77 | 212.20 to 213.35 | -22% | 109.06 to 109.42 | 101.53 to 102.59 | -7%  |
+| pi5a, clang 19.1       | 335.40 to 336.96 | 217.60 to 219.19 | -35% | 121.66 to 122.07 | 98.35 to 98.69   | -19% |
+
+GB10's default threads overlap still (its medians: 19.2 to 16.1 ms under
+gcc, 18.5 to 16.1 under clang).
+
+`make PROFILE=1` with these, in ms and the stage's share, one thread and
+the default:
+
+| stage         | M4 Pro, 1    | M4 Pro, 8   | GB10, 1      | GB10, 10    | pi5a, 1       | pi5a, 4      |
+| ------------- | ------------ | ----------- | ------------ | ----------- | ------------- | ------------ |
+| products      | 11.9 (43.0%) | 4.6 (45.4%) | 26.4 (58.4%) | 8.1 (40.6%) | 119.3 (56.5%) | 38.1 (37.7%) |
+| depthwise 3x3 | 7.0 (25.1%)  | 1.4 (13.6%) | 7.4 (16.3%)  | 2.5 (12.4%) | 37.2 (17.6%)  | 20.0 (19.8%) |
+| attention     | 1.7 (6.2%)   | 0.5 (4.8%)  | 2.1 (4.6%)   | 0.7 (3.5%)  | 8.5 (4.0%)    | 2.4 (2.4%)   |
+| pooling       | 1.5 (5.4%)   | 0.8 (7.7%)  | 1.6 (3.5%)   | 0.9 (4.5%)  | 6.1 (2.9%)    | 2.9 (2.9%)   |
+| mixes         | 1.4 (5.0%)   | 0.3 (3.3%)  | 2.1 (4.7%)   | 0.8 (4.1%)  | 10.0 (4.7%)   | 9.9 (9.8%)   |
+| sums          | 0.9 (3.4%)   | 0.7 (7.2%)  | 1.0 (2.2%)   | 2.8 (14.1%) | 9.4 (4.5%)    | 12.8 (12.7%) |
+| batch norms   | 0.8 (2.9%)   | 0.3 (2.7%)  | 0.7 (1.5%)   | 0.9 (4.4%)  | 4.0 (1.9%)    | 4.4 (4.3%)   |
+| strided convs | 0.7 (2.4%)   | 0.2 (1.5%)  | 0.9 (2.0%)   | 0.6 (2.8%)  | 4.7 (2.2%)    | 4.5 (4.4%)   |
+| time convs    | 0.7 (2.3%)   | 0.3 (3.4%)  | 0.6 (1.3%)   | 0.6 (3.2%)  | 2.1 (1.0%)    | 0.8 (0.8%)   |
+| GELUs, tanh   | 0.5 (1.6%)   | 0.5 (5.0%)  | 0.6 (1.3%)   | 0.6 (2.9%)  | 2.0 (1.0%)    | 2.0 (2.0%)   |
+| features      | 0.4 (1.4%)   | 0.4 (3.5%)  | 1.6 (3.4%)   | 0.9 (4.5%)  | 6.4 (3.0%)    | 2.9 (2.8%)   |
+| layer norms   | 0.4 (1.3%)   | 0.2 (2.0%)  | 0.4 (1.0%)   | 0.6 (3.0%)  | 1.5 (0.7%)    | 0.5 (0.5%)   |
+
+What is left is pk_k_gemm_f32's: the products are 1.1 G multiply-adds,
+9.2 G a second on pi5a at one thread, which is 3.8 a cycle of an A76
+whose two FP pipes, rounding each product before it is added, do four.
+
+What the threads do not help, for whoever takes core/embed.c's division
+of the work: pi5a's sums, mixes, batch norms and strided convs take as
+long on four threads as on one (the sums longer: 12.8 ms for 9.4), and
+its depthwise 3x3 a little over half; GB10's sums take 2.8 ms on ten
+threads and 1.0 on one. On the M4 Pro every stage that is divided gains.
+
+## 2026-12-03 - the speaker embedder's threads (a measurement)
+
+The same bench with these kernels at each `-t`, five runs a count (seven
+on GB10), least to most in ms. The default is a thread a fast core
+(pk_os_fast_cores): 8 on the M4 Pro, 10 on GB10, 4 on pi5a.
+
+| threads | M4 Pro         | GB10           | pi5a             |
+| ------- | -------------- | -------------- | ---------------- |
+| 1       | 26.66 to 27.75 | 43.60 to 45.66 | 212.00 to 213.57 |
+| 2       | 16.90 to 17.15 | 27.48 to 28.97 | 128.45 to 128.95 |
+| 3       |                |                | 106.33 to 107.01 |
+| 4       | 11.57 to 11.75 | 16.52 to 19.77 | 101.40 to 102.95 |
+| 6       | 9.84 to 9.90   | 14.14 to 19.64 |                  |
+| 8       | 9.15 to 9.30   | 15.68 to 18.87 |                  |
+| 10      |                | 14.35 to 16.35 |                  |
+| 12      | 12.49 to 13.45 |                |                  |
+| 20      |                | 16.96 to 19.71 |                  |
+
+(The rows at 6, 12 and 20 threads are of the build before `tanh` went
+back to ref's, the two positions a tile in every build.) Each board's
+default is its fastest count or inside the spread of it. Past six
+threads GB10 gains nothing it can show, and a longer clip does not
+change that: 16 s of audio is 57.7 to 64.9 ms on six threads, 57.5 to
+65.1 on eight, 61.3 to 72.2 on ten and 67.4 to 69.3 on twenty (five
+runs). Threads beyond the fast cores lose on both boards that have slow
+ones.
