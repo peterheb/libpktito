@@ -1,0 +1,79 @@
+#include "env.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Each variable takes a whole number from lo to hi, or the one word beside
+ * them. PKTITO_GPU is the one a user of somebody else's program may need:
+ * 0 keeps every model off the GPU whatever the program asks, for a machine
+ * whose driver fails. The rest pin what the library would have chosen, or
+ * show its working, for a test or a measurement.
+ *
+ * Not here, each refused where it is read by what reads it: PKTITO_KERNELS
+ * (backend/kernels.c, a backend's name), PKTITO_QNN_TARGET and
+ * PKTITO_QNN_LAYERS (npu/qnn.c, which need the chip and the model). */
+static const struct {
+    const char *name;
+    int lo, hi;
+    const char *word;
+    const char *takes;
+} k_env[] = {
+    { "PKTITO_GPU", 0, 0, NULL, "0, which keeps every model off the GPU" },
+    { "PKTITO_GPU_DEV", 0, 15, NULL, "a device's number as Vulkan lists them, 0 to 15" },
+    { "PKTITO_GPU_TIER", 1, 3, NULL, "a tier of gpu/CLIMB.md, 1 to 3" },
+    { "PKTITO_GPU_BATCH", 1, 4, NULL, "the chunks encoded together, 1 to 4" },
+    { "PKTITO_GPU_CHECK", 1, 1, NULL, "1" },
+    { "PKTITO_GPU_PROFILE", 1, 1, NULL, "1" },
+    { "PKTITO_ANE_INFLIGHT", 1, 4, NULL, "the predictions in flight, 1 to 4" },
+    { "PKTITO_ANE_LOG", 1, 1, NULL, "1" },
+    { "PKTITO_QNN_CHECK", 1, 1, NULL, "1" },
+    { "PKTITO_QNN_LOG", 1, 5, NULL, "a level of QNN's log, 1 (errors) to 5 (debug)" },
+    { "PKTITO_QNN_PROFILE", 1, 1, "optrace", "1 or optrace" },
+};
+#define N_ENV (sizeof k_env / sizeof k_env[0])
+
+/* A row's value: 1 with the number in *v (a word's is hi + 1), 0 where the
+ * variable is unset or empty, -1 where it holds something else */
+static int value(size_t i, int *v) {
+    const char *s = getenv(k_env[i].name);
+    if (!s || !*s)
+        return 0;
+    if (k_env[i].word && !strcmp(s, k_env[i].word)) {
+        *v = k_env[i].hi + 1;
+        return 1;
+    }
+    /* digits alone: strtol would take " 1", "+1" and "1x" */
+    long n = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9' || p - s > 6)
+            return -1;
+        n = n * 10 + (*p - '0');
+    }
+    if (n < k_env[i].lo || n > k_env[i].hi)
+        return -1;
+    *v = (int)n;
+    return 1;
+}
+
+int pk_env_int(const char *name, int unset) {
+    int v;
+    for (size_t i = 0; i < N_ENV; i++)
+        if (!strcmp(name, k_env[i].name))
+            return value(i, &v) == 1 ? v : unset;
+    return unset;
+}
+
+int pk_env_on(const char *name) { return pk_env_int(name, 0) >= 1; }
+
+int pk_env_problem(char *why, size_t whylen) {
+    int v;
+    for (size_t i = 0; i < N_ENV; i++) {
+        if (value(i, &v) >= 0)
+            continue;
+        if (why && whylen)
+            snprintf(why, whylen, "%s=%s: it takes %s", k_env[i].name, getenv(k_env[i].name), k_env[i].takes);
+        return -1;
+    }
+    return 0;
+}

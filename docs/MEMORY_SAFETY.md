@@ -133,7 +133,7 @@ the same change.
 
 A build with QNN=1 (Android or Windows on a Snapdragon) reads the
 encoder's graph compiled for the chip's NPU: the app downloads it for its
-chip, and the CLI takes it with `--npu FILE` or from `$PKTITO_QNN_CACHE`. The file is a 616-byte
+chip, and the CLI takes it with `--encoder FILE` or from `$PKTITO_QNN_CACHE`. The file is a 616-byte
 header, then QNN's binary of the context (npu/qnn.c's cache_head).
 read_cache measures the file and copies the header into a local struct.
 Before QNN sees a byte of the binary, check_head holds the header to these:

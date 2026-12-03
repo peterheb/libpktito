@@ -5,6 +5,8 @@
  * MB of it at Parakeet 0.6B's widths, most of it the encoder's activations.
  */
 #include "asr.h"
+#include "env.h"
+#include "gpu.h"
 #include "kernels.h"
 #include "mel.h"
 #include "os.h"
@@ -134,6 +136,7 @@ static pk_asr *transcriber(const pk_model *m, int threads) {
     a->wide = a->nth;
     a->fast = threads > 0 ? a->nth : pk_os_fast_cores();
     a->tune = a->fast > 0 && a->fast < a->nth ? PK_TUNE_AT : 0;
+    a->gpu_mode = PK_GPU_MODE_AUTO;
     return a;
 }
 
@@ -156,6 +159,80 @@ pk_asr *pk_asr_new(const pk_model *m, int threads) {
 int pk_asr_threads(const pk_asr *a) { return a->wide; }
 
 void pk_asr_set_fast_mode(pk_asr *a, int on) { a->qb64 = on != 0; }
+
+int pk_asr_ensure_gpu(pk_asr *a) {
+    if (!a || a->ane || a->qnn || a->gpu_mode == PK_GPU_MODE_OFF)
+        return 0;
+    if (!a->gpu_tried) {
+        a->gpu_tried = 1;
+        a->gpu = pk_gpu_asr_open(a->m, a->gpu_mode, &a->gpu_info);
+    }
+    return a->gpu != NULL;
+}
+
+void pk_asr_drop_gpu(pk_asr *a, const char *reason) {
+    if (!a) return;
+    if (a->gpu) {
+        pk_gpu_asr_info(a->gpu, &a->gpu_info);
+        pk_gpu_asr_free(a->gpu);
+        a->gpu = NULL;
+    }
+    a->gpu_tried = 1;
+    a->gpu_info.status = PK_GPU_REJECTED;
+    snprintf(a->gpu_info.reason, sizeof a->gpu_info.reason, "%s",
+             reason ? reason : "GPU encode failed");
+}
+
+int pk_asr_set_gpu(pk_asr *a, int mode) {
+    if (!a) return -1;
+    if (mode < 0 || mode > 2) return -1;
+    if (a->gpu_mode != mode) {
+        pk_gpu_asr_free(a->gpu);
+        a->gpu = NULL;
+        a->gpu_tried = 0;
+        memset(&a->gpu_info, 0, sizeof a->gpu_info);
+        a->gpu_mode = mode;
+    }
+    return 0;
+}
+
+int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
+    if (!a) {
+        if (out) pk_gpu_probe(out);
+        return 0;
+    }
+    if (a->ane || a->qnn) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_OFF;
+            snprintf(out->reason, sizeof out->reason, "using explicit NPU encoder");
+        }
+        return 0;
+    }
+    if (a->gpu_mode == PK_GPU_MODE_OFF) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_OFF;
+            snprintf(out->reason, sizeof out->reason, "off: the caller's mode");
+        }
+        return 0;
+    }
+    if (a->gpu)
+        return pk_gpu_asr_info(a->gpu, out);
+    if (a->gpu_tried) {
+        if (out) *out = a->gpu_info;
+        return 0;
+    }
+    if (out)
+        pk_gpu_probe(out);
+    return 0;
+}
+
+int pk_asr_gpu_open(pk_asr *a, pk_gpu_info *out) {
+    if (a)
+        pk_asr_ensure_gpu(a);
+    return pk_asr_gpu(a, out);
+}
 
 int pk_asr_use_ane(pk_asr *a, const char *path, char *err, size_t errlen) {
 #ifdef PK_ANE
@@ -233,7 +310,7 @@ int pk_asr_use_encoder(pk_asr *a, const char *path, char *err, size_t errlen) {
     if (ends_with(p, n, ".qnn")) {
         /* a graph that isn't there would have pk_asr_use_qnn compile one
          * from the whole model and write it there, 714 MB in a minute or
-         * two: what --qnn asks for, and not what naming a file does */
+         * two: what --npu asks for with no graph beside the model, and not what naming a file does */
         FILE *f = pk_os_fopen(p, "rb");
         if (!f)
             return refuse(err, errlen, "no such file");
@@ -275,6 +352,16 @@ void pk_asr_free(pk_asr *a) {
 #ifdef PK_QNN
     pk_qnn_free(a->qnn);
 #endif
+    pk_gpu_asr_free(a->gpu);
+    for (int k = 0; k < 4; k++) {
+        free(a->gpu_feat[k]);
+        free(a->gpu_x[0][k]);
+        free(a->gpu_x[1][k]);
+        free(a->gpu_fproj[k]);
+        free(a->gpu_aq[k]);
+        free(a->gpu_ad[k]);
+        pk_asr_free(a->gpu_dec[k]);
+    }
     free(a->tws);
     free(a->mem);
     free(a->dh);
@@ -524,6 +611,8 @@ static int lanes_ready(pk_asr *a, int k, size_t most, size_t longest) {
             for (int q = j + 1; q <= a->lanes; q++)
                 w = share(a->nth, j, q) > w ? share(a->nth, j, q) : w;
             a->lane[j] = transcriber(a->m, w);
+            if (a->lane[j])
+                pk_asr_set_gpu(a->lane[j], PK_GPU_MODE_OFF);
         }
         if (!a->lane[j] || reserve(a->lane[j], most) || reserve_pcm(a->lane[j], longest))
             return j;
@@ -549,6 +638,8 @@ static int run_lanes(pk_asr *a, const pk_audio *x, const chunk_list *l, int k, p
         pk_asr *q = j ? a->lane[j] : a;
         q->wide = share(a->nth, j, k);
         q->qb64 = a->qb64;                     /* the caller's mode, in every lane */
+        if (j)
+            pk_asr_set_gpu(q, PK_GPU_MODE_OFF); /* lanes are CPU-only */
         pk_pool_set_active(q->pool, q->wide);
     }
     a->tune = 0;
@@ -607,9 +698,7 @@ static int ane_chunks(pk_asr *a, const pk_audio *x, const chunk_list *l, size_t 
  * PKTITO_ANE_INFLIGHT (1 to 4, 1 the one-at-a-time path) is for measuring
  * a chip again. */
 static int ane_depth(void) {
-    const char *v = getenv("PKTITO_ANE_INFLIGHT");
-    const int d = v ? atoi(v) : 2;
-    return d < 1 ? 1 : d > 4 ? 4 : d;
+    return pk_env_int("PKTITO_ANE_INFLIGHT", 2);
 }
 #endif
 
@@ -656,6 +745,260 @@ static int run_chunks(pk_asr *a, const pk_audio *x, const chunk_list *l, size_t 
     return run_one(a, x, l, each, arg);
 }
 
+static int gpu_batch_max(const pk_asr *a) {
+    const int b = pk_env_int("PKTITO_GPU_BATCH", 0);
+    if (b)
+        return b;
+    pk_gpu_info gi;
+    pk_asr_gpu(a, &gi);
+    /* Compact unified iGPUs (e.g. Vega 8, Intel N97, Iris Xe) saturate their
+     * CUs/EUs and L2 cache at B=1; discrete GPUs and high-bandwidth unified
+     * chips (GB10, Strix Halo) gain strongly from B=2..4 batching. */
+    if (strstr(gi.driver, "(unified)") != NULL && gi.gpu_gmac < 4000.0)
+        return 1;
+    return PK_GPU_ASR_MAX_BATCH;
+}
+
+static pk_asr *gpu_dec_new(const pk_model *m) {
+    pk_asr *w = calloc(1, sizeof *w);
+    if (!w)
+        return NULL;
+    w->m = m;
+    const size_t P = m->pred_hidden, L = m->pred_layers, J = m->joint_hidden;
+    const size_t wide = P > J ? P : J;
+    w->dh = calloc(L * P, sizeof(float));
+    w->dc = calloc(L * P, sizeof(float));
+    w->gates = calloc(4 * P, sizeof(float));
+    w->gp = calloc(J, sizeof(float));
+    w->z = calloc(J, sizeof(float));
+    w->logit = calloc(m->n_out_pad, sizeof(float));
+    w->dact.q = calloc(wide, 1);
+    w->dact.d = calloc(wide, sizeof(float));
+    if (!w->dh || !w->dc || !w->gates || !w->gp || !w->z || !w->logit
+        || !w->dact.q || !w->dact.d) {
+        pk_asr_free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static long gpu_dec_one(pk_asr *w, const float *x, uint32_t Te,
+                        float *fproj, int8_t *aq, float *ad) {
+    if (!Te) {
+        w->ntoks = 0;
+        return 0;
+    }
+    const pk_model *m = w->m;
+    const uint32_t D = m->d_model;
+    pk_act act = { aq, ad, D, D, Te };
+    pk_k_quantize(&act, x, D);
+    pk_k_gemm_q8(fproj, m->joint_hidden, m->jenc.q, m->jenc.s, m->jenc_b, m->joint_hidden, &act, 0);
+    return pk_decode(w, Te, fproj, 0);
+}
+
+static uint32_t gpu_pick_batch(const pk_model *m, const pk_seg *c, size_t n, size_t at,
+                               int max_b, uint32_t *T0s) {
+    const uint32_t t0 = (uint32_t)pk_mel_frames(m, (size_t)(c[at].end - c[at].start));
+    T0s[0] = t0;
+    if (t0 == 0)
+        return 1;
+    uint32_t tmin = t0, tmax = t0, B = 1;
+    while ((int)B < max_b && at + B < n) {
+        const uint32_t tk = (uint32_t)pk_mel_frames(m, (size_t)(c[at + B].end - c[at + B].start));
+        if (tk == 0)
+            break;
+        const uint32_t nmin = tk < tmin ? tk : tmin;
+        const uint32_t nmax = tk > tmax ? tk : tmax;
+        if (nmin * 3u < nmax)       /* don't pad a short tail chunk into a 3x longer batch */
+            break;
+        T0s[B++] = tk;
+        tmin = nmin;
+        tmax = nmax;
+    }
+    return B;
+}
+
+static int gpu_mel_batch(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t at,
+                         uint32_t B, const uint32_t *T0s) {
+    const size_t M = a->m->n_mels;
+    if (B == 1 && T0s[0] == 0)
+        return 0;
+    for (uint32_t b = 0; b < B; b++) {
+        const size_t len = (size_t)(c[at + b].end - c[at + b].start);
+        if (len > a->pcm_cap || pk_audio_read(x, c[at + b].start, a->pcm, len))
+            return -1;
+        PROF(PK_P_MEL, pk_mel(a, a->pcm, len));
+        memcpy(a->gpu_feat[b], a->feat, (size_t)T0s[b] * M * sizeof(float));
+    }
+    return 0;
+}
+
+static int gpu_encode_fallback(pk_asr *a, uint32_t B, const uint32_t *T0s,
+                               float *const *dst_x, long *Tes) {
+    /* Permanently drop GPU on this transcriber once an encode fails so later
+     * batches stay on CPU and pk_asr_gpu() reflects the fallback cleanly. */
+    pk_asr_drop_gpu(a, "GPU encode failed");
+    const size_t M = a->m->n_mels, D = a->m->d_model;
+    for (uint32_t b = 0; b < B; b++) {
+        if (T0s[b] == 0) {
+            Tes[b] = 0;
+            continue;
+        }
+        memcpy(a->feat, a->gpu_feat[b], (size_t)T0s[b] * M * sizeof(float));
+        const uint32_t te = pk_encode(a, T0s[b]);
+        if (!te)
+            return -1;
+        memcpy(dst_x[b], a->x, (size_t)te * D * sizeof(float));
+        Tes[b] = (long)te;
+    }
+    return 0;
+}
+
+static int gpu_encode_try(pk_asr *a, uint32_t B, const uint32_t *T0s,
+                          float *const *dst_x, long *Tes) {
+    if (B == 1 && T0s[0] == 0) {
+        Tes[0] = 0;
+        return 0;
+    }
+    if (!a->gpu)
+        return -1;
+    const float *feats[PK_GPU_ASR_MAX_BATCH] = { 0 };
+    for (uint32_t b = 0; b < B; b++)
+        feats[b] = a->gpu_feat[b];
+    uint32_t T3s[PK_GPU_ASR_MAX_BATCH] = { 0 };
+    if (pk_gpu_asr_encode_batch(a->gpu, B, feats, T0s, dst_x, T3s) == 0) {
+        for (uint32_t b = 0; b < B; b++)
+            Tes[b] = (long)T3s[b];
+        return 0;
+    }
+    return -1;
+}
+
+typedef struct {
+    pk_asr         *a;
+    uint32_t        prev_B;
+    int             prev_slot;
+    const long     *prev_Tes;
+    long            nt[PK_GPU_ASR_MAX_BATCH];
+    int             has_next;
+    uint32_t        next_B;
+    int             next_slot;
+    const uint32_t *next_T0s;
+    long            next_Tes[PK_GPU_ASR_MAX_BATCH];
+    int             gpu_fail;
+} gpu_step_ctx;
+
+static void gpu_step_item(void *arg, int item, int th) {
+    (void)th;
+    gpu_step_ctx *st = arg;
+    pk_asr *a = st->a;
+    if (st->has_next && item == 0) {
+        if (gpu_encode_try(a, st->next_B, st->next_T0s, a->gpu_x[st->next_slot], st->next_Tes) != 0)
+            st->gpu_fail = 1;
+        return;
+    }
+    const uint32_t b = (uint32_t)(st->has_next ? item - 1 : item);
+    st->nt[b] = gpu_dec_one(a->gpu_dec[b], a->gpu_x[st->prev_slot][b], (uint32_t)st->prev_Tes[b],
+                            a->gpu_fproj[b], a->gpu_aq[b], a->gpu_ad[b]);
+}
+
+/* Batched GPU encoder over a known list of chunks: up to max_b chunks of
+ * compatible length share one GPU submit (amortizing weight reads, relative
+ * position projections, and pipeline barriers across the batch) while ALL B
+ * chunks of the previous batch project & decode in parallel across CPU cores
+ * behind the next GPU batch. */
+static int gpu_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, size_t most,
+                      int max_b, pk_each_fn each, void *arg) {
+    const pk_model *m = a->m;
+    const size_t M = m->n_mels, D = m->d_model, J = m->joint_hidden;
+    if (a->gpu_cap < most) {
+        for (int k = 0; k < PK_GPU_ASR_MAX_BATCH; k++) {
+            free(a->gpu_feat[k]);
+            free(a->gpu_x[0][k]);
+            free(a->gpu_x[1][k]);
+            free(a->gpu_fproj[k]);
+            free(a->gpu_aq[k]);
+            free(a->gpu_ad[k]);
+            a->gpu_feat[k] = a->gpu_x[0][k] = a->gpu_x[1][k] = a->gpu_fproj[k] = a->gpu_ad[k] = NULL;
+            a->gpu_aq[k] = NULL;
+        }
+        a->gpu_cap = most;
+    }
+    const size_t Tc = pk_enc_frames((uint32_t)a->gpu_cap);
+    for (int k = 0; k < max_b; k++) {
+        if (!a->gpu_feat[k])  a->gpu_feat[k]  = malloc(a->gpu_cap * M * sizeof(float));
+        if (!a->gpu_x[0][k])  a->gpu_x[0][k]  = malloc(Tc * D * sizeof(float));
+        if (!a->gpu_x[1][k])  a->gpu_x[1][k]  = malloc(Tc * D * sizeof(float));
+        if (!a->gpu_fproj[k]) a->gpu_fproj[k] = malloc(Tc * J * sizeof(float));
+        if (!a->gpu_aq[k])    a->gpu_aq[k]    = malloc(Tc * D);
+        if (!a->gpu_ad[k])    a->gpu_ad[k]    = malloc(Tc * (D / 32u + 1u) * sizeof(float));
+        if (!a->gpu_dec[k])   a->gpu_dec[k]   = gpu_dec_new(m);
+        if (!a->gpu_feat[k] || !a->gpu_x[0][k] || !a->gpu_x[1][k] || !a->gpu_fproj[k]
+            || !a->gpu_aq[k] || !a->gpu_ad[k] || !a->gpu_dec[k])
+            return -1;
+    }
+
+    pk_os_throttle was = pk_os_unthrottle();
+    uint32_t T0s[PK_GPU_ASR_MAX_BATCH], next_T0s[PK_GPU_ASR_MAX_BATCH];
+    long Tes[PK_GPU_ASR_MAX_BATCH];
+    int slot = 0;
+
+    uint32_t B = gpu_pick_batch(m, c, n, 0, max_b, T0s);
+    int rc = gpu_mel_batch(a, x, c, 0, B, T0s);
+    if (rc == 0 && gpu_encode_try(a, B, T0s, a->gpu_x[slot], Tes) != 0)
+        rc = gpu_encode_fallback(a, B, T0s, a->gpu_x[slot], Tes);
+
+    size_t cur = 0;
+    while (cur < n && rc == 0) {
+        const size_t at_next = cur + B;
+        if (at_next < n) {
+            const uint32_t next_B = gpu_pick_batch(m, c, n, at_next, max_b, next_T0s);
+            const int mrc = gpu_mel_batch(a, x, c, at_next, next_B, next_T0s);
+            gpu_step_ctx st = {
+                .a = a,
+                .prev_B = B, .prev_slot = slot, .prev_Tes = Tes,
+                .has_next = mrc == 0, .next_B = next_B, .next_slot = 1 - slot,
+                .next_T0s = next_T0s, .gpu_fail = 0
+            };
+            PROF(PK_P_DEC, pk_pool_run(a->pool, gpu_step_item, &st, (int)B + (mrc == 0 ? 1 : 0)));
+            int brc = mrc;
+            if (brc == 0 && st.gpu_fail)
+                brc = gpu_encode_fallback(a, next_B, next_T0s, a->gpu_x[1 - slot], st.next_Tes);
+            for (uint32_t b = 0; b < B && rc == 0; b++)
+                rc = st.nt[b] < 0 ? -1 : each(arg, cur + b, a->gpu_dec[b]->toks, st.nt[b], a->fproj[0]);
+            if (rc == 0 && brc != 0)
+                rc = -1;
+            cur = at_next;
+            B = next_B;
+            memcpy(Tes, st.next_Tes, B * sizeof *Tes);
+            slot = 1 - slot;
+        } else if (B == 1u) {
+            long nt = 0;
+            if (Tes[0] > 0) {
+                memcpy(a->x, a->gpu_x[slot][0], (size_t)Tes[0] * D * sizeof(float));
+                PROF(PK_P_DEC, pk_joint_frames(a, (uint32_t)Tes[0], a->fproj[0]));
+                PROF(PK_P_DEC, nt = pk_decode(a, (uint32_t)Tes[0], a->fproj[0], 1));
+            } else {
+                a->ntoks = 0;
+            }
+            rc = nt < 0 ? -1 : each(arg, cur, a->toks, nt, a->fproj[0]);
+            cur += B;
+        } else {
+            gpu_step_ctx st = {
+                .a = a,
+                .prev_B = B, .prev_slot = slot, .prev_Tes = Tes,
+                .has_next = 0
+            };
+            PROF(PK_P_DEC, pk_pool_run(a->pool, gpu_step_item, &st, (int)B));
+            for (uint32_t b = 0; b < B && rc == 0; b++)
+                rc = st.nt[b] < 0 ? -1 : each(arg, cur + b, a->gpu_dec[b]->toks, st.nt[b], a->fproj[0]);
+            cur += B;
+        }
+    }
+    pk_os_rethrottle(was);
+    return rc;
+}
+
 int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
                        pk_each_fn each, void *arg) {
     size_t most = 0, longest = 0;   /* feature frames, and samples */
@@ -673,9 +1016,15 @@ int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
     if (a->ane && n > 1 && ane_depth() > 1)
         return ane_chunks(a, x, &l, most, ane_depth(), each, arg);
 #endif
-    /* one lane with the Neural Engine or the NPU: a lane's transcriber has
-     * the CPU's encoder, so a chunk's bits would be the lane's it fell to */
-    return run_chunks(a, x, &l, most, longest, a->ane || a->qnn ? 1 : lanes_for(a, c, n), each, arg);
+    const int has_gpu = !a->ane && !a->qnn && pk_asr_ensure_gpu(a);
+    const int gbatch = has_gpu ? gpu_batch_max(a) : 1;
+    if (has_gpu && n > 1 && gbatch > 1 && !pk_env_on("PKTITO_GPU_CHECK"))
+        return gpu_chunks(a, x, c, n, most, gbatch, each, arg);
+    /* one lane with the Neural Engine, NPU, or GPU: a lane's transcriber
+     * has the CPU's encoder, and GPU runs best with one encoder stream
+     * overlapped with the background CPU decoder in run_one */
+    const int has_accel = a->ane || a->qnn || has_gpu;
+    return run_chunks(a, x, &l, most, longest, has_accel ? 1 : lanes_for(a, c, n), each, arg);
 }
 
 /* Every lane the transcriber has, where the chunks are not there to count
@@ -694,7 +1043,8 @@ int pk_run_source_with(pk_asr *a, const pk_audio *x, const pk_chunk_src *src, si
     if (a->ane && ane_depth() > 1)
         return ane_chunks(a, x, &l, most, ane_depth(), each, arg);
 #endif
-    return run_chunks(a, x, &l, most, longest, a->ane || a->qnn ? 1 : a->lanes, each, arg);
+    const int has_accel = a->ane || a->qnn || pk_asr_ensure_gpu(a);
+    return run_chunks(a, x, &l, most, longest, has_accel ? 1 : a->lanes, each, arg);
 }
 
 #ifdef PK_ANE

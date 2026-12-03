@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "ane.h"
+#include "env.h"
 #include "model.h"
 
 #define PK_ANE_MAX_LENS 16
@@ -50,11 +51,11 @@ struct pk_ane {
     pthread_mutex_t load;            /* a length's first load, once, whichever slot asks */
 };
 
-/* PK_ANE_TRACE=1: each step of opening and loading on stderr, with the
+/* PKTITO_ANE_LOG=1: each step of opening and loading on stderr, with the
  * seconds since the first, for a device where one of them hangs */
 static void trace(const char *fmt, ...) {
     static double t0;
-    if (!getenv("PK_ANE_TRACE"))
+    if (!pk_env_on("PKTITO_ANE_LOG"))
         return;
     const double now = CFAbsoluteTimeGetCurrent();
     if (t0 == 0)

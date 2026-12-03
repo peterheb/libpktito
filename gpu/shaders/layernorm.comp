@@ -1,0 +1,253 @@
+#version 450
+
+/* LayerNorm with fused output conversion (register-cached, 1 KB LDS only!):
+ *   mode 0: FP32 output (safe for in-place OutF == X)
+ *   mode 1: fused LayerNorm + PK_Q8 qb=32 quantize (OutU packed int8x4, OutD float scales)
+ *   mode 2: fused LayerNorm + FP16 cast (OutU packed half2 via packHalf2x16)
+ *
+ * Each thread owns 4 contiguous floats (e = tid*4..tid*4+3) in registers for D <= 1024
+ * (1 KB total LDS -> max GPU occupancy; loops cleanly for D > 1024).
+ * Dispatch: (T, 1, 1).
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufX      { float X[];      };
+layout(set = 0, binding = 1) readonly  buffer BufParams { float Params[]; };
+layout(set = 0, binding = 2)           buffer BufOutF   { float OutF[];   };
+layout(set = 0, binding = 3)           buffer BufOutU   { uint  OutU[];   };
+layout(set = 0, binding = 4)           buffer BufOutD   { float OutD[];   };
+
+layout(push_constant) uniform PC {
+    uint  T;
+    uint  D;
+    uint  w_off;
+    uint  b_off;
+    uint  mode;
+    float eps;
+};
+
+shared float s_red[256];
+
+float exact_div127(float amax) {
+    uint u   = floatBitsToUint(amax);
+    uint exp = (u >> 23u) & 0xFFu;
+    if (exp <= 7u) return amax / 127.0;
+    uint sig = (u & 0x7FFFFFu) | 0x800000u;
+    uint num = sig << 7u;
+    uint q   = num / 127u;
+    uint rem = num - q * 127u;
+    uint out_exp;
+    bool rup;
+    if (q >= 0x1000000u) {
+        uint rem2 = rem + (q & 1u) * 127u;
+        q >>= 1u;
+        out_exp = exp - 6u;
+        rup = (rem2 > 127u) || (rem2 == 127u && (q & 1u) != 0u);
+    } else {
+        out_exp = exp - 7u;
+        rup = (rem >= 64u);
+    }
+    if (rup) {
+        q += 1u;
+        if (q == 0x1000000u) { q = 0x800000u; out_exp += 1u; }
+    }
+    return uintBitsToFloat((out_exp << 23u) | (q & 0x7FFFFFu));
+}
+
+void main() {
+    uint t   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (t >= T) return;
+
+    uint base = t * D;
+
+    /* Fast register-only path for D <= 1024 (Parakeet D=1024, Diar D=512, tiny D=64) */
+    if (D <= 1024u) {
+        uint e = tid * 4u;
+        float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+        if (e < D) {
+            v0 = X[base + e + 0u];
+            v1 = X[base + e + 1u];
+            v2 = X[base + e + 2u];
+            v3 = X[base + e + 3u];
+        }
+        s_red[tid] = (v0 + v1) + (v2 + v3);
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        float mean = s_red[0] / float(D);
+        barrier();
+
+        float vsum = 0.0;
+        if (e < D) {
+            v0 -= mean; v1 -= mean; v2 -= mean; v3 -= mean;
+            vsum = (v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3);
+        }
+        s_red[tid] = vsum;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        precise float inv_std = 1.0 / sqrt(s_red[0] / float(D) + eps);
+        barrier();
+
+        if (e < D) {
+            v0 = v0 * inv_std * Params[w_off + e + 0u] + Params[b_off + e + 0u];
+            v1 = v1 * inv_std * Params[w_off + e + 1u] + Params[b_off + e + 1u];
+            v2 = v2 * inv_std * Params[w_off + e + 2u] + Params[b_off + e + 2u];
+            v3 = v3 * inv_std * Params[w_off + e + 3u] + Params[b_off + e + 3u];
+        }
+
+        if (mode == 0u) {
+            if (e < D) {
+                OutF[base + e + 0u] = v0;
+                OutF[base + e + 1u] = v1;
+                OutF[base + e + 2u] = v2;
+                OutF[base + e + 3u] = v3;
+            }
+            return;
+        }
+        if (mode == 2u) {
+            if (e < D) {
+                uint ob = t * (D >> 1u) + tid * 2u;
+                OutU[ob + 0u] = packHalf2x16(vec2(v0, v1));
+                OutU[ob + 1u] = packHalf2x16(vec2(v2, v3));
+            }
+            return;
+        }
+
+        /* mode == 1u: PK_Q8 qb=32 — 8 consecutive threads already hold 1 exact 32-elem block! */
+        float m4 = 0.0;
+        if (e < D) {
+            if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
+                || isinf(v0) || isinf(v1) || isinf(v2) || isinf(v3))
+                m4 = -1.0;
+            else
+                m4 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        }
+        s_red[tid] = m4;
+        barrier();
+
+        if (e >= D) return;
+        uint blk  = tid >> 3u;
+        uint lane = tid & 7u;
+        uint g0   = tid & ~7u;
+        uint nb   = D >> 5u;
+        uint D4   = D >> 2u;
+        float amax = 0.0;
+        bool bad = false;
+        for (uint k = 0u; k < 8u; k++) {
+            float mk = s_red[g0 + k];
+            if (mk < 0.0) bad = true;
+            else amax = max(amax, mk);
+        }
+        float min_amax = uintBitsToFloat(0x03000000u);
+        if (bad || amax < min_amax) {
+            if (lane == 0u) OutD[t * nb + blk] = 0.0;
+            OutU[t * D4 + tid] = 0u;
+        } else {
+            if (lane == 0u) OutD[t * nb + blk] = exact_div127(amax);
+            precise float id = 127.0 / amax;
+            int q0 = clamp(int(roundEven(v0 * id)), -127, 127);
+            int q1 = clamp(int(roundEven(v1 * id)), -127, 127);
+            int q2 = clamp(int(roundEven(v2 * id)), -127, 127);
+            int q3 = clamp(int(roundEven(v3 * id)), -127, 127);
+            OutU[t * D4 + tid] =
+                (uint(q0) & 0xFFu)
+                | ((uint(q1) & 0xFFu) << 8u)
+                | ((uint(q2) & 0xFFu) << 16u)
+                | ((uint(q3) & 0xFFu) << 24u);
+        }
+        return;
+    }
+
+    /* General fallback for D > 1024 */
+    float sum = 0.0;
+    for (uint i = tid; i < D; i += 256u) sum += X[base + i];
+    s_red[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    float mean = s_red[0] / float(D);
+    barrier();
+
+    float vsum = 0.0;
+    for (uint i = tid; i < D; i += 256u) {
+        float c = X[base + i] - mean;
+        vsum += c * c;
+    }
+    s_red[tid] = vsum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    precise float inv_std = 1.0 / sqrt(s_red[0] / float(D) + eps);
+    barrier();
+
+    for (uint off = 0u; off < D; off += 1024u) {
+        uint e = off + tid * 4u;
+        float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+        if (e < D) {
+            v0 = (X[base + e + 0u] - mean) * inv_std * Params[w_off + e + 0u] + Params[b_off + e + 0u];
+            v1 = (X[base + e + 1u] - mean) * inv_std * Params[w_off + e + 1u] + Params[b_off + e + 1u];
+            v2 = (X[base + e + 2u] - mean) * inv_std * Params[w_off + e + 2u] + Params[b_off + e + 2u];
+            v3 = (X[base + e + 3u] - mean) * inv_std * Params[w_off + e + 3u] + Params[b_off + e + 3u];
+        }
+        if (mode == 0u) {
+            barrier();
+            if (e < D) {
+                OutF[base + e + 0u] = v0; OutF[base + e + 1u] = v1;
+                OutF[base + e + 2u] = v2; OutF[base + e + 3u] = v3;
+            }
+        } else if (mode == 2u) {
+            if (e < D) {
+                uint ob = t * (D >> 1u) + (e >> 1u);
+                OutU[ob + 0u] = packHalf2x16(vec2(v0, v1));
+                OutU[ob + 1u] = packHalf2x16(vec2(v2, v3));
+            }
+        } else {
+            float m4 = 0.0;
+            if (e < D) {
+                if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
+                    || isinf(v0) || isinf(v1) || isinf(v2) || isinf(v3))
+                    m4 = -1.0;
+                else
+                    m4 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+            }
+            s_red[tid] = m4;
+            barrier();
+            if (e < D) {
+                uint blk = e >> 5u, lane = tid & 7u, g0 = tid & ~7u, nb = D >> 5u, D4 = D >> 2u;
+                float amax = 0.0;
+                bool bad = false;
+                for (uint k = 0u; k < 8u; k++) {
+                    float mk = s_red[g0 + k];
+                    if (mk < 0.0) bad = true;
+                    else amax = max(amax, mk);
+                }
+                float min_amax = uintBitsToFloat(0x03000000u);
+                if (bad || amax < min_amax) {
+                    if (lane == 0u) OutD[t * nb + blk] = 0.0;
+                    OutU[t * D4 + (e >> 2u)] = 0u;
+                } else {
+                    if (lane == 0u) OutD[t * nb + blk] = exact_div127(amax);
+                    precise float id = 127.0 / amax;
+                    int q0 = clamp(int(roundEven(v0 * id)), -127, 127);
+                    int q1 = clamp(int(roundEven(v1 * id)), -127, 127);
+                    int q2 = clamp(int(roundEven(v2 * id)), -127, 127);
+                    int q3 = clamp(int(roundEven(v3 * id)), -127, 127);
+                    OutU[t * D4 + (e >> 2u)] =
+                        (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u)
+                        | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
+                }
+            }
+            barrier();
+        }
+    }
+}

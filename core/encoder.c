@@ -31,20 +31,22 @@
  * is the same bits on any number of threads.
  */
 #include "asr.h"
+#include "env.h"
+#include "gpu.h"
 #include "kernels.h"
 #include "passes.h"
 #include "os.h"
 #include "vmath.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef PK_ANE
 #include "ane.h"
 #endif
 #ifdef PK_QNN
 #include "qnn.h"
-#include <stdio.h>
-#include <stdlib.h>
 #endif
 
 /* The encoder's activation blocks for an input of n: 32 (README, "Why
@@ -449,7 +451,7 @@ uint32_t pk_encode(pk_asr *a, uint32_t T0) {
     float *npu = NULL;
     if (a->qnn && T0 <= pk_qnn_frames(a->qnn)) {
         const uint32_t Te = pk_qnn_encode(a->qnn, a->feat, T0, a->x);
-        if (Te && (m->encoder_coreml || !getenv("PKTITO_QNN_CHECK")))
+        if (Te && (m->encoder_coreml || !pk_env_on("PKTITO_QNN_CHECK")))
             return Te;
         if (Te && (npu = malloc((size_t)Te * D * sizeof *npu)))
             memcpy(npu, a->x, (size_t)Te * D * sizeof *npu);
@@ -459,6 +461,16 @@ uint32_t pk_encode(pk_asr *a, uint32_t T0) {
      * -1) */
     if (m->encoder_coreml)
         return 0;
+    float *gpu_x = NULL;
+    if (pk_asr_ensure_gpu(a)) {
+        const uint32_t Te = pk_gpu_asr_encode(a->gpu, a->feat, T0, a->x);
+        if (Te && !pk_env_on("PKTITO_GPU_CHECK"))
+            return Te;
+        if (!Te)
+            pk_asr_drop_gpu(a, "GPU encode failed");
+        if (Te && (gpu_x = malloc((size_t)Te * D * sizeof *gpu_x)))
+            memcpy(gpu_x, a->x, (size_t)Te * D * sizeof *gpu_x);
+    }
     sub_job sj = { a, T0, T1, T2, T3 };
     PROF(PK_P_SUB, pk_par(a, sub_item, &sj, (int)((T3 + PK_SUB_BLOCK - 1) / PK_SUB_BLOCK));
                    pk_quantize(a, &a->act, a->s5, (size_t)F3 * C, T3, F3 * C, qb(a, F3 * C));
@@ -502,5 +514,28 @@ uint32_t pk_encode(pk_asr *a, uint32_t T0) {
         free(npu);
     }
 #endif
+    if (gpu_x) {
+        double worst = 1, sum = 0, maxd = 0;
+        size_t bad = 0;
+        for (uint32_t t = 0; t < T3; t++) {
+            double xy = 0, xx = 0, yy = 0;
+            for (uint32_t d = 0; d < D; d++) {
+                const double u = gpu_x[(size_t)t * D + d], v = a->x[(size_t)t * D + d];
+                if (!isfinite(u))
+                    bad++;
+                xy += u * v, xx += u * u, yy += v * v;
+                if (fabs(u - v) > maxd)
+                    maxd = fabs(u - v);
+            }
+            const double cs = xy / sqrt(xx * yy + 1e-30);
+            sum += cs;
+            if (cs < worst)
+                worst = cs;
+        }
+        fprintf(stderr, "vk check: %u frames, cosine to the CPU's mean %.6f, worst %.6f, max |diff| %.4g,"
+                " %zu not finite\n", T3, sum / T3, worst, maxd, bad);
+        memcpy(a->x, gpu_x, (size_t)T3 * D * sizeof *gpu_x);
+        free(gpu_x);
+    }
     return T3;
 }

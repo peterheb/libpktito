@@ -1,0 +1,236 @@
+#version 450
+
+/* Parakeet Transformer-XL relative self-attention (BQ=32 x BK=32 FlashAttention).
+ *
+ * 16x16 = 256 threads; zero dynamically-indexed arrays (all accumulators in
+ * explicit vec4 registers so compilers never spill to local memory).
+ * ~15.5 KB LDS -> high occupancy across RTX 5090, GB10, Strix Halo, Vega 8,
+ * and Intel GPUs. Dispatch: (H, (T + 31) / 32, 1).
+ */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufQ      { float Q[];      };
+layout(set = 0, binding = 1) readonly  buffer BufK      { float K[];      };
+layout(set = 0, binding = 2) readonly  buffer BufV      { float V[];      };
+layout(set = 0, binding = 3) readonly  buffer BufP      { float P[];      };
+layout(set = 0, binding = 4) readonly  buffer BufParams { float Params[]; };
+layout(set = 0, binding = 5) writeonly buffer BufOut    { float Out[];    };
+
+layout(push_constant) uniform PC {
+    uint  T_stride; /* frames per batch slot; P has 2*T_stride - 1 rows shared across all slots */
+    uint  D;
+    uint  H;
+    uint  dk;
+    uint  bu_off;
+    uint  bv_off;
+    float scale;
+    uint  T0, T1, T2, T3; /* actual frame counts for batch slots 0..3 */
+};
+
+shared float sQ[32][17];
+shared float sTile[16][129]; /* P[16][63], K[16][32], or row-major V[16][128] */
+shared float sS[32][33];
+shared float sBu[128];
+shared float sBv[128];
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x; /* 0..15 */
+    uint ly  = gl_LocalInvocationID.y; /* 0..15 */
+    uint tid = ly * 16u + lx;          /* 0..255 */
+    uint h   = gl_WorkGroupID.x;
+    uint i0  = gl_WorkGroupID.y * 32u;
+    uint bi  = gl_WorkGroupID.z;
+    uint T   = (bi == 0u) ? T0 : (bi == 1u) ? T1 : (bi == 2u) ? T2 : T3;
+    uint base_t = bi * T_stride;
+    uint nd  = dk >> 4u;
+    uint ho  = h * dk;
+
+    /* Workgroup-uniform early zero-fill for padding query tiles past slot's real T */
+    if (i0 >= T) {
+        if (i0 + ly < T_stride) {
+            uint oo = (base_t + i0 + ly) * D + ho;
+            for (uint u = 0u; u < nd; u++) Out[oo + lx + u * 16u] = 0.0;
+        }
+        if (i0 + ly + 16u < T_stride) {
+            uint oo = (base_t + i0 + ly + 16u) * D + ho;
+            for (uint u = 0u; u < nd; u++) Out[oo + lx + u * 16u] = 0.0;
+        }
+        return;
+    }
+
+    if (tid < dk) {
+        sBu[tid] = Params[bu_off + ho + tid];
+        sBv[tid] = Params[bv_off + ho + tid];
+    }
+    barrier();
+
+    float m_run0 = -3.402823466e38, l_run0 = 0.0;
+    float m_run1 = -3.402823466e38, l_run1 = 0.0;
+    vec4 o0a = vec4(0.0), o0b = vec4(0.0);
+    vec4 o1a = vec4(0.0), o1b = vec4(0.0);
+
+    int  p_max = int(2u * T_stride) - 2;
+    uint pr0   = 31u - ly + lx; /* [16..46] -> +16 in [32..62] */
+    uint pr1   = 15u - ly + lx; /* [0..30]  -> +16 in [16..46] */
+    uint qi0   = base_t + min(i0 + ly,       T - 1u);
+    uint qi1   = base_t + min(i0 + ly + 16u, T - 1u);
+
+    for (uint j0 = 0u; j0 < T; j0 += 32u) {
+        uint nk = min(32u, T - j0);
+
+        float s00 = 0.0, s01 = 0.0;
+        float s10 = 0.0, s11 = 0.0;
+
+        int p_base = int(T_stride) - 1 - int(i0 + 31u) + int(j0);
+
+        for (uint kd = 0u; kd < dk; kd += 16u) {
+            /* Load Q[i0..i0+31][kd..kd+15] + P[p_base..p_base+62][kd..kd+15] */
+            sQ[ly      ][lx] = Q[qi0 * D + ho + kd + lx];
+            sQ[ly + 16u][lx] = Q[qi1 * D + ho + kd + lx];
+            for (uint r = ly; r < 63u; r += 16u) {
+                uint pr = uint(clamp(p_base + int(r), 0, p_max));
+                sTile[lx][r] = P[pr * D + ho + kd + lx];
+            }
+            barrier();
+
+            for (uint d = 0u; d < 16u; d++) {
+                float bv = sBv[kd + d];
+                float q0 = sQ[ly      ][d] + bv;
+                float q1 = sQ[ly + 16u][d] + bv;
+                s00 = fma(q0, sTile[d][pr0],       s00);
+                s01 = fma(q0, sTile[d][pr0 + 16u], s01);
+                s10 = fma(q1, sTile[d][pr1],       s10);
+                s11 = fma(q1, sTile[d][pr1 + 16u], s11);
+            }
+            barrier();
+
+            /* Load K[j0..j0+31][kd..kd+15] transposed into sTile[0..15][0..31] */
+            uint jj0 = base_t + min(j0 + ly,       T - 1u);
+            uint jj1 = base_t + min(j0 + ly + 16u, T - 1u);
+            sTile[lx][ly      ] = K[jj0 * D + ho + kd + lx];
+            sTile[lx][ly + 16u] = K[jj1 * D + ho + kd + lx];
+            barrier();
+
+            for (uint d = 0u; d < 16u; d++) {
+                float bu = sBu[kd + d];
+                float q0 = sQ[ly      ][d] + bu;
+                float q1 = sQ[ly + 16u][d] + bu;
+                float k0 = sTile[d][lx      ];
+                float k1 = sTile[d][lx + 16u];
+                s00 = fma(q0, k0, s00); s01 = fma(q0, k1, s01);
+                s10 = fma(q1, k0, s10); s11 = fma(q1, k1, s11);
+            }
+            barrier();
+        }
+
+        bool v0 = (lx < nk), v1 = (lx + 16u < nk);
+        s00 = v0 ? s00 * scale : -3.402823466e38;
+        s01 = v1 ? s01 * scale : -3.402823466e38;
+        s10 = v0 ? s10 * scale : -3.402823466e38;
+        s11 = v1 ? s11 * scale : -3.402823466e38;
+
+        sS[ly      ][lx      ] = s00; sS[ly      ][lx + 16u] = s01;
+        sS[ly + 16u][lx      ] = s10; sS[ly + 16u][lx + 16u] = s11;
+        barrier();
+
+        float mt0 = -3.402823466e38, mt1 = -3.402823466e38;
+        for (uint k = 0u; k < nk; k++) {
+            mt0 = max(mt0, sS[ly      ][k]);
+            mt1 = max(mt1, sS[ly + 16u][k]);
+        }
+        float mn0 = max(m_run0, mt0);
+        float mn1 = max(m_run1, mt1);
+        float a0 = (j0 > 0u) ? exp(m_run0 - mn0) : 0.0;
+        float a1 = (j0 > 0u) ? exp(m_run1 - mn1) : 0.0;
+
+        float p00 = v0 ? exp(s00 - mn0) : 0.0;
+        float p01 = v1 ? exp(s01 - mn0) : 0.0;
+        float p10 = v0 ? exp(s10 - mn1) : 0.0;
+        float p11 = v1 ? exp(s11 - mn1) : 0.0;
+        barrier();
+
+        sS[ly      ][lx      ] = p00; sS[ly      ][lx + 16u] = p01;
+        sS[ly + 16u][lx      ] = p10; sS[ly + 16u][lx + 16u] = p11;
+        barrier();
+
+        float lt0 = 0.0, lt1 = 0.0;
+        for (uint k = 0u; k < nk; k++) {
+            lt0 += sS[ly      ][k];
+            lt1 += sS[ly + 16u][k];
+        }
+        o0a *= a0; o0b *= a0;
+        o1a *= a1; o1b *= a1;
+        l_run0 = l_run0 * a0 + lt0; m_run0 = mn0;
+        l_run1 = l_run1 * a1 + lt1; m_run1 = mn1;
+
+        /* Prob * V in 16-key chunks with zero dynamic array indexing */
+        for (uint kc = 0u; kc < nk; kc += 16u) {
+            uint nkc = min(16u, nk - kc);
+            uint jv  = base_t + min(j0 + kc + ly, T - 1u);
+            for (uint u = 0u; u < nd; u++) {
+                uint d = lx + u * 16u;
+                sTile[ly][d] = V[jv * D + ho + d];
+            }
+            barrier();
+
+            if (dk == 128u) {
+                for (uint k = 0u; k < nkc; k++) {
+                    float w0 = sS[ly      ][kc + k];
+                    float w1 = sS[ly + 16u][kc + k];
+                    vec4 va = vec4(sTile[k][lx +  0u], sTile[k][lx + 16u],
+                                   sTile[k][lx + 32u], sTile[k][lx + 48u]);
+                    vec4 vb = vec4(sTile[k][lx + 64u], sTile[k][lx + 80u],
+                                   sTile[k][lx + 96u], sTile[k][lx + 112u]);
+                    o0a = fma(vec4(w0), va, o0a); o0b = fma(vec4(w0), vb, o0b);
+                    o1a = fma(vec4(w1), va, o1a); o1b = fma(vec4(w1), vb, o1b);
+                }
+            } else {
+                for (uint k = 0u; k < nkc; k++) {
+                    float w0 = sS[ly      ][kc + k];
+                    float w1 = sS[ly + 16u][kc + k];
+                    float v_0 = sTile[k][lx];
+                    o0a.x = fma(w0, v_0, o0a.x); o1a.x = fma(w1, v_0, o1a.x);
+                    if (nd > 1u) { float v_1 = sTile[k][lx + 16u]; o0a.y = fma(w0, v_1, o0a.y); o1a.y = fma(w1, v_1, o1a.y); }
+                    if (nd > 2u) { float v_2 = sTile[k][lx + 32u]; o0a.z = fma(w0, v_2, o0a.z); o1a.z = fma(w1, v_2, o1a.z); }
+                    if (nd > 3u) { float v_3 = sTile[k][lx + 48u]; o0a.w = fma(w0, v_3, o0a.w); o1a.w = fma(w1, v_3, o1a.w); }
+                    if (nd > 4u) { float v_4 = sTile[k][lx + 64u]; o0b.x = fma(w0, v_4, o0b.x); o1b.x = fma(w1, v_4, o1b.x); }
+                    if (nd > 5u) { float v_5 = sTile[k][lx + 80u]; o0b.y = fma(w0, v_5, o0b.y); o1b.y = fma(w1, v_5, o1b.y); }
+                    if (nd > 6u) { float v_6 = sTile[k][lx + 96u]; o0b.z = fma(w0, v_6, o0b.z); o1b.z = fma(w1, v_6, o1b.z); }
+                    if (nd > 7u) { float v_7 = sTile[k][lx + 112u]; o0b.w = fma(w0, v_7, o0b.w); o1b.w = fma(w1, v_7, o1b.w); }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (i0 + ly < T) {
+        float inv0 = 1.0 / l_run0;
+        uint oo = (base_t + i0 + ly) * D + ho;
+        Out[oo + lx] = o0a.x * inv0;
+        if (nd > 1u) Out[oo + lx +  16u] = o0a.y * inv0;
+        if (nd > 2u) Out[oo + lx +  32u] = o0a.z * inv0;
+        if (nd > 3u) Out[oo + lx +  48u] = o0a.w * inv0;
+        if (nd > 4u) Out[oo + lx +  64u] = o0b.x * inv0;
+        if (nd > 5u) Out[oo + lx +  80u] = o0b.y * inv0;
+        if (nd > 6u) Out[oo + lx +  96u] = o0b.z * inv0;
+        if (nd > 7u) Out[oo + lx + 112u] = o0b.w * inv0;
+    } else if (i0 + ly < T_stride) {
+        uint oo = (base_t + i0 + ly) * D + ho;
+        for (uint u = 0u; u < nd; u++) Out[oo + lx + u * 16u] = 0.0;
+    }
+    if (i0 + ly + 16u < T) {
+        float inv1 = 1.0 / l_run1;
+        uint oo = (base_t + i0 + ly + 16u) * D + ho;
+        Out[oo + lx] = o1a.x * inv1;
+        if (nd > 1u) Out[oo + lx +  16u] = o1a.y * inv1;
+        if (nd > 2u) Out[oo + lx +  32u] = o1a.z * inv1;
+        if (nd > 3u) Out[oo + lx +  48u] = o1a.w * inv1;
+        if (nd > 4u) Out[oo + lx +  64u] = o1b.x * inv1;
+        if (nd > 5u) Out[oo + lx +  80u] = o1b.y * inv1;
+        if (nd > 6u) Out[oo + lx +  96u] = o1b.z * inv1;
+        if (nd > 7u) Out[oo + lx + 112u] = o1b.w * inv1;
+    } else if (i0 + ly + 16u < T_stride) {
+        uint oo = (base_t + i0 + ly + 16u) * D + ho;
+        for (uint u = 0u; u < nd; u++) Out[oo + lx + u * 16u] = 0.0;
+    }
+}

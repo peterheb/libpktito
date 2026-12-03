@@ -19,9 +19,11 @@ at its pauses as `./pktito-c` cuts it by default. Every backend computes the
 same bits on every machine.
 
 That is the default build, and what pktito is for: Parakeet exact, with
-nothing to install. Apple's Neural Engine and a Snapdragon's Hexagon NPU
-can run its encoder too, in a build that asks for them (below, "The
-Neural Engine and NPUs").
+nothing to install. On Linux and Windows, a Vulkan GPU that beats the CPU
+for the model it runs accelerates the encoder automatically (pass `--cpu`
+for bit-exact CPU output; below, "Vulkan GPU acceleration"). Apple's Neural
+Engine and a Snapdragon's Hexagon NPU can run its encoder too, in a build
+that asks for them (below, "The Neural Engine and NPUs").
 
 ## What this is
 
@@ -33,7 +35,8 @@ Neural Engine and NPUs").
 | what it does | a recording to punctuated, cased text, every token with its time; long recordings cut at their silences; live input transcribed at its pauses; subtitles                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | audio        | WAV: PCM 8/16/24/32, float 32/64, A-law, mu-law, EXTENSIBLE, RF64, streamed from a pipe; AIFF and AIFF-C: PCM 8 to 32 bits either byte order, float 32/64, A-law, mu-law; any channel count; any rate, brought to 16 kHz                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | NPUs         | opt-in, in a build that asks for one: the encoder on Apple's Neural Engine (`make ANE=1`) or a Snapdragon's Hexagon NPU (`make QNN=1`), in fp16, from model files made for it ("The Neural Engine and NPUs")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| dependencies | the C library, libm and pthreads                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| GPUs         | on by default on Linux and Windows (`VULKAN=1`, off on macOS and Android; override with `VULKAN=0/1`): zero-SDK Vulkan compute acceleration for both Parakeet TDT 0.6B and Nemotron-3 Diarization, lazily loaded (`libvulkan.so.1` / `vulkan-1.dll`) with per-model auto-adoption and quiet CPU fallback ("Vulkan GPU acceleration")                                                                                                                                                                                                                                                                                                                                                                               |
+| dependencies | the C library, libm and pthreads (plus `libdl` on Linux when `VULKAN=1`; Vulkan driver loaded lazily at run time if present)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | systems      | Linux, macOS, and Windows 10 and later (built with MSYS2's MinGW-w64 gcc)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ## Try it
@@ -117,7 +120,7 @@ cost. Then:
 ./pktito-c --json talk.wav                 # the transcript as JSON (below, "JSON")
 ./pktito-c --srt talk.wav > talk.srt       # subtitles (--vtt for WebVTT), cut where they read best
 ./pktito-c a.wav b.wav c.wav               # several: a line each, the name, a tab, the text
-./pktito-c -m models/nemotron-3-diarization.pkf talk.wav   # who said what (below, "Who said what")
+./pktito-c --speakers talk.wav             # who said what (below, "Who said what")
 ffmpeg -i talk.mp4 -f wav - | ./pktito-c -  # any format ffmpeg reads, down a pipe
 arecord -f S16_LE -r 16000 -c 1 -t wav | ./pktito-c --stream -     # live, a line a pause
 ./pktito-c segments talk.wav               # Silero VAD's speech segments, as vadito prints them
@@ -133,7 +136,11 @@ mid-sentence heard past, and speech the model wrote no word for heard again;
 chunk ("Transcribing a recording").
 `--stream`'s lines end at a pause of `--pause` (1000 ms). Both defaults are
 measured below. `--fast` trades a little of the transcript's nearness to
-float32's for up to 7% of the time (README, "Why int8").
+float32's for up to 7% of the time (README, "Why int8"); it is the CPU's
+arithmetic, and refused beside `--gpu` or `--npu`. Past `--`, every argument
+is a file. pktito-c ends 0, or 1 where the run failed (a file, a model or a
+device that is not there), or 2 where the command line cannot be acted on,
+so that a script can tell a call to correct from a run to look into.
 
 ## How close to NeMo
 
@@ -375,10 +382,13 @@ for v3), and the encoder made for that hardware. `./pktito-c models` says
 which edition this machine and this build run, and prints the commands
 that fetch it; `--all` lists every edition and what each runs on, from
 models.json, the catalog pktito-app builds from too. An edition
-models.json calls a preview is never chosen, and runs where `--npu` names
-its encoder. With a slim model in
-models/ and its encoder beside it, `./pktito-c talk.wav` needs nothing
-more; `--npu FILE` names an encoder, and `-v` says where it ran. A QNN
+models.json calls a preview is never chosen, and runs where `--encoder`
+names its encoder. With a model in models/ and its edition's encoder
+beside it, `./pktito-c talk.wav` needs nothing more, the model's file slim
+or whole (pktito-app leaves a whole one where it added the NPU's encoder to
+a model already downloaded); `--cpu` then runs a whole model's own encoder,
+`--npu` says the NPU or nothing (pktito-c stops where it cannot),
+`--encoder FILE` names an encoder, and `-v` says where it ran. A QNN
 graph runs on its own chip and on another of the same Hexagon with at
 least its VTCM: a Snapdragon X1E-78-100 runs the X1E80100's. In the library,
 `pk_asr_use_encoder(a, path, err, errlen)` (core/pktito.h); examples/README.md
@@ -424,13 +434,139 @@ where Python or Node loads it; or in a folder on PATH, as the examples'
 own programs find them (examples/README.md), but never in the current
 folder. Without the skel and its .cat beside QnnHtp.dll the NPU runs its
 driver's own older QNN, which refuses the graph ("Can't read future
-blob"), and the error says which is missing. Each run writes
-`DSP_INFO UNSUPPORTED_KEY: 49`, 50 and 51 to stderr, twice: the Snapdragon
-driver's QnnSystemInfo.dll, which QnnHtp.dll asks for the chip, doesn't
-know three of the keys QAIRT 2.51 asks it for. They are harmless, and
-stdout is the transcript alone. A run first loads the graph onto the
+blob"), and the error says which is missing. The Snapdragon driver's
+FastRPC writes `DSP_INFO UNSUPPORTED_KEY: 49`, 50 and 51 to stderr, twice,
+the first time a process reaches the NPU (an X Elite's; an X2 Elite's
+writes none): harmless, and pktito-c sends them to NUL unless
+`PKTITO_QNN_LOG` asks for QNN's messages. A program of yours on libpktito
+sees them on its own stderr, and turns it as pktito-c does if it wants
+them gone (core/cli.c, hush_begin). A run first loads the graph onto the
 NPU, 1.2 s; then test.wav's minute takes 0.52 s (tools/qnn/CLIMB.md,
 2026-11-08).
+
+## Vulkan GPU acceleration
+
+On Linux and Windows, `make` builds opportunistic Vulkan compute acceleration
+into `libpktito` by default (`VULKAN=1`; off by default on macOS, which uses
+SME2 and ANE, and on Android cross-builds; override with `VULKAN=0` or
+`VULKAN=1`). It requires **no Vulkan SDK at build time** (embedded SPIR-V
+shaders in `gpu/shaders_spv.h` and minimal ABI declarations in `gpu/vk_min.h`)
+and **no hard Vulkan runtime dependency** (`dlopen("libvulkan.so.1")` /
+`LoadLibraryA("vulkan-1.dll")` at run time). Missing drivers, headless
+servers, insufficient VRAM, or slower GPUs fall back quietly to the CPU.
+
+On first use, a cached, load-resilient micro-benchmark compares every Vulkan
+physical device against the host CPU across three compute tiers — Tier 1 FP16
+cooperative matrices (`VK_KHR_cooperative_matrix`), Tier 2 native `PK_Q8`
+integer dot products (`VK_KHR_shader_integer_dot_product`, half VRAM, zero
+unpack), and Tier 3 universal `f16vec2` fallback (Vulkan 1.2) — picking Tier 1
+whenever it runs within 85% of Tier 2 (stepping down automatically to compact
+Tier 2 if FP16 weights exceed 85% of available VRAM/RAM). Auto-adoption is
+per-model so a GPU is only used where it wins on speed for the model it runs:
+
+- **Discrete GPUs:** adopted for both models when GPU beats CPU by ≥1.35×.
+- **Unified iGPUs:** verified unified chips recorded in `gpu/CLIMB.md` run a
+  ~2 ms 64×64×64 correctness check on their verified tier and adopt each model
+  they beat the host CPU on (NVIDIA GB10 / N1X for both models; AMD Strix Halo
+  and Vega 8 for the diarizer only, keeping Parakeet on CPU) with zero timing
+  jitter across runs. Unlisted unified iGPUs auto-adopt the diarizer when GPU
+  beats CPU by ≥1.50× and stay on CPU for Parakeet (pass `--gpu` to force).
+
+Both encoders run end-to-end on the GPU, with read-only GPU weight caching
+per `pk_model`. A diarizer's step is one `vkQueueSubmit`. A Parakeet encode
+is one where the GPU finishes it in about 0.4 s and several of that size
+where it does not, because a driver may stop a submission that runs for
+seconds; each submission's last command is a four-byte copy the host reads
+back, and one that never made it is a failed encode, which the CPU then
+runs (`gpu/CLIMB.md`, 2026-12-03, "A submission cut off"):
+
+- **Parakeet TDT 0.6B (`gpu/vk_parakeet.c`):** 2D subsampling, shared
+  sinusoidal positions, and all 24 Conformer layers, with multi-chunk batching
+  (`B <= 4`) and overlapped parallel CPU TDT decoding (`core/asr.c`). Across
+  560 recordings (LibriSpeech 200 v2 + 6-language FLEURS v3), WER is
+  indistinguishable from CPU `ref` (`1.49%` vs `1.51%` on LS200; `4.37%–4.45%`
+  vs `4.42%` on FLEURS v3). On an RTX 5090 (Win11 vs 16c 9950X): `test.wav`
+  (60 s) drops from `0.131 s` (`457×`) to **`0.055 s` (`1,092×`)**, and 5 min
+  `long300` drops from `0.301 s` (`1,004×`) to **`0.148 s` (`2,040×`)**; on an
+  RTX A4000 (Linux vs 8c Ryzen 7 5700X): `test.wav` drops from `0.541 s`
+  (`111×`) to **`0.119 s` (`505×`, 4.55× faster)**; on DGX Spark GB10, an
+  87-minute recording drops from `24.2 s` to **`8.6 s` (`2.8×`)**. One-shot CLI
+  invocations pay ~0.35–0.55 s cold startup for Vulkan driver init and weight
+  upload, which amortizes over long recordings (break-even ~1.5–2 min on GB10),
+  multi-file CLI runs, `pktito-server`, and `pktito-app`; pass `--cpu` for
+  short one-shot clips when cold latency matters more than throughput.
+- **Nemotron-3 Diarization (`gpu/vk_diar.c`):** embed LayerNorm, all 31 RoPE
+  Transformer layers (full FP32 RoPE FlashAttention), projection, 3-frame
+  taps, upsampler, and speaker head; streaming speaker cache, FIFO, and
+  `core/hold.c` stay untouched. On `conv2.wav` (60 s): RTX 5090 **`0.036 s`
+  (`1,650×`, 3.0× faster than 9950X)**, RTX A4000 **`0.071 s` (`844×`, 4.66×
+  faster than Ryzen 7 5700X)**, DGX Spark GB10 **`0.059 s` (`1,025×`, 2.35×
+  faster)**, Strix Halo **`0.059 s` (`1,016×`, 1.39× faster)**, Vega 8
+  **`0.354 s` (`169×`, 1.29× faster)**.
+
+Control and introspection:
+
+```sh
+./pktito-c info                         # shows active or declined GPU, tier, and probe GMAC/s
+./pktito-c --cpu talk.wav               # the CPU: ref's bits on every machine
+./pktito-c --gpu talk.wav               # the GPU, even one the probe found slower; stops if there is none
+```
+
+`--cpu`, `--gpu` and `--npu` each name where the encoder runs, one at most,
+and mean that device or nothing: pktito-c says why and exits 1 where it
+cannot, and never runs another quietly. A GPU that fails partway through a
+`--gpu` run leaves the rest to the CPU, so the output is whole, and the run
+says so and ends 1. Without one it chooses (an NPU's
+edition that is all here, else a GPU the probe adopts, else the CPU) and
+`-v` says which. `PKTITO_GPU=0` in the environment keeps every model of the
+process off the GPU, whatever a program built on the library asks of it:
+it is for a machine whose Vulkan driver fails, under a program that has no
+`--cpu` to give. `--gpu` then stops and names the variable.
+
+From C / Rust / Python / Go, `pk_gpu_describe(&info)` reports the machine
+probe for CLI or GUI About dialogs without loading a model, and
+`pk_asr_set_gpu` / `pk_asr_gpu` / `pk_diar_set_gpu` / `pk_diar_gpu` control
+and query each instance. `info.asr` and `info.diar` say which of the two
+models a run left to choose puts on the GPU (a unified GPU may take the
+diarizer alone). A transcriber opens its GPU encoder at the first audio it
+hears; `pk_asr_gpu_open` and `pk_diar_gpu_open` open it at once and give the
+same answer, for a program that must say what it runs on, or refuse to
+start, before any audio arrives (`tests/gpucheck`). See `gpu/CLIMB.md` for full shader design, accuracy
+tables, and per-board benchmarks across 10 GPUs.
+
+## Environment variables
+
+What a run does is said on the command line, or through the library's
+calls. The environment holds three settings, and switches for testing.
+Each takes what is listed and nothing else: `pk_model_load` refuses a model
+where one holds anything other (`PKTITO_GPU=off`, say), with the variable
+and what it takes as its reason, so a switch misspelt is not a run believed
+switched (`core/env.c`).
+
+| Setting                 | Read by     |                                                                                |
+| ----------------------- | ----------- | ------------------------------------------------------------------------------ |
+| `PKTITO_MODEL=FILE`     | pktito-c    | the recognizer's model, where no `-m` names one                                |
+| `PKTITO_QNN_CACHE=FILE` | pktito-c    | where `--npu` keeps a graph it builds, and finds it the next time              |
+| `PKTITO_GPU=0`          | the library | every model off the GPU, whatever the program asks ("Vulkan GPU acceleration") |
+
+The switches pin what the library would have chosen, or show its working.
+They are for a check or a measurement, and may change between versions:
+
+| Switch                                        |                                                                                                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PKTITO_KERNELS=NAME`                         | the CPU backend, by the name `pktito-c info` prints (`ref`, `neon`, `avx2`, ...); refused where the build lacks it or the CPU cannot run it |
+| `PKTITO_GPU_DEV=N`                            | the GPU, by its place in Vulkan's list, 0 to 15, where the probe would pick among several                                                   |
+| `PKTITO_GPU_TIER=1\|2\|3`                     | the GPU's arithmetic, a tier of `gpu/CLIMB.md`, where the probe would pick                                                                  |
+| `PKTITO_GPU_BATCH=N`                          | the chunks encoded together, 1 to 4                                                                                                         |
+| `PKTITO_GPU_CHECK=1`                          | the CPU's encoder run beside the GPU's, and how far apart they are, on stderr                                                               |
+| `PKTITO_GPU_PROFILE=1`                        | each encode's time on the GPU on stderr                                                                                                     |
+| `PKTITO_ANE_INFLIGHT=N`                       | the Neural Engine's predictions in flight, 1 to 4 (2)                                                                                       |
+| `PKTITO_ANE_LOG=1`                            | each step of opening and loading a Core ML encoder on stderr, with its time                                                                 |
+| `PKTITO_QNN_CHECK=1`                          | the CPU's encoder run beside the NPU's, and how far apart they are                                                                          |
+| `PKTITO_QNN_LOG=N`                            | QNN's messages on stderr, 1 (errors) to 5 (debug), and the chip as QNN names it                                                             |
+| `PKTITO_QNN_PROFILE=1\|optrace`               | QNN's profile of the compile and of each run (`npu/qnn.c`)                                                                                  |
+| `PKTITO_QNN_LAYERS=K`                         | the graph through layer K only, to find where the NPU's numbers leave the CPU's                                                             |
+| `PKTITO_QNN_TARGET=soc,arch,vtcm,dlbc,signed` | a graph built for another chip than this one                                                                                                |
 
 ## Transcribing a recording
 
@@ -1109,15 +1245,16 @@ up to eight.
 
 Its file is made from NVIDIA's checkpoint as a recognizer's is. With it in
 `models/`, `--speakers` finds it as the recognizer is found, and a
-recording is diarized only where `--speakers` asks; a diarizer's `-m`
-names another, and asks for `--speakers` by itself:
+recording is diarized only where `--speakers` asks; `--diarizer FILE`
+names another, and asks for `--speakers` by itself (`-m` is always the
+recognizer's):
 
 ```sh
 .venv/bin/hf download nvidia/Nemotron-3-Diarization Nemotron-3-Diarization.nemo README.md \
     --local-dir models/src/Nemotron-3-Diarization
 .venv/bin/python tools/pktito-tools convert \
     models/src/Nemotron-3-Diarization/Nemotron-3-Diarization.nemo models/nemotron-3-diarization.pkf  # 100 MB
-./pktito-c -m models/nemotron-3-diarization.pkf talk.wav
+./pktito-c --diarizer models/nemotron-3-diarization.pkf talk.wav
 ```
 
 Its numerics are Parakeet's: every matrix int8 with a scale a row, the
@@ -1373,7 +1510,7 @@ make check-sanitize          # the model file and WAV/AIFF parsers under ASan an
 make check-tsan              # the pool under ThreadSanitizer
 make check-math              # every float through exp, sigmoid, tanh and log
 make check-ffi               # the examples in other languages, where they are installed
-make check-ffi ANE=1 MODEL=... ENCODER=...   # and on an NPU, against ./pktito-c --npu
+make check-ffi ANE=1 MODEL=... ENCODER=...   # and on an NPU, against ./pktito-c --encoder
 make remote HOST=user@board  # rsync, build, check-c and bench there
 scripts/fmt.sh --check       # every language but C in its formatter's form, before each commit
 ```
@@ -1402,7 +1539,8 @@ core/        the model (encoder.c, decoder.c, mel.c), the file (model.c, pkf.h),
              segment.c), the diarizer (diar.c, speakers.c), the WAV and AIFF
              library (wav.c, resample.c), the captions and sentences
              (captions.c, sentences.c), the math (vmath.h), the pool and the
-             passes over it (pool.c, passes.c), the CLI (cli.c)
+             passes over it (pool.c, passes.c), the environment's variables
+             (env.c), the CLI (cli.c)
 backend/     the seam (kernels.h, and kernels.c, which picks the backend that
              runs) and ref/, neon/ (and neon-dp/, neon-dp-a76/, neon-i8mm/,
              neon-sve/, neon-sme/), avx2/ (and avx2-vnni/, avx512-vnni/,
@@ -1410,6 +1548,10 @@ backend/     the seam (kernels.h, and kernels.c, which picks the backend that
              CLIMB.md beside each tuned backend
 npu/         the encoder on an NPU, in a build that asks for one: Core ML's
              (ane.m, make ANE=1) and QNN's (qnn.c, make QNN=1)
+gpu/         opportunistic Vulkan GPU backend (vk_device.c, vk_parakeet.c,
+             vk_diar.c, shaders/*.comp -> shaders_spv.h, zero-SDK vk_min.h)
+             behind the API-agnostic gpu.h facade; gpu/CLIMB.md records the
+             benchmarks and optimization steps
 tools/       the converter, the float64 reference, the corpora, the
              quantization experiment; ane/, the Core ML encoder's maker and
              checks; ane/ and qnn/, the NPUs' CLIMB.md records; catalog.py,

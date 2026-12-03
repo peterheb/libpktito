@@ -18,6 +18,8 @@ package main
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../core
 #cgo LDFLAGS: ${SRCDIR}/../../libpktito.a -lm -lpthread
+// dlopen for opportunistic Vulkan GPU loading (VULKAN=1, default on Linux)
+#cgo linux LDFLAGS: -ldl
 // what the archive calls when make ANE=1 built it; every macOS Go runs on
 // has both, and a binary of an archive without the Neural Engine loads them
 // unused

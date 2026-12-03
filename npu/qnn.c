@@ -56,6 +56,7 @@
 #include "QnnInterface.h"
 #include "QnnOpDef.h"
 
+#include "env.h"
 #include "model.h"
 #include "os.h"
 #include "pkf.h"
@@ -154,8 +155,7 @@ static void log_cb(const char *fmt, QnnLog_Level_t level, uint64_t ts, va_list a
         memcpy(last_error + n, line, k);
         last_error[n + k] = 0;
     }
-    const char *v = getenv("PKTITO_QNN_LOG");
-    if (v && (int)level <= atoi(v))
+    if ((int)level <= pk_env_int("PKTITO_QNN_LOG", 0))
         fprintf(stderr, "qnn: %s%s", line, line[0] && line[strlen(line) - 1] == '\n' ? "" : "\n");
 }
 
@@ -178,11 +178,11 @@ static int fail(char *err, size_t errlen, const char *what, Qnn_ErrorHandle_t e)
  * Qualcomm's qnn-profile-viewer lays out a chunk's ops in time, the chunk
  * run with qnn-net-run's optrace (tools/qnn/CLIMB.md, 2026-11-03) */
 static Qnn_ProfileHandle_t profile(const pk_qnn *e, int compile) {
-    const char *v = getenv("PKTITO_QNN_PROFILE");
+    const int v = pk_env_int("PKTITO_QNN_PROFILE", 0);       /* 1, or 2 for optrace (core/env.c) */
     Qnn_ProfileHandle_t p = NULL;
     if (v && e->q.profileCreate(e->backend, QNN_PROFILE_LEVEL_DETAILED, &p))
         p = NULL;
-    if (p && compile && !strcmp(v, "optrace")) {
+    if (p && compile && v == 2) {
         QnnProfile_Config_t c = QNN_PROFILE_CONFIG_INIT;
         c.option = QNN_PROFILE_CONFIG_OPTION_ENABLE_OPTRACE;
         c.enableOptrace = 1;
@@ -1072,7 +1072,7 @@ static int replaceable(const pk_qnn *e, const pk_model *m, const char *path) {
 static void write_cache(pk_qnn *e, const pk_model *m, const char *path) {
     Qnn_ContextBinarySize_t n = 0, got = 0;
     if (!replaceable(e, m, path)) {
-        if (getenv("PKTITO_QNN_LOG"))
+        if (pk_env_int("PKTITO_QNN_LOG", 0))
             fprintf(stderr, "qnn: %s kept: not a graph of this model and chip to write over\n", path);
         return;
     }
@@ -1260,7 +1260,7 @@ static void target_words(const QnnHtpDevice_DeviceInfoExtension_t *x, char *out,
  * with the PKTITO_QNN_TARGET that names it to a PC */
 static void platform_log(const pk_qnn *e) {
     const QnnDevice_PlatformInfo_t *p = NULL;
-    if (!getenv("PKTITO_QNN_LOG") || !e->q.deviceGetPlatformInfo || e->q.deviceGetPlatformInfo(e->log, &p) || !p)
+    if (!pk_env_int("PKTITO_QNN_LOG", 0) || !e->q.deviceGetPlatformInfo || e->q.deviceGetPlatformInfo(e->log, &p) || !p)
         return;
     for (uint32_t i = 0; i < p->v1.numHwDevices; i++) {
         const QnnDevice_HardwareDeviceInfoV1_t *h = &p->v1.hwDevices[i].v1;
@@ -1399,8 +1399,7 @@ static int open_device(pk_qnn *e, target *t, char *err, size_t errlen) {
     Qnn_ErrorHandle_t s;
     /* QNN makes no message past the level it is given: its warnings, or
      * as far as PKTITO_QNN_LOG asks, up to its debug messages */
-    const char *v = getenv("PKTITO_QNN_LOG");
-    int level = v ? atoi(v) : 0;
+    int level = pk_env_int("PKTITO_QNN_LOG", 0);
     level = level < QNN_LOG_LEVEL_WARN ? QNN_LOG_LEVEL_WARN : level > QNN_LOG_LEVEL_DEBUG ? QNN_LOG_LEVEL_DEBUG : level;
     if (e->q.logCreate(log_cb, (QnnLog_Level_t)level, &e->log))
         e->log = NULL;

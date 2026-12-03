@@ -1,0 +1,140 @@
+#version 450
+
+/* Convert FP32 [T][N] (N % 32 == 0) to PK_Q8 qb=32 (mode 0) or FP16 (mode 1),
+ * with optional fused pre-activation (flags: 0=none, 1=relu, 2=silu, 3=gelu).
+ *
+ * Dispatch:
+ *   mode 0 (PK_Q8): ((T * (N/32) + 31) / 32, 1, 1)
+ *   mode 1 (FP16):  ((T * (N/2) + 255) / 256, 1, 1)
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufX    { float X[];    };
+layout(set = 0, binding = 1)           buffer BufOutU { uint  OutU[]; };
+layout(set = 0, binding = 2)           buffer BufOutD { float OutD[]; };
+
+layout(push_constant) uniform PC {
+    uint T;
+    uint N;
+    uint mode;
+    uint flags; /* 0=none, 1=relu, 2=silu, 3=gelu */
+};
+
+shared float s_red[256];
+
+/* IEEE-754 0.5-ULP exact amax / 127.0 via integer division (immune to GPU FDiv / FMA differences) */
+float exact_div127(float amax) {
+    uint u   = floatBitsToUint(amax);
+    uint exp = (u >> 23u) & 0xFFu;
+    if (exp <= 7u) return amax / 127.0;
+    uint sig = (u & 0x7FFFFFu) | 0x800000u;
+    uint num = sig << 7u;
+    uint q   = num / 127u;
+    uint rem = num - q * 127u;
+    uint out_exp;
+    bool rup;
+    if (q >= 0x1000000u) {
+        uint rem2 = rem + (q & 1u) * 127u;
+        q >>= 1u;
+        out_exp = exp - 6u;
+        rup = (rem2 > 127u) || (rem2 == 127u && (q & 1u) != 0u);
+    } else {
+        out_exp = exp - 7u;
+        rup = (rem >= 64u);
+    }
+    if (rup) {
+        q += 1u;
+        if (q == 0x1000000u) { q = 0x800000u; out_exp += 1u; }
+    }
+    return uintBitsToFloat((out_exp << 23u) | (q & 0x7FFFFFu));
+}
+
+float apply_act(float x) {
+    if (flags == 1u) return x > 0.0 ? x : 0.0;
+    if (flags == 2u) return x / (1.0 + exp(-x));
+    if (flags == 3u) {
+        float z = abs(x) * 0.7071067811865475;
+        float t = 1.0 / (1.0 + 0.3275911 * z);
+        float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+                    - 0.284496736) * t + 0.254829592) * t;
+        float e = 1.0 - p * exp(-z * z);
+        if (x < 0.0) e = -e;
+        return x * 0.5 * (1.0 + e);
+    }
+    return x;
+}
+
+void main() {
+    if (mode == 1u) {
+        uint idx = gl_GlobalInvocationID.x;
+        uint n2  = T * (N >> 1u);
+        if (idx >= n2) return;
+        float v0 = X[2u * idx + 0u];
+        float v1 = X[2u * idx + 1u];
+        if (flags != 0u) {
+            v0 = apply_act(v0);
+            v1 = apply_act(v1);
+        }
+        OutU[idx] = packHalf2x16(vec2(v0, v1));
+        return;
+    }
+
+    /* mode == 0u: PK_Q8 qb=32, 8 threads per 32-element block, 32 blocks per workgroup */
+    uint tid        = gl_LocalInvocationID.x;
+    uint g_blk      = gl_WorkGroupID.x * 32u + (tid >> 3u);
+    uint lane       = tid & 7u;
+    uint total_blks = T * (N >> 5u);
+
+    float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+    float m4 = 0.0;
+    if (g_blk < total_blks) {
+        uint e = g_blk * 32u + lane * 4u;
+        v0 = X[e + 0u];
+        v1 = X[e + 1u];
+        v2 = X[e + 2u];
+        v3 = X[e + 3u];
+        if (flags != 0u) {
+            v0 = apply_act(v0);
+            v1 = apply_act(v1);
+            v2 = apply_act(v2);
+            v3 = apply_act(v3);
+        }
+        if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
+            || isinf(v0) || isinf(v1) || isinf(v2) || isinf(v3)) {
+            m4 = -1.0;
+        } else {
+            m4 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        }
+    }
+    s_red[tid] = m4;
+    barrier();
+
+    if (g_blk >= total_blks) return;
+
+    uint g0 = tid & ~7u;
+    float amax = 0.0;
+    bool bad = false;
+    for (uint k = 0u; k < 8u; k++) {
+        float mk = s_red[g0 + k];
+        if (mk < 0.0) bad = true;
+        else amax = max(amax, mk);
+    }
+
+    float min_amax = uintBitsToFloat(0x03000000u); /* 0x1p-121f */
+    if (bad || amax < min_amax) {
+        if (lane == 0u) OutD[g_blk] = 0.0;
+        OutU[g_blk * 8u + lane] = 0u;
+    } else {
+        if (lane == 0u) OutD[g_blk] = exact_div127(amax);
+        precise float id = 127.0 / amax;
+        int q0 = clamp(int(roundEven(v0 * id)), -127, 127);
+        int q1 = clamp(int(roundEven(v1 * id)), -127, 127);
+        int q2 = clamp(int(roundEven(v2 * id)), -127, 127);
+        int q3 = clamp(int(roundEven(v3 * id)), -127, 127);
+        OutU[g_blk * 8u + lane] =
+            (uint(q0) & 0xFFu)
+            | ((uint(q1) & 0xFFu) << 8u)
+            | ((uint(q2) & 0xFFu) << 16u)
+            | ((uint(q3) & 0xFFu) << 24u);
+    }
+}

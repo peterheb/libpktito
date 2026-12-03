@@ -30,7 +30,10 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreML");
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
-    if with("QNN=1") && std::env::var("CARGO_CFG_WINDOWS").is_err() {
+    if (with("QNN=1") || with("VULKAN=1"))
+        && std::env::var("CARGO_CFG_WINDOWS").is_err()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+    {
         println!("cargo:rustc-link-lib=dl");
     }
     println!("cargo:rerun-if-changed={dir}/libpktito.a");

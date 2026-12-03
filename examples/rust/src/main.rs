@@ -29,9 +29,31 @@ struct PkModel([u8; 0]);
 #[repr(C)]
 struct PkAsr([u8; 0]);
 #[repr(C)]
+#[allow(dead_code)]
+struct PkDiar([u8; 0]);
+#[repr(C)]
 struct PkVad([u8; 0]);
 #[repr(C)]
 struct PkWav([u8; 0]);
+
+// GPU acceleration status & introspection (core/pktito.h: pk_gpu_info).
+// Exposed here for callers (CLI, server, GUI About dialog) querying whether
+// opportunistic Vulkan GPU acceleration was adopted or declined.
+#[repr(C)]
+#[allow(dead_code)]
+struct PkGpuInfo {
+    status: c_int,     // 0=off, 1=none, 2=rejected, 3=active
+    api: [c_char; 16], // "vulkan", or ""
+    device: [c_char; 128],
+    driver: [c_char; 64],
+    tier: [c_char; 64],
+    reason: [c_char; 160],
+    gpu_gmac: f64,
+    cpu_gmac: f64,
+    exact: c_int,
+    asr: c_int,  // in pk_gpu_describe's answer: auto runs Parakeet's encoder on it
+    diar: c_int, // and the diarizer
+}
 
 // The structs the calls pass, field for field: #[repr(C)] lays them out as
 // the C compiler does.
@@ -127,6 +149,16 @@ extern "C" {
     ) -> c_int;
     fn pk_asr_run(a: *mut PkAsr, x: *const f32, n: usize, toks: *mut *const PkTok) -> c_long;
     fn pk_asr_free(a: *mut PkAsr);
+    #[allow(dead_code)]
+    fn pk_gpu_describe(out: *mut PkGpuInfo);
+    #[allow(dead_code)]
+    fn pk_asr_set_gpu(a: *mut PkAsr, mode: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn pk_asr_gpu(a: *const PkAsr, out: *mut PkGpuInfo) -> c_int;
+    #[allow(dead_code)]
+    fn pk_diar_set_gpu(d: *mut PkDiar, mode: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn pk_diar_gpu(d: *const PkDiar, out: *mut PkGpuInfo) -> c_int;
     fn pk_text(m: *const PkModel, t: *const PkTok, n: usize, out: *mut c_char, cap: usize)
         -> usize;
 }

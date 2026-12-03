@@ -1,0 +1,130 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+/* Tier 1 GEMM: FP16 VK_KHR_cooperative_matrix (16x16x16 f16 -> f32).
+ *
+ * Uses shared float16_t tiles (64x24 = 3 KB each) so NVIDIA lowers coopMatLoad
+ * directly to hardware ldmatrix (10.1 TFMAC/s on GB10, 38 TFMAC/s on RTX 5090,
+ * 6.2 TFMAC/s on RTX 3060) and AMD RDNA 3/3.5 hits full WMMA occupancy.
+ *
+ * Reads weights pre-dequantized from .pkf PK_Q8 -> FP16 once at model upload
+ * ([R][K] row-major float16_t) and FP16 activations ([T][K] row-major).
+ */
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufW   { float16_t W[];   }; /* [R][K] */
+layout(set = 0, binding = 1) readonly  buffer BufF   { float     F[];   }; /* biases */
+layout(set = 0, binding = 2) readonly  buffer BufA   { float16_t A[];   }; /* [T][K] */
+layout(set = 0, binding = 3)           buffer BufOut { float     Out[]; }; /* [T][os] */
+
+layout(push_constant) uniform PC {
+    uint R;
+    uint K;
+    uint T;
+    uint os;
+    uint w_off;     /* float16_t offset into BufW */
+    uint ws_off;    /* unused */
+    uint bias_off;  /* float offset into BufF (if flags & 1) */
+    uint flags;     /* bit0=bias, bit1=add_residual, bit2=relu, bit3=silu, bit4=gelu */
+};
+
+shared float16_t shW[64u * 24u]; /* 64 rows x 16 K (+8 pad = 16B aligned) */
+shared float16_t shA[64u * 24u];
+shared float     sEpi[4u * 256u];
+
+float act_fn(float x) {
+    if ((flags & 4u) != 0u) return x > 0.0 ? x : 0.0;
+    if ((flags & 8u) != 0u) return x / (1.0 + exp(-x));
+    if ((flags & 16u) != 0u) {
+        float z = abs(x) * 0.7071067811865475;
+        float t = 1.0 / (1.0 + 0.3275911 * z);
+        float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+                    - 0.284496736) * t + 0.254829592) * t;
+        float e = 1.0 - p * exp(-z * z);
+        if (x < 0.0) e = -e;
+        return x * 0.5 * (1.0 + e);
+    }
+    return x;
+}
+
+void main() {
+    uint r0   = gl_WorkGroupID.x * 64u;
+    uint t0   = gl_WorkGroupID.y * 64u;
+    uint lid  = gl_LocalInvocationID.x;
+    uint sg   = lid >> 5u;   /* 0..3 */
+    uint lane = lid & 31u;   /* 0..31 */
+    uint sgr  = sg & 1u;     /* R half: 0 or 1 */
+    uint sgc  = sg >> 1u;    /* T half: 0 or 1 */
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint load_row = lid >> 4u;  /* 0..7 */
+    uint load_k   = lid & 15u;  /* 0..15 */
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint u = 0u; u < 8u; u++) {
+            uint lr = load_row + u * 8u;
+            uint r  = min(r0 + lr, R - 1u);
+            shW[lr * 24u + load_k] = W[w_off + r * K + k0 + load_k];
+            uint tc = min(t0 + lr, T - 1u);
+            shA[lr * 24u + load_k] = A[tc * K + k0 + load_k];
+        }
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+        coopMatLoad(a0, shW, (sgr * 32u +  0u) * 24u, 24u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, shW, (sgr * 32u + 16u) * 24u, 24u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, shA, (sgc * 32u +  0u) * 24u, 24u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, shA, (sgc * 32u + 16u) * 24u, 24u, gl_CooperativeMatrixLayoutColumnMajor);
+        c00 = coopMatMulAdd(a0, b0, c00);
+        c01 = coopMatMulAdd(a0, b1, c01);
+        c10 = coopMatMulAdd(a1, b0, c10);
+        c11 = coopMatMulAdd(a1, b1, c11);
+        barrier();
+    }
+
+    /* Fast path when full 64x64 tile is in-bounds (workgroup-uniform) and no bias/add/act needed */
+    if (flags == 0u && (r0 + 64u <= R) && (t0 + 64u <= T)) {
+        coopMatStore(c00, Out, (t0 + sgc * 32u +  0u) * os + (r0 + sgr * 32u +  0u), os, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatStore(c01, Out, (t0 + sgc * 32u + 16u) * os + (r0 + sgr * 32u +  0u), os, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatStore(c10, Out, (t0 + sgc * 32u +  0u) * os + (r0 + sgr * 32u + 16u), os, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatStore(c11, Out, (t0 + sgc * 32u + 16u) * os + (r0 + sgr * 32u + 16u), os, gl_CooperativeMatrixLayoutColumnMajor);
+        return;
+    }
+
+    /* General epilogue via per-subgroup 16x16 scratch (handles edge tiles, bias, residual, activation) */
+    uint epi = sg * 256u;
+    for (int sub = 0; sub < 4; sub++) {
+        uint dr = (sub >= 2) ? 16u : 0u;
+        uint dt = ((sub & 1) != 0) ? 16u : 0u;
+        if (sub == 0)      coopMatStore(c00, sEpi, epi, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        else if (sub == 1) coopMatStore(c01, sEpi, epi, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        else if (sub == 2) coopMatStore(c10, sEpi, epi, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        else               coopMatStore(c11, sEpi, epi, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        barrier();
+        /* ColumnMajor in sEpi: sEpi[epi + col*16 + row] = Out[(t0+sgc*32+dt+col)*os + (r0+sgr*32+dr+row)] */
+        uint lr = lane & 15u;
+        uint r  = r0 + sgr * 32u + dr + lr;
+        if (r < R) {
+            float bs = ((flags & 1u) != 0u) ? F[bias_off + r] : 0.0;
+            for (uint lc = lane >> 4u; lc < 16u; lc += 2u) {
+                uint t = t0 + sgc * 32u + dt + lc;
+                if (t < T) {
+                    float v = sEpi[epi + lc * 16u + lr];
+                    if ((flags & 1u) != 0u) v = v + bs;
+                    if ((flags & 2u) != 0u) v = Out[t * os + r] + v;
+                    if ((flags & 28u) != 0u) v = act_fn(v);
+                    Out[t * os + r] = v;
+                }
+            }
+        }
+        barrier();
+    }
+}

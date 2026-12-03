@@ -1,0 +1,35 @@
+#version 450
+
+/* Parakeet sinusoidal relative position table:
+ * Row r in [0, 2*T-1) encodes position (T - 1 - r):
+ *   Out[r * D + 2*k]     = sin(pos * pos_freq[k])
+ *   Out[r * D + 2*k + 1] = cos(pos * pos_freq[k])
+ *
+ * Dispatch: (((2*T - 1) * (D/2) + 255) / 256, 1, 1).
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufParams { float Params[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut    { float Out[];    };
+
+layout(push_constant) uniform PC {
+    uint T;
+    uint D;
+    uint freq_off;
+    uint unused;
+};
+
+void main() {
+    uint D2    = D >> 1u;
+    uint R     = 2u * T - 1u;
+    uint total = R * D2;
+    uint idx   = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+
+    uint r = idx / D2;
+    uint k = idx - r * D2;
+    float pos = float(int(T) - 1 - int(r));
+    float ang = pos * Params[freq_off + k];
+    Out[r * D + 2u * k + 0u] = sin(ang);
+    Out[r * D + 2u * k + 1u] = cos(ang);
+}

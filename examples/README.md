@@ -91,7 +91,12 @@ python3 examples/python/transcribe.py models/parakeet-tdt-0.6b-v2-slim.pkf talk.
 
 and the same three arguments for the others. What differs from the CPU's:
 
-- **Linking.** An archive built with ANE=1 calls Core ML and Foundation.
+- **Linking.** On Linux, the default Vulkan build (`VULKAN=1`) loads
+  `libvulkan.so.1` through `dlopen`, so static links of `libpktito.a` link
+  `-ldl` (`go/main.go` includes `#cgo linux LDFLAGS: -ldl`, and
+  `rust/build.rs` reads `VULKAN=1` from `build.opts`). Windows uses
+  `LoadLibraryA("vulkan-1.dll")` from `kernel32` and needs no extra flag.
+  An archive built with ANE=1 calls Core ML and Foundation.
   go/main.go names both on macOS, which always has them, and a binary of
   an archive built without loads them unused (cgo refuses the
   `-Wl,-dead_strip_dylibs` that would leave them out). rust/build.rs
@@ -113,7 +118,7 @@ and the same three arguments for the others. What differs from the CPU's:
 
 `make check-ffi ANE=1 MODEL=models/parakeet-tdt-0.6b-v2-slim.pkf
 ENCODER=models/parakeet-tdt-0.6b-v2-encoder.mlmodelc` holds every example,
-examples/transcribe with them, to `./pktito-c --npu`'s transcript. Each
+examples/transcribe with them, to `./pktito-c --encoder`'s transcript. Each
 gave it on an M4 Mac mini (macOS 26.4, the Command Line Tools' clang 21)
 on 2026-11-08: Apple's python3 3.9.6, Go 1.27.3, Rust 1.99.1, and Node
 26.13.0 with koffi 3.3.4.
@@ -149,14 +154,16 @@ What differs from the Mac's:
 - **No first run.** Nothing is compiled or kept between runs: each loads
   the graph onto the NPU, 1.2 s for v2's 0.7 GB, and test.wav's minute
   then takes 0.52 s.
-- **stderr** carries the driver's `DSP_INFO UNSUPPORTED_KEY` lines
-  (README); stdout, the transcript, doesn't.
+- **stderr** carries the driver's `DSP_INFO UNSUPPORTED_KEY` lines on an
+  X Elite, once a process (README): the examples leave their stderr as it
+  is, where pktito-c turns its own to NUL. stdout, the transcript,
+  doesn't.
 
 `make check-ffi QNN=1 QNN_SDK=~/qairt/2.51.0.260929
 MODEL=models/parakeet-tdt-0.6b-v2-slim.pkf
 ENCODER=models/parakeet-tdt-0.6b-v2-x1e80100.qnn` holds them the same way,
 with the top of the tree on PATH for C, Go and Rust. Each gave
-`./pktito-c --npu`'s transcript on a Snapdragon X Elite X1E-78-100
+`./pktito-c --encoder`'s transcript on a Snapdragon X Elite X1E-78-100
 (Windows 11 build 26300, MSYS2's CLANGARM64 clang 23.1.5, QAIRT
 2.51.0.260929) on 2026-11-08: python.org's embeddable Python 3.15.2, Go
 1.27.3, Rust 1.99.1 (aarch64-pc-windows-gnullvm), and Node 26.13.0 with

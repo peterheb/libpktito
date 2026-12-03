@@ -1,4 +1,4 @@
-/* holdcheck DIARIZER WAV...: the held run as the recording is heard
+/* holdcheck [--cpu|--gpu] DIARIZER WAV...: the held run as the recording is heard
  * (pk_hold_new, pk_hold_to, pk_hold_end) against pk_diar_run_held on the
  * same recording read whole. Its result is the same bits however much of
  * the recording each wait gives (no more than was asked, all of it, or any
@@ -6,7 +6,9 @@
  * before *from is the one the call before gave; no sample is read before
  * a wait has said it is there; and the rows given, when nothing was held
  * and no two speakers joined, are the result's. A wait that fails fails
- * the call. tests/check-c.sh runs it on conv2.wav, which holds no one; on
+ * the call. --cpu and --gpu say where the diarizer runs (--gpu fails where
+ * no GPU runs it); without one it is where the library chooses.
+ * tests/check-c.sh runs it on conv2.wav, which holds no one; on
  * a recording that does (docs/SHORT_SPEAKERS.md's podcasts) it is the
  * check that a going back gives the same rows in pk_hold_to's run. */
 #include "pktito.h"
@@ -82,8 +84,13 @@ static int same(const pk_held *a, const pk_held *b, size_t S) {
 }
 
 int main(int argc, char **argv) {
+    const int dev = argc > 1 && !strcmp(argv[1], "--cpu") ? 0 : argc > 1 && !strcmp(argv[1], "--gpu") ? 2 : 1;
+    if (dev != 1) {
+        argv++;
+        argc--;
+    }
     if (argc < 3) {
-        fprintf(stderr, "usage: holdcheck DIARIZER WAV...\n");
+        fprintf(stderr, "usage: holdcheck [--cpu|--gpu] DIARIZER WAV...\n");
         return 2;
     }
     char err[256];
@@ -91,6 +98,12 @@ int main(int argc, char **argv) {
     pk_diar *d = m ? pk_diar_new(m, 0) : NULL;
     if (!d) {
         fprintf(stderr, "holdcheck: %s\n", m ? "not a diarizer" : err);
+        return 2;
+    }
+    pk_gpu_info gi;
+    pk_diar_set_gpu(d, dev);
+    if (dev == 2 && !pk_diar_gpu_open(d, &gi)) {
+        fprintf(stderr, "holdcheck: --gpu: no GPU runs the diarizer here: %s\n", gi.reason);
         return 2;
     }
     const size_t S = (size_t)pk_model_speakers(m);

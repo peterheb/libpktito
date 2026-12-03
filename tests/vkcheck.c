@@ -1,0 +1,1105 @@
+/* Vulkan compute shader unit test suite: verifies every shader in
+ * gpu/shaders/ directly against backend/ref on normal and edge shapes.
+ *
+ * Skips cleanly when built without PK_VULKAN or on a host without a
+ * compatible Vulkan GPU. Exits non-zero if any kernel check fails.
+ */
+#include "kernels.h"
+#include "pkf.h"
+#include "vmath.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef PK_VULKAN
+int main(void) {
+    printf("vkcheck: built without Vulkan support - skipped\n");
+    return 0;
+}
+#else
+
+#include "vk_internal.h"
+
+static uint64_t g_rng = 0x9e3779b97f4a7c15ull;
+
+static uint32_t rnd32(void) {
+    g_rng ^= g_rng >> 12;
+    g_rng ^= g_rng << 25;
+    g_rng ^= g_rng >> 27;
+    return (uint32_t)((g_rng * 0x2545f4914f6cdd1dull) >> 32);
+}
+
+static float frand(float scale) {
+    return ((float)(rnd32() & 0x00ffffffu) / (float)0x00800000u - 1.0f) * scale;
+}
+
+static void *xmalloc(size_t n) {
+    void *p = calloc(1, n ? n : 1);
+    if (!p) { fprintf(stderr, "vkcheck: OOM (%zu)\n", n); exit(2); }
+    return p;
+}
+
+static int g_fail = 0;
+static int g_cases = 0;
+
+static const pk_kernels *kr;
+
+typedef struct {
+    pk_vk_ctx       *c;
+    VkDescriptorPool dp;
+    VkCommandPool    cp;
+    VkCommandBuffer  cmd;
+    VkFence          fen;
+} vk_runner;
+
+static int runner_init(vk_runner *r, pk_vk_ctx *c) {
+    memset(r, 0, sizeof *r);
+    r->c = c;
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256 };
+    VkDescriptorPoolCreateInfo dpci = {0};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 32;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &dps;
+    if (c->vkCreateDescriptorPool(c->dev, &dpci, NULL, &r->dp) != VK_SUCCESS)
+        return -1;
+    VkCommandPoolCreateInfo cpci = {0};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = c->qfam;
+    if (c->vkCreateCommandPool(c->dev, &cpci, NULL, &r->cp) != VK_SUCCESS)
+        return -1;
+    VkCommandBufferAllocateInfo cbai = {0};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = r->cp;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VkFenceCreateInfo fci = {0};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (c->vkAllocateCommandBuffers(c->dev, &cbai, &r->cmd) != VK_SUCCESS
+        || c->vkCreateFence(c->dev, &fci, NULL, &r->fen) != VK_SUCCESS)
+        return -1;
+    return 0;
+}
+
+static void runner_free(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    if (!c) return;
+    if (r->fen) c->vkDestroyFence(c->dev, r->fen, NULL);
+    if (r->cp)  c->vkDestroyCommandPool(c->dev, r->cp, NULL);
+    if (r->dp)  c->vkDestroyDescriptorPool(c->dev, r->dp, NULL);
+    memset(r, 0, sizeof *r);
+}
+
+static int run_one(vk_runner *r, const pk_vk_pipe *p, uint32_t n_bufs, const VkBuffer *bufs,
+                   const void *pc, uint32_t gx, uint32_t gy, uint32_t gz) {
+    pk_vk_ctx *c = r->c;
+    c->vkResetDescriptorPool(c->dev, r->dp, 0);
+    VkDescriptorSetAllocateInfo dsai = {0};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = r->dp;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &p->dsl;
+    VkDescriptorSet ds = 0;
+    if (c->vkAllocateDescriptorSets(c->dev, &dsai, &ds) != VK_SUCCESS)
+        return -1;
+    pk_vk_write_ds(c, ds, n_bufs, bufs);
+
+    c->vkResetCommandBuffer(r->cmd, 0);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
+    c->vkBeginCommandBuffer(r->cmd, &bi);
+    c->vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    c->vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &ds, 0, NULL);
+    c->vkCmdPushConstants(r->cmd, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, p->pc_size, pc);
+    c->vkCmdDispatch(r->cmd, gx, gy, gz);
+    pk_vk_barrier_compute_to_host(c, r->cmd);
+    c->vkEndCommandBuffer(r->cmd);
+    return pk_vk_submit_sync(c, r->cmd, r->fen);
+}
+
+static void check_close(const char *what, const float *got, const float *ref, size_t n,
+                        float abs_tol, float rel_tol) {
+    g_cases++;
+    float max_abs = 0.0f, max_rel = 0.0f;
+    size_t worst = 0, bad_nan = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(got[i])) { bad_nan++; continue; }
+        float d = fabsf(got[i] - ref[i]);
+        float r = d / (fabsf(ref[i]) + 1e-6f);
+        if (d > max_abs) { max_abs = d; worst = i; }
+        if (r > max_rel) max_rel = r;
+    }
+    int ok = (bad_nan == 0);
+    if (ok) {
+        for (size_t i = 0; i < n; i++) {
+            float d = fabsf(got[i] - ref[i]);
+            float lim = abs_tol + rel_tol * fabsf(ref[i]);
+            if (d > lim) { ok = 0; worst = i; break; }
+        }
+    }
+    if (!ok) {
+        g_fail++;
+        printf("FAIL %s: worst[%zu] got=%.7g ref=%.7g max_abs=%.4g max_rel=%.4g nan=%zu\n",
+               what, worst, got[worst], ref[worst], max_abs, max_rel, bad_nan);
+    }
+}
+
+static void check_exact(const char *what, const void *got, const void *ref, size_t bytes) {
+    g_cases++;
+    if (memcmp(got, ref, bytes) != 0) {
+        g_fail++;
+        const unsigned char *a = got, *b = ref;
+        size_t pos = 0;
+        while (pos < bytes && a[pos] == b[pos]) pos++;
+        printf("FAIL %s: first byte diff at %zu (got 0x%02x ref 0x%02x)\n", what, pos, a[pos], b[pos]);
+    }
+}
+
+/* Tier 2's products are ref's bits on Intel's, AMD's and NVIDIA's GPUs
+ * (gpu/CLIMB.md), and on another make's where the probe's own 64x64x64
+ * product came out exact. An Adreno X1-85 and X2-85 give ref's bits over
+ * one block of 32 inputs and not over more: 13,769 of these cases' 25,968
+ * values differ, by 6.1e-5 at most (gpu/CLIMB.md, 2026-12-03), and the engine
+ * runs them as it runs tiers 1 and 3, without the word "exact"
+ * (pk_gpu_info's exact). There the products are held to the tolerance tier
+ * 2's activations are, and the last line says how far off they were. */
+static int t2_exact(const pk_vk_ctx *c) {
+    return c->vendor_id == 0x8086u || c->vendor_id == 0x1002u || c->vendor_id == 0x10deu || c->exact_t2;
+}
+
+static size_t g_t2_n, g_t2_off;     /* values check_t2_near saw, and those not ref's bits */
+static float  g_t2_far;             /* the furthest of them from ref's */
+
+static void check_t2_near(const char *what, const float *got, const float *ref, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!memcmp(&got[i], &ref[i], 4))
+            continue;
+        g_t2_off++;
+        const float d = fabsf(got[i] - ref[i]);
+        if (d > g_t2_far)
+            g_t2_far = d;
+    }
+    g_t2_n += n;
+    check_close(what, got, ref, n, 1e-4f, 1e-4f);
+}
+
+static float ref_act(float x, uint32_t act) {
+    if (act == 1u) return x > 0.0f ? x : 0.0f;
+    if (act == 2u) return x * pk_sigmoidf(x);
+    if (act == 3u) return x * 0.5f * (1.0f + pk_erff(x * PK_SQRT1_2F));
+    return x;
+}
+
+/* ----------------------------------------------------- GEMM (T1/T2/T3) --- */
+
+static void test_gemm(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const struct { uint32_t R, K, T, os_extra, flags; } cases[] = {
+        { 16,   32,   1,  0, 0 },
+        { 48,   64,  17,  0, 1 },         /* bias, non-64 R and T */
+        { 64,   64,  64, 16, 3 },         /* bias + residual + stride */
+        { 80,  128,  65,  0, 1 | 4 },     /* bias + relu */
+        { 192, 576,  33,  0, 1 | 8 },     /* bias + silu */
+        { 128, 256,  19,  0, 1 | 16 },    /* bias + gelu */
+        { 512, 1024, 37,  0, 2 },         /* residual add only */
+        { 64,  4096, 17,  0, 1 },         /* long K=4096 (FP16 chunked accum test!) */
+    };
+    const size_t nc = sizeof cases / sizeof cases[0];
+
+    for (size_t ci = 0; ci < nc; ci++) {
+        uint32_t R = cases[ci].R, K = cases[ci].K, T = cases[ci].T;
+        uint32_t os = R + cases[ci].os_extra, flags = cases[ci].flags;
+        uint32_t nb = K / 32u, K4 = K / 4u;
+
+        int8_t  *wq  = xmalloc((size_t)R * K);
+        float   *ws  = xmalloc(R * sizeof(float));
+        float   *b   = xmalloc(R * sizeof(float));
+        float   *xf  = xmalloc((size_t)T * K * sizeof(float));
+        int8_t  *aq  = xmalloc((size_t)T * K);
+        float   *ad  = xmalloc((size_t)T * nb * sizeof(float));
+        float   *o0  = xmalloc((size_t)T * os * sizeof(float));
+        float   *oref = xmalloc((size_t)T * os * sizeof(float));
+        float   *ogot = xmalloc((size_t)T * os * sizeof(float));
+
+        for (size_t i = 0; i < (size_t)R * K; i++) wq[i] = (int8_t)((int)(rnd32() % 255u) - 127);
+        for (uint32_t i = 0; i < R; i++) { ws[i] = frand(0.02f); b[i] = frand(0.5f); }
+        for (size_t i = 0; i < (size_t)T * K; i++) xf[i] = frand(2.0f);
+        for (size_t i = 0; i < (size_t)T * os; i++) o0[i] = frand(1.0f);
+
+        pk_act act = { aq, ad, K, 32u, T };
+        kr->quantize(&act, xf, K);
+
+        /* Float-buf layout: [ws: R floats][bias: R floats] */
+        float *fbuf = xmalloc((size_t)2 * R * sizeof(float));
+        memcpy(fbuf, ws, R * sizeof(float));
+        memcpy(fbuf + R, b, R * sizeof(float));
+
+        /* Tier 2 (dot4x8): ref's bits on flags <= 3, where t2_exact says the GPU gives them */
+        if (c->pipes.gemm_t2.pipe) {
+            memcpy(oref, o0, (size_t)T * os * sizeof(float));
+            kr->gemm_q8(oref, os, wq, ws, (flags & 1u) ? b : NULL, R, &act, (flags & 2u) != 0u);
+            uint32_t act_id = (flags & 4u) ? 1u : (flags & 8u) ? 2u : (flags & 16u) ? 3u : 0u;
+            if (act_id) {
+                for (uint32_t t = 0; t < T; t++)
+                    for (uint32_t rr = 0; rr < R; rr++)
+                        oref[t * os + rr] = ref_act(oref[t * os + rr], act_id);
+            }
+
+            pk_vk_buf bw, bf, baq, bad, bo;
+            pk_vk_buf_alloc(c, &bw,  (size_t)R * K, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+            pk_vk_buf_alloc(c, &bf,  (size_t)2 * R * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+            pk_vk_buf_alloc(c, &baq, (size_t)T * K, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+            pk_vk_buf_alloc(c, &bad, (size_t)T * nb * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+            pk_vk_buf_alloc(c, &bo,  (size_t)T * os * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+            pk_vk_buf_upload(c, &bw, wq, (size_t)R * K, 0);
+            pk_vk_buf_upload(c, &bf, fbuf, (size_t)2 * R * 4, 0);
+            pk_vk_buf_upload(c, &baq, aq, (size_t)T * K, 0);
+            pk_vk_buf_upload(c, &bad, ad, (size_t)T * nb * 4, 0);
+            pk_vk_buf_upload(c, &bo, o0, (size_t)T * os * 4, 0);
+
+            VkBuffer bufs[5] = { bw.buf, bf.buf, baq.buf, bad.buf, bo.buf };
+            pk_vk_pc_gemm pc = { R, K, T, os, 0, 0, R, flags };
+            run_one(r, &c->pipes.gemm_t2, 5, bufs, &pc, (R + 63u) / 64u, (T + 63u) / 64u, 1);
+            pk_vk_buf_download(c, ogot, &bo, (size_t)T * os * 4, 0);
+
+            char name[96];
+            snprintf(name, sizeof name, "gemm_q8_t2 R=%u K=%u T=%u os=%u f=%u", R, K, T, os, flags);
+            if ((flags & 28u) != 0u)
+                check_close(name, ogot, oref, (size_t)T * os, 1e-4f, 1e-4f);
+            else if (t2_exact(c) || K == 32u)
+                check_exact(name, ogot, oref, (size_t)T * os * 4);
+            else
+                check_t2_near(name, ogot, oref, (size_t)T * os);
+
+            pk_vk_buf_free(c, &bw); pk_vk_buf_free(c, &bf); pk_vk_buf_free(c, &baq);
+            pk_vk_buf_free(c, &bad); pk_vk_buf_free(c, &bo);
+        }
+
+        /* FP16 tiers (T1 and T3): compare against FP32 dequantized exact product */
+        if (c->pipes.gemm_t1.pipe || c->pipes.gemm_t3.pipe) {
+            uint16_t *w16_rk = xmalloc((size_t)R * K * 2);
+            uint16_t *w16_kr = xmalloc((size_t)R * K * 2);
+            uint16_t *a16    = xmalloc((size_t)T * K * 2);
+            for (uint32_t rr = 0; rr < R; rr++) {
+                uint32_t p = rr / 16u, l = rr % 16u;
+                for (uint32_t k = 0; k < K; k++) {
+                    int8_t qv = wq[((size_t)p * K4 + k / 4u) * 64u + l * 4u + (k % 4u)];
+                    uint16_t h = pk_f32_to_f16((float)qv * ws[rr]);
+                    w16_rk[(size_t)rr * K + k] = h;
+                    w16_kr[(size_t)k * R + rr] = h;
+                }
+            }
+            for (size_t i = 0; i < (size_t)T * K; i++) a16[i] = pk_f32_to_f16(xf[i]);
+
+            uint32_t act_id = (flags & 4u) ? 1u : (flags & 8u) ? 2u : (flags & 16u) ? 3u : 0u;
+            memcpy(oref, o0, (size_t)T * os * sizeof(float));
+            for (uint32_t t = 0; t < T; t++) {
+                for (uint32_t rr = 0; rr < R; rr++) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; k++)
+                        acc += (double)pk_f16_to_f32(w16_rk[(size_t)rr * K + k])
+                             * (double)pk_f16_to_f32(a16[(size_t)t * K + k]);
+                    float v = (float)acc;
+                    if (flags & 1u) v += b[rr];
+                    if (flags & 2u) v += o0[t * os + rr];
+                    if (act_id)     v = ref_act(v, act_id);
+                    oref[t * os + rr] = v;
+                }
+            }
+
+            if (c->pipes.gemm_t1.pipe) {
+                pk_vk_buf bw, bf, ba, bo;
+                pk_vk_buf_alloc(c, &bw, (size_t)R * K * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_alloc(c, &bf, (size_t)2 * R * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_alloc(c, &ba, (size_t)T * K * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_alloc(c, &bo, (size_t)T * os * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_upload(c, &bw, w16_rk, (size_t)R * K * 2, 0);
+                pk_vk_buf_upload(c, &bf, fbuf, (size_t)2 * R * 4, 0);
+                pk_vk_buf_upload(c, &ba, a16, (size_t)T * K * 2, 0);
+                pk_vk_buf_upload(c, &bo, o0, (size_t)T * os * 4, 0);
+
+                VkBuffer bufs[4] = { bw.buf, bf.buf, ba.buf, bo.buf };
+                pk_vk_pc_gemm pc = { R, K, T, os, 0, 0, R, flags };
+                run_one(r, &c->pipes.gemm_t1, 4, bufs, &pc, (R + 63u) / 64u, (T + 63u) / 64u, 1);
+                pk_vk_buf_download(c, ogot, &bo, (size_t)T * os * 4, 0);
+
+                char name[96];
+                snprintf(name, sizeof name, "gemm_w8a16_t1 R=%u K=%u T=%u os=%u f=%u", R, K, T, os, flags);
+                check_close(name, ogot, oref, (size_t)T * os, 2e-3f, 2e-3f);
+
+                pk_vk_buf_free(c, &bw); pk_vk_buf_free(c, &bf);
+                pk_vk_buf_free(c, &ba); pk_vk_buf_free(c, &bo);
+            }
+
+            if (c->pipes.gemm_t3.pipe) {
+                pk_vk_buf bw, bf, ba, bo;
+                pk_vk_buf_alloc(c, &bw, (size_t)R * K * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_alloc(c, &bf, (size_t)2 * R * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_alloc(c, &ba, (size_t)T * K * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_alloc(c, &bo, (size_t)T * os * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+                pk_vk_buf_upload(c, &bw, w16_kr, (size_t)R * K * 2, 0);
+                pk_vk_buf_upload(c, &bf, fbuf, (size_t)2 * R * 4, 0);
+                pk_vk_buf_upload(c, &ba, a16, (size_t)T * K * 2, 0);
+                pk_vk_buf_upload(c, &bo, o0, (size_t)T * os * 4, 0);
+
+                VkBuffer bufs[4] = { bw.buf, bf.buf, ba.buf, bo.buf };
+                pk_vk_pc_gemm pc = { R, K, T, os, 0, 0, R, flags };
+                run_one(r, &c->pipes.gemm_t3, 4, bufs, &pc, (R + 63u) / 64u, (T + 63u) / 64u, 1);
+                pk_vk_buf_download(c, ogot, &bo, (size_t)T * os * 4, 0);
+
+                char name[96];
+                snprintf(name, sizeof name, "gemm_w8a16_t3 R=%u K=%u T=%u os=%u f=%u", R, K, T, os, flags);
+                /* 16-step f16 inner sum (10-bit mantissa) + FP32 accumulation: error scales as ~0.015 * sqrt(K/16) */
+                float t3_tol = 0.02f * sqrtf((float)K / 16.0f);
+                check_close(name, ogot, oref, (size_t)T * os, t3_tol, 1e-2f);
+
+                pk_vk_buf_free(c, &bw); pk_vk_buf_free(c, &bf);
+                pk_vk_buf_free(c, &ba); pk_vk_buf_free(c, &bo);
+            }
+
+            free(w16_rk); free(w16_kr); free(a16);
+        }
+
+        free(wq); free(ws); free(b); free(xf); free(aq); free(ad);
+        free(o0); free(oref); free(ogot); free(fbuf);
+    }
+}
+
+/* ----------------------------------------------------------- LayerNorm --- */
+
+static void test_layernorm(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const struct { uint32_t T, D; float off; } cases[] = {
+        {  1,   64,    0.0f },
+        { 17,  512, 1000.0f }, /* large mean cancellation */
+        { 33, 1024,    0.0f },
+    };
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        uint32_t T = cases[ci].T, D = cases[ci].D, nb = D / 32u;
+        float eps = 1e-5f;
+        float *x    = xmalloc((size_t)T * D * 4);
+        float *wb   = xmalloc((size_t)2 * D * 4);
+        float *oref = xmalloc((size_t)T * D * 4);
+        float *ogot = xmalloc((size_t)T * D * 4);
+        int8_t *qref = xmalloc((size_t)T * D);
+        float  *dref = xmalloc((size_t)T * nb * 4);
+        int8_t *qgot = xmalloc((size_t)T * D);
+        float  *dgot = xmalloc((size_t)T * nb * 4);
+        uint16_t *hgot = xmalloc((size_t)T * D * 2);
+
+        for (size_t i = 0; i < (size_t)T * D; i++) x[i] = cases[ci].off + frand(3.0f);
+        for (uint32_t i = 0; i < D; i++) { wb[i] = frand(2.0f); wb[D + i] = frand(1.0f); }
+
+        kr->layernorm(oref, D, x, D, T, D, wb, wb + D, eps);
+        pk_act aref = { qref, dref, D, 32u, T };
+        kr->quantize(&aref, oref, D);
+
+        pk_vk_buf bx, bwb, bof, bou, bod;
+        pk_vk_buf_alloc(c, &bx,  (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bwb, (size_t)2 * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bof, (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bou, (size_t)T * D * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bod, (size_t)T * nb * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bx, x, (size_t)T * D * 4, 0);
+        pk_vk_buf_upload(c, &bwb, wb, (size_t)2 * D * 4, 0);
+
+        char name[96];
+
+        /* mode 0: out-of-place FP32 */
+        {
+            VkBuffer bufs[5] = { bx.buf, bwb.buf, bof.buf, bou.buf, bod.buf };
+            pk_vk_pc_ln pc = { T, D, 0, D, 0, eps };
+            run_one(r, &c->pipes.layernorm, 5, bufs, &pc, T, 1, 1);
+            pk_vk_buf_download(c, ogot, &bof, (size_t)T * D * 4, 0);
+            snprintf(name, sizeof name, "layernorm f32 T=%u D=%u off=%.0f", T, D, cases[ci].off);
+            check_close(name, ogot, oref, (size_t)T * D, 5e-4f, 1e-4f);
+        }
+
+        /* mode 1: fused PK_Q8 qb=32 */
+        {
+            VkBuffer bufs[5] = { bx.buf, bwb.buf, bof.buf, bou.buf, bod.buf };
+            pk_vk_pc_ln pc = { T, D, 0, D, 1, eps };
+            run_one(r, &c->pipes.layernorm, 5, bufs, &pc, T, 1, 1);
+            pk_vk_buf_download(c, qgot, &bou, (size_t)T * D, 0);
+            pk_vk_buf_download(c, dgot, &bod, (size_t)T * nb * 4, 0);
+            /* Compare dequantized values (allows +/-1 LSB rounding when LN differs by 1 ULP) */
+            float *dq_got = xmalloc((size_t)T * D * 4), *dq_ref = xmalloc((size_t)T * D * 4);
+            for (uint32_t t = 0; t < T; t++)
+                for (uint32_t i = 0; i < D; i++) {
+                    dq_got[t * D + i] = (float)qgot[t * D + i] * dgot[t * nb + i / 32u];
+                    dq_ref[t * D + i] = (float)qref[t * D + i] * dref[t * nb + i / 32u];
+                }
+            snprintf(name, sizeof name, "layernorm q8 T=%u D=%u", T, D);
+            check_close(name, dq_got, dq_ref, (size_t)T * D, 6e-2f, 2e-2f);
+            free(dq_got); free(dq_ref);
+        }
+
+        /* mode 2: fused FP16 */
+        {
+            VkBuffer bufs[5] = { bx.buf, bwb.buf, bof.buf, bou.buf, bod.buf };
+            pk_vk_pc_ln pc = { T, D, 0, D, 2, eps };
+            run_one(r, &c->pipes.layernorm, 5, bufs, &pc, T, 1, 1);
+            pk_vk_buf_download(c, hgot, &bou, (size_t)T * D * 2, 0);
+            for (size_t i = 0; i < (size_t)T * D; i++) ogot[i] = pk_f16_to_f32(hgot[i]);
+            snprintf(name, sizeof name, "layernorm f16 T=%u D=%u", T, D);
+            check_close(name, ogot, oref, (size_t)T * D, 5e-3f, 2e-3f);
+        }
+
+        /* mode 0 in-place (OutF == X) */
+        {
+            VkBuffer bufs[5] = { bx.buf, bwb.buf, bx.buf, bou.buf, bod.buf };
+            pk_vk_pc_ln pc = { T, D, 0, D, 0, eps };
+            run_one(r, &c->pipes.layernorm, 5, bufs, &pc, T, 1, 1);
+            pk_vk_buf_download(c, ogot, &bx, (size_t)T * D * 4, 0);
+            snprintf(name, sizeof name, "layernorm inplace T=%u D=%u", T, D);
+            check_close(name, ogot, oref, (size_t)T * D, 5e-4f, 1e-4f);
+        }
+
+        pk_vk_buf_free(c, &bx); pk_vk_buf_free(c, &bwb);
+        pk_vk_buf_free(c, &bof); pk_vk_buf_free(c, &bou); pk_vk_buf_free(c, &bod);
+        free(x); free(wb); free(oref); free(ogot); free(qref); free(dref);
+        free(qgot); free(dgot); free(hgot);
+    }
+}
+
+/* ---------------------------------------------------------- quant_cast --- */
+
+static void test_quant_cast(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const uint32_t T = 17, N = 576, nb = N / 32u;
+    float *x = xmalloc((size_t)T * N * 4);
+    float *xa = xmalloc((size_t)T * N * 4);
+    for (size_t i = 0; i < (size_t)T * N; i++) x[i] = frand(3.0f);
+    /* Edge blocks in frame 0: all-zero, sub-threshold 2^-140, tiny normal 2^-119, NaN, Inf
+     * (note: 2^-121 / 127 is a float32 subnormal which GPU shaders flush to 0 under FTZ). */
+    memset(x + 0 * 32, 0, 32 * 4);
+    for (int i = 0; i < 32; i++) x[1 * 32 + i] = 0x1p-140f * (i & 1 ? -1.0f : 1.0f);
+    for (int i = 0; i < 32; i++) x[2 * 32 + i] = 0x1p-119f * (i == 7 ? 1.0f : 0.25f);
+    x[3 * 32 + 5] = NAN;
+    x[4 * 32 + 9] = INFINITY;
+
+    pk_vk_buf bx, bu, bd;
+    pk_vk_buf_alloc(c, &bx, (size_t)T * N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    pk_vk_buf_alloc(c, &bu, (size_t)T * N * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    pk_vk_buf_alloc(c, &bd, (size_t)T * nb * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    pk_vk_buf_upload(c, &bx, x, (size_t)T * N * 4, 0);
+
+    int8_t *qref = xmalloc((size_t)T * N), *qgot = xmalloc((size_t)T * N);
+    float  *dref = xmalloc((size_t)T * nb * 4), *dgot = xmalloc((size_t)T * nb * 4);
+    uint16_t *hgot = xmalloc((size_t)T * N * 2);
+
+    for (uint32_t fl = 0; fl <= 3; fl++) {
+        for (size_t i = 0; i < (size_t)T * N; i++) xa[i] = (fl && isfinite(x[i])) ? ref_act(x[i], fl) : x[i];
+        pk_act aref = { qref, dref, N, 32u, T };
+        kr->quantize(&aref, xa, N);
+
+        VkBuffer bufs[3] = { bx.buf, bu.buf, bd.buf };
+        pk_vk_pc_qcast pc = { T, N, 0, fl };
+        run_one(r, &c->pipes.quant_cast, 3, bufs, &pc, (T * nb + 31u) / 32u, 1, 1);
+        pk_vk_buf_download(c, qgot, &bu, (size_t)T * N, 0);
+        pk_vk_buf_download(c, dgot, &bd, (size_t)T * nb * 4, 0);
+
+        char name[96];
+        snprintf(name, sizeof name, "quant_cast q8 fl=%u", fl);
+        if (fl == 0) {
+            /* Plain quantize must agree bit-for-bit on every normal scale and every int8! */
+            check_exact("quant_cast q8 edge d[0..4]", dgot, dref, 5 * 4);
+            check_exact("quant_cast q8 edge q[0..4]", qgot, qref, 5 * 32);
+            check_exact("quant_cast q8 d", dgot, dref, (size_t)T * nb * 4);
+            check_exact("quant_cast q8 q", qgot, qref, (size_t)T * N);
+        } else {
+            /* Skip NaN/Inf blocks 3,4 for activated checks */
+            float *dg = xmalloc((size_t)T * N * 4), *dr = xmalloc((size_t)T * N * 4);
+            size_t cnt = 0;
+            for (uint32_t t = 0; t < T; t++)
+                for (uint32_t b = 0; b < nb; b++) {
+                    if (t == 0 && (b == 3 || b == 4)) continue;
+                    for (uint32_t k = 0; k < 32; k++) {
+                        dg[cnt] = (float)qgot[t * N + b * 32 + k] * dgot[t * nb + b];
+                        dr[cnt] = (float)qref[t * N + b * 32 + k] * dref[t * nb + b];
+                        cnt++;
+                    }
+                }
+            check_close(name, dg, dr, cnt, 5e-2f, 2e-2f);
+            free(dg); free(dr);
+        }
+
+        /* FP16 mode (clean inputs without NaN/Inf) */
+        if (fl == 0 || fl == 2 || fl == 3) {
+            float *xc = xmalloc((size_t)T * N * 4), *xr = xmalloc((size_t)T * N * 4), *xg = xmalloc((size_t)T * N * 4);
+            for (size_t i = 0; i < (size_t)T * N; i++) {
+                xc[i] = isfinite(x[i]) ? x[i] : 0.0f;
+                xr[i] = ref_act(xc[i], fl);
+            }
+            pk_vk_buf_upload(c, &bx, xc, (size_t)T * N * 4, 0);
+            pk_vk_pc_qcast pc16 = { T, N, 1, fl };
+            run_one(r, &c->pipes.quant_cast, 3, bufs, &pc16, (T * (N / 2u) + 255u) / 256u, 1, 1);
+            pk_vk_buf_download(c, hgot, &bu, (size_t)T * N * 2, 0);
+            for (size_t i = 0; i < (size_t)T * N; i++) xg[i] = pk_f16_to_f32(hgot[i]);
+            snprintf(name, sizeof name, "quant_cast f16 fl=%u", fl);
+            check_close(name, xg, xr, (size_t)T * N, 3e-3f, 2e-3f);
+            pk_vk_buf_upload(c, &bx, x, (size_t)T * N * 4, 0);
+            free(xc); free(xr); free(xg);
+        }
+    }
+
+    pk_vk_buf_free(c, &bx); pk_vk_buf_free(c, &bu); pk_vk_buf_free(c, &bd);
+    free(x); free(xa); free(qref); free(qgot); free(dref); free(dgot); free(hgot);
+}
+
+/* ----------------------------------------------------------- conv3x3s2 --- */
+
+static void test_conv3x3s2(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const struct { uint32_t Ti, Fi, C, dw, relu; } cases[] = {
+        { 17,  16,  32, 0, 1 },
+        { 35, 128, 256, 0, 1 },
+        { 18,  64, 256, 1, 0 },
+        {  9,  32, 256, 1, 0 },
+    };
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        uint32_t Ti = cases[ci].Ti, Fi = cases[ci].Fi, C = cases[ci].C;
+        uint32_t dw = cases[ci].dw, relu = cases[ci].relu;
+        uint32_t To = (Ti + 1u) / 2u, Fo = (Fi + 1u) / 2u, cin = dw ? C : 1u;
+        size_t n_in = (size_t)Ti * Fi * cin, n_out = (size_t)To * Fo * C;
+
+        float *in   = xmalloc(n_in * 4);
+        float *wb   = xmalloc((size_t)C * 10 * 4);
+        float *oref = xmalloc(n_out * 4);
+        float *ogot = xmalloc(n_out * 4);
+        for (size_t i = 0; i < n_in; i++) in[i] = frand(2.0f);
+        for (size_t i = 0; i < (size_t)C * 10; i++) wb[i] = frand(0.5f);
+
+        kr->conv3x3s2(oref, in, 0, Ti, Fi, C, (int)dw, wb, wb + (size_t)C * 9, (int)relu, 0, To);
+
+        pk_vk_buf bi, bp, bo;
+        pk_vk_buf_alloc(c, &bi, n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bp, (size_t)C * 10 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bo, n_out * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bi, in, n_in * 4, 0);
+        pk_vk_buf_upload(c, &bp, wb, (size_t)C * 10 * 4, 0);
+
+        VkBuffer bufs[3] = { bi.buf, bp.buf, bo.buf };
+        pk_vk_pc_conv2d pc = { Ti, Fi, C, 0, C * 9u, (dw ? 1u : 0u) | (relu ? 2u : 0u) };
+        run_one(r, &c->pipes.conv3x3s2, 3, bufs, &pc, (C + 63u) / 64u, Fo, To);
+        pk_vk_buf_download(c, ogot, &bo, n_out * 4, 0);
+
+        char name[96];
+        snprintf(name, sizeof name, "conv3x3s2 Ti=%u Fi=%u C=%u dw=%u relu=%u", Ti, Fi, C, dw, relu);
+        check_close(name, ogot, oref, n_out, 1e-5f, 1e-5f);
+
+        pk_vk_buf_free(c, &bi); pk_vk_buf_free(c, &bp); pk_vk_buf_free(c, &bo);
+        free(in); free(wb); free(oref); free(ogot);
+    }
+}
+
+/* --------------------------------------------------------- conv_glu_dw --- */
+
+static void test_conv_glu_dw(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const struct { uint32_t T, D, K; } cases[] = {
+        {  1,   64, 9 },
+        {  7,   64, 5 },
+        { 16,  512, 9 },
+        { 37, 1024, 9 },
+    };
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        uint32_t T = cases[ci].T, D = cases[ci].D, K = cases[ci].K, nb = D / 32u;
+        float *in   = xmalloc((size_t)T * 2 * D * 4);
+        float *glu  = xmalloc((size_t)T * D * 4);
+        float *wb   = xmalloc((size_t)D * (K + 1) * 4);
+        float *oref = xmalloc((size_t)T * D * 4);
+        float *ogot = xmalloc((size_t)T * D * 4);
+        int8_t *qref = xmalloc((size_t)T * D), *qgot = xmalloc((size_t)T * D);
+        float  *dref = xmalloc((size_t)T * nb * 4), *dgot = xmalloc((size_t)T * nb * 4);
+        uint16_t *hgot = xmalloc((size_t)T * D * 2);
+
+        for (size_t i = 0; i < (size_t)T * 2 * D; i++) in[i] = frand(2.0f);
+        for (size_t i = 0; i < (size_t)D * (K + 1); i++) wb[i] = frand(0.5f);
+
+        kr->glu(glu, D, in, 2 * D, T, D);
+        kr->dwconv(oref, D, glu, D, T, D, wb, wb + (size_t)D * K, K);
+        pk_act aref = { qref, dref, D, 32u, T };
+        kr->quantize(&aref, oref, D);
+
+        pk_vk_buf bi, bp, bof, bou, bod;
+        pk_vk_buf_alloc(c, &bi,  (size_t)T * 2 * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bp,  (size_t)D * (K + 1) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bof, (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bou, (size_t)T * D * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bod, (size_t)T * nb * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bi, in, (size_t)T * 2 * D * 4, 0);
+        pk_vk_buf_upload(c, &bp, wb, (size_t)D * (K + 1) * 4, 0);
+
+        VkBuffer bufs[5] = { bi.buf, bp.buf, bof.buf, bou.buf, bod.buf };
+        char name[96];
+
+        /* mode 0: FP32 */
+        pk_vk_pc_gludw pc0 = { T, D, K, 0, D * K, 0, T, 0, 0, 0 };
+        run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc0, D / 32u, (T + 15u) / 16u, 1);
+        pk_vk_buf_download(c, ogot, &bof, (size_t)T * D * 4, 0);
+        snprintf(name, sizeof name, "conv_glu_dw f32 T=%u D=%u K=%u", T, D, K);
+        check_close(name, ogot, oref, (size_t)T * D, 1e-4f, 1e-4f);
+
+        /* mode 1: PK_Q8 */
+        pk_vk_pc_gludw pc1 = { T, D, K, 0, D * K, 1, T, 0, 0, 0 };
+        run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc1, D / 32u, (T + 15u) / 16u, 1);
+        pk_vk_buf_download(c, qgot, &bou, (size_t)T * D, 0);
+        pk_vk_buf_download(c, dgot, &bod, (size_t)T * nb * 4, 0);
+        float *dg = xmalloc((size_t)T * D * 4), *dr = xmalloc((size_t)T * D * 4);
+        for (uint32_t t = 0; t < T; t++)
+            for (uint32_t d = 0; d < D; d++) {
+                dg[t * D + d] = (float)qgot[t * D + d] * dgot[t * nb + d / 32u];
+                dr[t * D + d] = (float)qref[t * D + d] * dref[t * nb + d / 32u];
+            }
+        snprintf(name, sizeof name, "conv_glu_dw q8 T=%u D=%u K=%u", T, D, K);
+        check_close(name, dg, dr, (size_t)T * D, 5e-2f, 2e-2f);
+        free(dg); free(dr);
+
+        /* mode 2: FP16 */
+        pk_vk_pc_gludw pc2 = { T, D, K, 0, D * K, 2, T, 0, 0, 0 };
+        run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc2, D / 32u, (T + 15u) / 16u, 1);
+        pk_vk_buf_download(c, hgot, &bou, (size_t)T * D * 2, 0);
+        for (size_t i = 0; i < (size_t)T * D; i++) ogot[i] = pk_f16_to_f32(hgot[i]);
+        snprintf(name, sizeof name, "conv_glu_dw f16 T=%u D=%u K=%u", T, D, K);
+        check_close(name, ogot, oref, (size_t)T * D, 4e-3f, 2e-3f);
+
+        pk_vk_buf_free(c, &bi); pk_vk_buf_free(c, &bp);
+        pk_vk_buf_free(c, &bof); pk_vk_buf_free(c, &bou); pk_vk_buf_free(c, &bod);
+        free(in); free(glu); free(wb); free(oref); free(ogot);
+        free(qref); free(qgot); free(dref); free(dgot); free(hgot);
+    }
+
+    /* Uneven multi-chunk batch B=3: T = {37, 19, 7} packed with stride 37 */
+    {
+        const uint32_t B = 3, Ts[4] = { 37, 19, 7, 0 }, Ts_max = 37, D = 128, K = 9, nb = D / 32u;
+        const size_t tot = (size_t)B * Ts_max;
+        float *in   = xmalloc(tot * 2 * D * 4);
+        float *glu  = xmalloc((size_t)Ts_max * D * 4);
+        float *wb   = xmalloc((size_t)D * (K + 1) * 4);
+        float *oref = xmalloc(tot * D * 4);
+        float *ogot = xmalloc(tot * D * 4);
+        int8_t *qgot = xmalloc(tot * D);
+        float  *dgot = xmalloc(tot * nb * 4);
+
+        for (size_t i = 0; i < tot * 2 * D; i++) in[i] = frand(2.0f);
+        for (size_t i = 0; i < (size_t)D * (K + 1); i++) wb[i] = frand(0.5f);
+
+        for (uint32_t b = 0; b < B; b++) {
+            uint32_t T = Ts[b];
+            kr->glu(glu, D, in + (size_t)b * Ts_max * 2 * D, 2 * D, T, D);
+            kr->dwconv(oref + (size_t)b * Ts_max * D, D, glu, D, T, D, wb, wb + (size_t)D * K, K);
+            /* Padding frames [T, Ts_max) must be zero-filled by shader */
+            memset(oref + ((size_t)b * Ts_max + T) * D, 0, (size_t)(Ts_max - T) * D * 4);
+        }
+
+        pk_vk_buf bi, bp, bof, bou, bod;
+        pk_vk_buf_alloc(c, &bi,  tot * 2 * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bp,  (size_t)D * (K + 1) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bof, tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bou, tot * D * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bod, tot * nb * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bi, in, tot * 2 * D * 4, 0);
+        pk_vk_buf_upload(c, &bp, wb, (size_t)D * (K + 1) * 4, 0);
+
+        VkBuffer bufs[5] = { bi.buf, bp.buf, bof.buf, bou.buf, bod.buf };
+        pk_vk_pc_gludw pc0 = { Ts_max, D, K, 0, D * K, 0, Ts[0], Ts[1], Ts[2], Ts[3] };
+        run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc0, D / 32u, (Ts_max + 15u) / 16u, B);
+        pk_vk_buf_download(c, ogot, &bof, tot * D * 4, 0);
+        check_close("conv_glu_dw batch B=3 f32", ogot, oref, tot * D, 1e-4f, 1e-4f);
+
+        pk_vk_pc_gludw pc1 = { Ts_max, D, K, 0, D * K, 1, Ts[0], Ts[1], Ts[2], Ts[3] };
+        run_one(r, &c->pipes.conv_glu_dw, 5, bufs, &pc1, D / 32u, (Ts_max + 15u) / 16u, B);
+        pk_vk_buf_download(c, qgot, &bou, tot * D, 0);
+        pk_vk_buf_download(c, dgot, &bod, tot * nb * 4, 0);
+        for (size_t t = 0; t < tot; t++)
+            for (uint32_t d = 0; d < D; d++)
+                ogot[t * D + d] = (float)qgot[t * D + d] * dgot[t * nb + d / 32u];
+        check_close("conv_glu_dw batch B=3 q8", ogot, oref, tot * D, 5e-2f, 2e-2f);
+
+        pk_vk_buf_free(c, &bi); pk_vk_buf_free(c, &bp);
+        pk_vk_buf_free(c, &bof); pk_vk_buf_free(c, &bou); pk_vk_buf_free(c, &bod);
+        free(in); free(glu); free(wb); free(oref); free(ogot); free(qgot); free(dgot);
+    }
+}
+
+/* ------------------------------------------------------------- pos_emb --- */
+
+static void test_pos_emb(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const uint32_t T = 47, D = 1024, R = 2 * T - 1;
+    float *freq = xmalloc((D / 2) * 4);
+    float *oref = xmalloc((size_t)R * D * 4);
+    float *ogot = xmalloc((size_t)R * D * 4);
+    for (uint32_t k = 0; k < D / 2; k++) freq[k] = expf(-(float)k * logf(10000.0f) / (float)(D / 2));
+    for (uint32_t rr = 0; rr < R; rr++) {
+        float pos = (float)((int64_t)T - 1 - rr);
+        for (uint32_t k = 0; k < D / 2; k++)
+            pk_sincosf(pos * freq[k], &oref[(size_t)rr * D + 2 * k], &oref[(size_t)rr * D + 2 * k + 1]);
+    }
+    pk_vk_buf bp, bo;
+    pk_vk_buf_alloc(c, &bp, (D / 2) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    pk_vk_buf_alloc(c, &bo, (size_t)R * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    pk_vk_buf_upload(c, &bp, freq, (D / 2) * 4, 0);
+
+    VkBuffer bufs[2] = { bp.buf, bo.buf };
+    pk_vk_pc_pos pc = { T, D, 0, 0 };
+    run_one(r, &c->pipes.pos_emb, 2, bufs, &pc, (R * (D / 2u) + 255u) / 256u, 1, 1);
+    pk_vk_buf_download(c, ogot, &bo, (size_t)R * D * 4, 0);
+    check_close("pos_emb T=47 D=1024", ogot, oref, (size_t)R * D, 1e-4f, 1e-4f);
+
+    pk_vk_buf_free(c, &bp); pk_vk_buf_free(c, &bo);
+    free(freq); free(oref); free(ogot);
+}
+
+/* ------------------------------------------------------------ rel_attn --- */
+
+static void test_rel_attn(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const struct { uint32_t T, H, dk; } cases[] = {
+        {  1, 4,  16 },
+        { 15, 4,  16 },
+        { 16, 4,  16 },
+        { 17, 4,  16 },
+        { 37, 4,  16 },
+        { 17, 8, 128 },
+        { 45, 8, 128 },
+    };
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        uint32_t T = cases[ci].T, H = cases[ci].H, dk = cases[ci].dk, D = H * dk, R = 2 * T - 1;
+        float scale = 1.0f / sqrtf((float)dk);
+        float *Q = xmalloc((size_t)T * D * 4), *K = xmalloc((size_t)T * D * 4), *V = xmalloc((size_t)T * D * 4);
+        float *P = xmalloc((size_t)R * D * 4), *buv = xmalloc((size_t)2 * D * 4);
+        float *oref = xmalloc((size_t)T * D * 4), *ogot = xmalloc((size_t)T * D * 4);
+        float *sc = xmalloc(T * 4);
+
+        for (size_t i = 0; i < (size_t)T * D; i++) { Q[i] = frand(1.0f); K[i] = frand(1.0f); V[i] = frand(1.0f); }
+        for (size_t i = 0; i < (size_t)R * D; i++) P[i] = frand(1.0f);
+        for (size_t i = 0; i < (size_t)2 * D; i++) buv[i] = frand(0.5f);
+
+        for (uint32_t h = 0; h < H; h++) {
+            uint32_t ho = h * dk;
+            for (uint32_t i = 0; i < T; i++) {
+                for (uint32_t j = 0; j < T; j++) {
+                    double s1 = 0.0, s2 = 0.0;
+                    uint32_t pr = T - 1 - i + j;
+                    for (uint32_t d = 0; d < dk; d++) {
+                        s1 += (double)(Q[i * D + ho + d] + buv[ho + d]) * K[j * D + ho + d];
+                        s2 += (double)(Q[i * D + ho + d] + buv[D + ho + d]) * P[pr * D + ho + d];
+                    }
+                    sc[j] = (float)(s1 + s2);
+                }
+                kr->softmax(sc, T, scale);
+                for (uint32_t d = 0; d < dk; d++) {
+                    double acc = 0.0;
+                    for (uint32_t j = 0; j < T; j++) acc += (double)sc[j] * V[j * D + ho + d];
+                    oref[i * D + ho + d] = (float)acc;
+                }
+            }
+        }
+
+        pk_vk_buf bq, bk, bv, bp, bbuv, bo;
+        pk_vk_buf_alloc(c, &bq,   (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bk,   (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bv,   (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bp,   (size_t)R * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bbuv, (size_t)2 * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bo,   (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bq, Q, (size_t)T * D * 4, 0);
+        pk_vk_buf_upload(c, &bk, K, (size_t)T * D * 4, 0);
+        pk_vk_buf_upload(c, &bv, V, (size_t)T * D * 4, 0);
+        pk_vk_buf_upload(c, &bp, P, (size_t)R * D * 4, 0);
+        pk_vk_buf_upload(c, &bbuv, buv, (size_t)2 * D * 4, 0);
+
+        VkBuffer bufs[6] = { bq.buf, bk.buf, bv.buf, bp.buf, bbuv.buf, bo.buf };
+        pk_vk_pc_relattn pc = { T, D, H, dk, 0, D, scale, T, 0, 0, 0 };
+        run_one(r, &c->pipes.rel_attn, 6, bufs, &pc, H, (T + 31u) / 32u, 1);
+        pk_vk_buf_download(c, ogot, &bo, (size_t)T * D * 4, 0);
+
+        char name[96];
+        snprintf(name, sizeof name, "rel_attn T=%u H=%u dk=%u", T, H, dk);
+        check_close(name, ogot, oref, (size_t)T * D, 2e-5f, 2e-5f);
+
+        pk_vk_buf_free(c, &bq); pk_vk_buf_free(c, &bk); pk_vk_buf_free(c, &bv);
+        pk_vk_buf_free(c, &bp); pk_vk_buf_free(c, &bbuv); pk_vk_buf_free(c, &bo);
+        free(Q); free(K); free(V); free(P); free(buv); free(oref); free(ogot); free(sc);
+    }
+
+    /* Uneven multi-chunk batch B=3: T = {37, 19, 7} sharing P(T_stride=37) */
+    {
+        const uint32_t B = 3, Ts[4] = { 37, 19, 7, 0 }, Ts_max = 37;
+        const uint32_t H = 8, dk = 128, D = H * dk, R = 2 * Ts_max - 1;
+        const size_t tot = (size_t)B * Ts_max;
+        const float scale = 1.0f / sqrtf((float)dk);
+        float *Q = xmalloc(tot * D * 4), *K = xmalloc(tot * D * 4), *V = xmalloc(tot * D * 4);
+        float *P = xmalloc((size_t)R * D * 4), *buv = xmalloc((size_t)2 * D * 4);
+        float *oref = xmalloc(tot * D * 4), *ogot = xmalloc(tot * D * 4);
+        float *sc = xmalloc(Ts_max * 4);
+
+        for (size_t i = 0; i < tot * D; i++) { Q[i] = frand(1.0f); K[i] = frand(1.0f); V[i] = frand(1.0f); }
+        for (size_t i = 0; i < (size_t)R * D; i++) P[i] = frand(1.0f);
+        for (size_t i = 0; i < (size_t)2 * D; i++) buv[i] = frand(0.5f);
+
+        for (uint32_t b = 0; b < B; b++) {
+            uint32_t T = Ts[b];
+            size_t base = (size_t)b * Ts_max;
+            for (uint32_t h = 0; h < H; h++) {
+                uint32_t ho = h * dk;
+                for (uint32_t i = 0; i < T; i++) {
+                    for (uint32_t j = 0; j < T; j++) {
+                        double s1 = 0.0, s2 = 0.0;
+                        uint32_t pr = Ts_max - 1 - i + j;
+                        for (uint32_t d = 0; d < dk; d++) {
+                            s1 += (double)(Q[(base + i) * D + ho + d] + buv[ho + d]) * K[(base + j) * D + ho + d];
+                            s2 += (double)(Q[(base + i) * D + ho + d] + buv[D + ho + d]) * P[pr * D + ho + d];
+                        }
+                        sc[j] = (float)(s1 + s2);
+                    }
+                    kr->softmax(sc, T, scale);
+                    for (uint32_t d = 0; d < dk; d++) {
+                        double acc = 0.0;
+                        for (uint32_t j = 0; j < T; j++) acc += (double)sc[j] * V[(base + j) * D + ho + d];
+                        oref[(base + i) * D + ho + d] = (float)acc;
+                    }
+                }
+            }
+            memset(oref + (base + T) * D, 0, (size_t)(Ts_max - T) * D * 4);
+        }
+
+        pk_vk_buf bq, bk, bv, bp, bbuv, bo;
+        pk_vk_buf_alloc(c, &bq,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bk,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bv,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bp,   (size_t)R * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bbuv, (size_t)2 * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bo,   tot * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bq, Q, tot * D * 4, 0);
+        pk_vk_buf_upload(c, &bk, K, tot * D * 4, 0);
+        pk_vk_buf_upload(c, &bv, V, tot * D * 4, 0);
+        pk_vk_buf_upload(c, &bp, P, (size_t)R * D * 4, 0);
+        pk_vk_buf_upload(c, &bbuv, buv, (size_t)2 * D * 4, 0);
+
+        VkBuffer bufs[6] = { bq.buf, bk.buf, bv.buf, bp.buf, bbuv.buf, bo.buf };
+        pk_vk_pc_relattn pc = { Ts_max, D, H, dk, 0, D, scale, Ts[0], Ts[1], Ts[2], Ts[3] };
+        run_one(r, &c->pipes.rel_attn, 6, bufs, &pc, H, (Ts_max + 31u) / 32u, B);
+        pk_vk_buf_download(c, ogot, &bo, tot * D * 4, 0);
+        check_close("rel_attn batch B=3 H=8 dk=128", ogot, oref, tot * D, 2e-5f, 2e-5f);
+
+        pk_vk_buf_free(c, &bq); pk_vk_buf_free(c, &bk); pk_vk_buf_free(c, &bv);
+        pk_vk_buf_free(c, &bp); pk_vk_buf_free(c, &bbuv); pk_vk_buf_free(c, &bo);
+        free(Q); free(K); free(V); free(P); free(buv); free(oref); free(ogot); free(sc);
+    }
+}
+
+/* ----------------------------------------------------------- rope_attn --- */
+
+static void test_rope_attn(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    const struct { uint32_t T, H, dk; } cases[] = {
+        {  1, 4, 16 },
+        { 15, 4, 16 },
+        { 17, 4, 16 },
+        { 35, 8, 64 },
+        { 45, 8, 64 },
+    };
+    for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+        uint32_t T = cases[ci].T, H = cases[ci].H, dk = cases[ci].dk, D = H * dk, h2 = dk / 2u;
+        float scale = 1.0f / sqrtf((float)dk);
+        float *Q = xmalloc((size_t)T * D * 4), *K = xmalloc((size_t)T * D * 4), *V = xmalloc((size_t)T * D * 4);
+        float *Qr = xmalloc((size_t)T * D * 4), *Kr = xmalloc((size_t)T * D * 4);
+        float *cosr = xmalloc((size_t)T * h2 * 4), *sinr = xmalloc((size_t)T * h2 * 4);
+        float *oref = xmalloc((size_t)T * D * 4), *ogot = xmalloc((size_t)T * D * 4);
+        float *sc = xmalloc(T * 4);
+
+        for (size_t i = 0; i < (size_t)T * D; i++) { Q[i] = frand(1.0f); K[i] = frand(1.0f); V[i] = frand(1.0f); }
+        for (uint32_t t = 0; t < T; t++)
+            for (uint32_t k = 0; k < h2; k++) {
+                float f = powf(10000.0f, -2.0f * (float)k / (float)dk);
+                pk_sincosf((float)t * f, &sinr[t * h2 + k], &cosr[t * h2 + k]);
+            }
+
+        for (uint32_t t = 0; t < T; t++)
+            for (uint32_t h = 0; h < H; h++) {
+                uint32_t ho = h * dk;
+                for (uint32_t k = 0; k < h2; k++) {
+                    float cc = cosr[t * h2 + k], ss = sinr[t * h2 + k];
+                    float qa = Q[t * D + ho + k], qb = Q[t * D + ho + k + h2];
+                    Qr[t * D + ho + k]      = qa * cc - qb * ss;
+                    Qr[t * D + ho + k + h2] = qb * cc + qa * ss;
+                    float ka = K[t * D + ho + k], kb = K[t * D + ho + k + h2];
+                    Kr[t * D + ho + k]      = ka * cc - kb * ss;
+                    Kr[t * D + ho + k + h2] = kb * cc + ka * ss;
+                }
+            }
+
+        for (uint32_t h = 0; h < H; h++) {
+            uint32_t ho = h * dk;
+            for (uint32_t i = 0; i < T; i++) {
+                for (uint32_t j = 0; j < T; j++) {
+                    double s = 0.0;
+                    for (uint32_t d = 0; d < dk; d++) s += (double)Qr[i * D + ho + d] * Kr[j * D + ho + d];
+                    sc[j] = (float)s;
+                }
+                kr->softmax(sc, T, scale);
+                for (uint32_t d = 0; d < dk; d++) {
+                    double acc = 0.0;
+                    for (uint32_t j = 0; j < T; j++) acc += (double)sc[j] * V[j * D + ho + d];
+                    oref[i * D + ho + d] = (float)acc;
+                }
+            }
+        }
+
+        pk_vk_buf bq, bk, bv, bc, bs, bo;
+        pk_vk_buf_alloc(c, &bq, (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bk, (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bv, (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bc, (size_t)T * h2 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bs, (size_t)T * h2 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bo, (size_t)T * D * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bq, Q, (size_t)T * D * 4, 0);
+        pk_vk_buf_upload(c, &bk, K, (size_t)T * D * 4, 0);
+        pk_vk_buf_upload(c, &bv, V, (size_t)T * D * 4, 0);
+        pk_vk_buf_upload(c, &bc, cosr, (size_t)T * h2 * 4, 0);
+        pk_vk_buf_upload(c, &bs, sinr, (size_t)T * h2 * 4, 0);
+
+        VkBuffer bufs[6] = { bq.buf, bk.buf, bv.buf, bc.buf, bs.buf, bo.buf };
+        pk_vk_pc_ropeattn pc = { T, D, H, dk, scale };
+        run_one(r, &c->pipes.rope_attn, 6, bufs, &pc, H, (T + 31u) / 32u, 1);
+        pk_vk_buf_download(c, ogot, &bo, (size_t)T * D * 4, 0);
+
+        char name[96];
+        snprintf(name, sizeof name, "rope_attn T=%u H=%u dk=%u", T, H, dk);
+        check_close(name, ogot, oref, (size_t)T * D, 2e-5f, 2e-5f);
+
+        pk_vk_buf_free(c, &bq); pk_vk_buf_free(c, &bk); pk_vk_buf_free(c, &bv);
+        pk_vk_buf_free(c, &bc); pk_vk_buf_free(c, &bs); pk_vk_buf_free(c, &bo);
+        free(Q); free(K); free(V); free(Qr); free(Kr); free(cosr); free(sinr); free(oref); free(ogot); free(sc);
+    }
+}
+
+/* ------------------------------------------------------------ diar_ops --- */
+
+static void test_diar_ops(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    /* mode 0: 3-frame taps */
+    {
+        const uint32_t T = 17, P = 192;
+        float *in   = xmalloc((size_t)T * P * 4);
+        float *oref = xmalloc((size_t)T * 3 * P * 4);
+        float *ogot = xmalloc((size_t)T * 3 * P * 4);
+        for (size_t i = 0; i < (size_t)T * P; i++) in[i] = frand(2.0f);
+        for (uint32_t t = 0; t < T; t++)
+            for (uint32_t k = 0; k < 3; k++) {
+                int src = (int)t + (int)k - 1;
+                if (src >= 0 && src < (int)T)
+                    memcpy(oref + (t * 3 + k) * P, in + (size_t)src * P, P * 4);
+            }
+        pk_vk_buf bi, bo;
+        pk_vk_buf_alloc(c, &bi, (size_t)T * P * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bo, (size_t)T * 3 * P * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bi, in, (size_t)T * P * 4, 0);
+
+        VkBuffer bufs[2] = { bi.buf, bo.buf };
+        pk_vk_pc_diarop pc = { T, P, 0, 0 };
+        run_one(r, &c->pipes.diar_ops, 2, bufs, &pc, (T * 3 * P + 255u) / 256u, 1, 1);
+        pk_vk_buf_download(c, ogot, &bo, (size_t)T * 3 * P * 4, 0);
+        check_exact("diar_ops taps T=17 P=192", ogot, oref, (size_t)T * 3 * P * 4);
+
+        pk_vk_buf_free(c, &bi); pk_vk_buf_free(c, &bo);
+        free(in); free(oref); free(ogot);
+    }
+    /* mode 1: sigmoid + strip S16 -> S */
+    {
+        const uint32_t N = 136, S = 8, S16 = 16;
+        float *in   = xmalloc((size_t)N * S16 * 4);
+        float *oref = xmalloc((size_t)N * S * 4);
+        float *ogot = xmalloc((size_t)N * S * 4);
+        for (size_t i = 0; i < (size_t)N * S16; i++) in[i] = frand(6.0f);
+        for (uint32_t n = 0; n < N; n++)
+            for (uint32_t s = 0; s < S; s++)
+                oref[n * S + s] = pk_sigmoidf(in[n * S16 + s]);
+
+        pk_vk_buf bi, bo;
+        pk_vk_buf_alloc(c, &bi, (size_t)N * S16 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_alloc(c, &bo, (size_t)N * S * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        pk_vk_buf_upload(c, &bi, in, (size_t)N * S16 * 4, 0);
+
+        VkBuffer bufs[2] = { bi.buf, bo.buf };
+        pk_vk_pc_diarop pc = { N, S, S16, 1 };
+        run_one(r, &c->pipes.diar_ops, 2, bufs, &pc, (N * S + 255u) / 256u, 1, 1);
+        pk_vk_buf_download(c, ogot, &bo, (size_t)N * S * 4, 0);
+        check_close("diar_ops sigmoid N=136 S=8", ogot, oref, (size_t)N * S, 1e-6f, 1e-6f);
+
+        pk_vk_buf_free(c, &bi); pk_vk_buf_free(c, &bo);
+        free(in); free(oref); free(ogot);
+    }
+}
+
+/* pk_vk_submit_done's answer is whether a submission reached its last
+ * command (gpu/vk_device.c). A driver that stops one early cannot be had
+ * on request; a submission recorded without that command can, and is the
+ * same to pk_vk_submit_done: refused, where the one that has it passes. */
+static void test_submit_done(vk_runner *r) {
+    pk_vk_ctx *c = r->c;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
+    for (int with = 1; with >= 0; with--) {
+        c->vkResetCommandBuffer(r->cmd, 0);
+        c->vkBeginCommandBuffer(r->cmd, &bi);
+        const int recorded = with ? pk_vk_cmd_done(c, r->cmd) : 0;
+        c->vkEndCommandBuffer(r->cmd);
+        const int rc = recorded == 0 ? pk_vk_submit_done(c, r->cmd, r->fen) : -2;
+        g_cases++;
+        if (rc != (with ? 0 : -1)) {
+            g_fail++;
+            printf("FAIL submit_done: a submission %s its last command answered %d\n", with ? "with" : "without", rc);
+        }
+    }
+}
+
+int main(void) {
+    kr = &pk_kernels_ref;
+
+    pk_gpu_info info;
+    pk_vk_ctx *c = pk_vk_acquire(PK_GPU_MODE_FORCE, &info);
+    if (!c) {
+        printf("vkcheck: no Vulkan GPU (%s) - skipped\n", info.reason[0] ? info.reason : "none");
+        return 0;
+    }
+    if (pk_vk_ensure_pipes(c) != 0) {
+        fprintf(stderr, "vkcheck: failed to create pipelines on %s\n", info.device);
+        return 1;
+    }
+
+    vk_runner r;
+    if (runner_init(&r, c) != 0) {
+        fprintf(stderr, "vkcheck: runner_init failed\n");
+        return 1;
+    }
+
+    test_gemm(&r);
+    test_layernorm(&r);
+    test_quant_cast(&r);
+    test_conv3x3s2(&r);
+    test_conv_glu_dw(&r);
+    test_pos_emb(&r);
+    test_rel_attn(&r);
+    test_rope_attn(&r);
+    test_diar_ops(&r);
+    test_submit_done(&r);
+
+    runner_free(&r);
+    printf("vkcheck: %s (%s, T1=%d T2=%d T3=%d), %d checks: %s\n",
+           info.device, info.driver,
+           c->pipes.gemm_t1.pipe != 0, c->pipes.gemm_t2.pipe != 0, c->pipes.gemm_t3.pipe != 0,
+           g_cases, g_fail ? "FAIL" : "ok");
+    if (g_t2_n)
+        printf("vkcheck: tier 2 is not ref's bits on this GPU: %zu of %zu values off, by %.1e at most, held to 1e-4\n",
+               g_t2_off, g_t2_n, (double)g_t2_far);
+    return g_fail ? 1 : 0;
+}
+#endif

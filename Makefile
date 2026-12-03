@@ -148,10 +148,10 @@ ifeq ($(PROFILE),1)
   CFLAGS += -DPK_PROFILE
 endif
 
-INC := -Icore -Ibackend -Inpu
-LIB_SRC := core/model.c core/os.c core/pool.c core/passes.c core/mel.c core/encoder.c core/diar.c core/speakers.c core/hold.c core/decoder.c \
+INC := -Icore -Ibackend -Inpu -Igpu
+LIB_SRC := core/model.c core/env.c core/os.c core/pool.c core/passes.c core/mel.c core/encoder.c core/diar.c core/speakers.c core/hold.c core/decoder.c \
            core/tokens.c core/asr.c core/transcribe.c core/vad.c core/segment.c core/wav.c core/resample.c core/captions.c core/sentences.c \
-           core/language.c core/embed.c core/voices.c
+           core/language.c core/embed.c core/voices.c gpu/gpu.c
 BACK_OBJ := $(foreach b,$(BACKENDS) ref,backend/$(b)/kernels.o) backend/kernels.o
 LIB_OBJ := $(LIB_SRC:.c=.o) $(BACK_OBJ)
 HAVE := $(foreach b,$(BACKENDS),-DPK_HAVE_$(subst -,_,$(b)))
@@ -159,7 +159,7 @@ $(foreach b,$(BACKENDS),$(eval backend/$(b)/kernels.o backend/$(b)/kernels.pic.o
 backend/kernels.o backend/kernels.pic.o: CFLAGS += $(HAVE)
 
 # make ANE=1 (macOS 15 or later): the encoder on the Neural Engine through
-# Core ML, for a transcriber given a compiled model (--npu, pk_asr_use_encoder):
+# Core ML, for a transcriber given a compiled model (--npu, --encoder, pk_asr_use_encoder):
 # npu/ane.h, tools/ane/encoder.py
 ifeq ($(ANE),1)
   LIB_OBJ += npu/ane.o
@@ -173,8 +173,8 @@ npu/ane.pic.o: npu/ane.m npu/ane.h
 
 # make QNN=1 QNN_SDK=<Qualcomm's AI Runtime SDK> (Android or Windows on a
 # Snapdragon): the encoder on the Hexagon NPU through QNN, for a
-# transcriber given a graph (--npu, pk_asr_use_encoder) or asked to build
-# one (--qnn, pk_asr_use_qnn): npu/qnn.h. QNN's libraries are loaded at
+# transcriber given a graph (--npu, --encoder, pk_asr_use_encoder) or asked to
+# build one (--npu with none beside the model, pk_asr_use_qnn): npu/qnn.h. QNN's libraries are loaded at
 # run time, so only npu/qnn.o sees the SDK's headers, and the SDK's own
 # files (Qualcomm's license: in an application, not on their own) stay out
 # of this tree.
@@ -198,11 +198,25 @@ npu/qnn.o: npu/qnn.c
 npu/qnn.pic.o: npu/qnn.c
 	$(QNN_CC) $(PIC) -c $< -o $@
 
-# The objects hold the options they were compiled with (-DPK_ANE, -DPK_QNN):
-# build.opts names them, rewritten only when they change, so that a build
-# with others compiles its objects again rather than link the last build's
-# (a plain build after a QNN=1 one: undefined pk_qnn_*)
-BUILD_OPTS := ANE=$(ANE) QNN=$(QNN)
+# Opportunistic Vulkan GPU acceleration (gpu/): on by default on Linux and
+# Windows, off by default on macOS (ANE + SME2) and Android cross-builds.
+# Zero build-time Vulkan SDK dependencies (uses gpu/vk_min.h) and lazy runtime
+# dlopen/LoadLibraryA loading. Override with VULKAN=0 or VULKAN=1.
+IS_ANDROID := $(findstring android,$(shell $(CC) -dumpmachine 2>/dev/null))
+VULKAN ?= $(if $(or $(filter Darwin,$(UNAME_S)),$(IS_ANDROID)),0,1)
+ifeq ($(VULKAN),1)
+  LIB_OBJ += gpu/vk_device.o gpu/vk_parakeet.o gpu/vk_diar.o
+  CFLAGS  += -DPK_VULKAN
+  ifeq ($(filter MINGW% MSYS% UCRT% CLANG% Darwin,$(UNAME_S)),)
+    LDLIBS += -ldl
+  endif
+endif
+
+# The objects hold the options they were compiled with (-DPK_ANE, -DPK_QNN,
+# -DPK_VULKAN): build.opts names them, rewritten only when they change, so
+# that a build with others compiles its objects again rather than link the
+# last build's.
+BUILD_OPTS := ANE=$(ANE) QNN=$(QNN) VULKAN=$(VULKAN)
 build.opts: FORCE
 	@[ "$$(cat $@ 2> /dev/null)" = "$(BUILD_OPTS)" ] || echo "$(BUILD_OPTS)" > $@
 FORCE:
@@ -277,8 +291,8 @@ MODEL ?= models/parakeet-tdt-0.6b-v2.pkf
 TINY  := tests/data/tiny.pkf
 TINY_DIAR := tests/data/tiny-diar.pkf
 TINY_EMBED := tests/data/tiny-embed.pkf
-TESTS := tests/kcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
-         tests/chunkcheck tests/pathcheck tests/transcheck tests/growcheck tests/holdcheck tests/sentcheck tests/streamcheck \
+TESTS := tests/kcheck tests/vkcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
+         tests/chunkcheck tests/pathcheck tests/transcheck tests/growcheck tests/holdcheck tests/gpucheck tests/sentcheck tests/streamcheck \
          tests/editioncheck tests/voicecheck
 BENCHES := tests/q8bench tests/gemmbench tests/spinbench
 
@@ -286,6 +300,8 @@ BENCHES := tests/q8bench tests/gemmbench tests/spinbench
 # for bit, in one binary.
 tests/kcheck: tests/kcheck.c $(LIB_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/kcheck.c $(LIB_OBJ) $(LDLIBS)
+tests/vkcheck: tests/vkcheck.c $(LIB_OBJ)
+	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/vkcheck.c $(LIB_OBJ) $(LDLIBS)
 # q8check the int8 product of each at its edges, every operand at a guard page
 tests/q8check: tests/q8check.c $(BACK_OBJ) core/os.o
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/q8check.c $(BACK_OBJ) core/os.o $(LDLIBS)
@@ -303,6 +319,8 @@ tests/voicecheck: tests/voicecheck.c $(LIB_OBJ)
 
 tests/holdcheck: tests/holdcheck.c $(LIB_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/holdcheck.c $(LIB_OBJ) $(LDLIBS)
+tests/gpucheck: tests/gpucheck.c $(LIB_OBJ)
+	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/gpucheck.c $(LIB_OBJ) $(LDLIBS)
 # transcheck includes core/transcribe.c itself, for its static parts
 tests/transcheck: tests/transcheck.c core/transcribe.c $(LIB_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/transcheck.c $(filter-out core/transcribe.o,$(LIB_OBJ)) $(LDLIBS)
@@ -375,9 +393,8 @@ check-c: pktito-c $(TESTS) examples/transcribe
 PYNEMO ?= $(firstword $(wildcard .venv-nemo/bin/python) $(PYTHON))
 SILERO ?= $(firstword $(wildcard $(SRC)/silero-vad-master) $(wildcard $(SRC)/silero-vad))
 PYTESTS := tests/tokcheck tests/segcheck tests/rscheck
-tests/tokcheck: tests/tokcheck.c core/model.o core/os.o core/tokens.o $(BACK_OBJ)
-	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/tokcheck.c core/model.o core/os.o core/tokens.o \
-	  $(BACK_OBJ) $(LDLIBS)
+tests/tokcheck: tests/tokcheck.c libpktito.a
+	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/tokcheck.c libpktito.a $(LDLIBS)
 tests/segcheck: tests/segcheck.c core/segment.o
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/segcheck.c core/segment.o $(LDLIBS)
 tests/rscheck: tests/rscheck.c core/resample.o core/os.o $(BACK_OBJ)
@@ -464,7 +481,7 @@ check-math: tests/mathcheck
 # library or the archive: each whose language is here must print test.wav's
 # transcript as ./pktito-c --no-context --no-retry does, as check-c holds
 # examples/transcribe to it, and one whose language is not is skipped with a
-# line (examples/check.sh). With ENCODER, an NPU's (--npu), the CLI and
+# line (examples/check.sh). With ENCODER, an NPU's (--encoder), the CLI and
 # every example run on it, examples/transcribe too.
 # Apart from check, since they are examples of the wiring, not the library:
 # a language missing or changed on a board is no reason to hold up a commit.
@@ -486,7 +503,7 @@ FUZZ_CFLAGS  := $(FUZZ_SAN) -std=c11 -ffp-contract=off -fno-math-errno -Wall -We
 FUZZ_NAMES   := pkf_bytes wav_bytes resample state audio_pipeline model_semantic diar
 FUZZ_BINS    := $(addprefix $(FUZZ_DIR)/,$(FUZZ_NAMES))
 FUZZ_KERNELS := backend/ref/kernels.c backend/kernels.c
-FUZZ_REF     := $(FUZZ_KERNELS) core/os.c
+FUZZ_REF     := $(FUZZ_KERNELS) core/os.c core/env.c
 # Every header, for each target: one clang call compiles and links a target,
 # and -MMD keeps only its last source's dependencies.
 FUZZ_HDRS    := $(wildcard core/*.h backend/*.h backend/*/*.h tests/fuzz/*.h)
@@ -505,8 +522,8 @@ FUZZ_ONE = ASAN_OPTIONS=detect_leaks=1$${ASAN_OPTIONS:+:$$ASAN_OPTIONS} $(FUZZ_D
 $(FUZZ_DIR):
 	mkdir -p $@
 
-$(FUZZ_DIR)/pkf_bytes: tests/fuzz/pkf_bytes.c $(FUZZ_HDRS) core/model.c core/tokens.c $(FUZZ_REF) | $(FUZZ_DIR)
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ tests/fuzz/pkf_bytes.c core/model.c core/tokens.c $(FUZZ_REF) $(LDLIBS)
+$(FUZZ_DIR)/pkf_bytes: tests/fuzz/pkf_bytes.c $(FUZZ_HDRS) core/model.c core/tokens.c gpu/gpu.c $(FUZZ_REF) | $(FUZZ_DIR)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -Igpu -o $@ tests/fuzz/pkf_bytes.c core/model.c core/tokens.c gpu/gpu.c $(FUZZ_REF) $(LDLIBS)
 
 # wav_bytes includes core/wav.c, to reach its parser without a path
 $(FUZZ_DIR)/wav_bytes: tests/fuzz/wav_bytes.c $(FUZZ_HDRS) core/wav.c core/os.c | $(FUZZ_DIR)
@@ -570,11 +587,14 @@ NDK ?=
 adb:
 	@NDK="$(NDK)" TESTS="$(TESTS)" MODEL="$(MODEL)" BENCH="$(BENCH)" BACKEND="$(BACKEND)" sh tests/adb.sh
 
-.PHONY: FORCE models shared check-c check-sanitize check-math check-ffi fuzz fuzz-corpus fuzz-smoke fuzz-run fuzz-max fuzz-replay remote adb clean benches
+shaders:
+	$(PYTHON) gpu/gen_spv.py
+
+.PHONY: FORCE models shared shaders check-c check-sanitize check-math check-ffi fuzz fuzz-corpus fuzz-smoke fuzz-run fuzz-max fuzz-replay remote adb clean benches
 
 clean:
 	rm -f pktito-c pktito libpktito.a libpktito.so libpktito.dylib libpktito.dll examples/transcribe build.opts
-	rm -f core/*.o core/*.d npu/*.o npu/*.d backend/*.o backend/*.d backend/*/*.o backend/*/*.d tests/*.o tests/*.d $(TESTS) $(PYTESTS) $(BENCHES)
+	rm -f core/*.o core/*.d npu/*.o npu/*.d gpu/*.o gpu/*.d backend/*.o backend/*.d backend/*/*.o backend/*/*.d tests/*.o tests/*.d $(TESTS) $(PYTESTS) $(BENCHES)
 	rm -f tests/*-san tests/pktito-tsan tests/tsan-*.o tests/ane-san.o tests/*.tmp tests/pkfcheck.wav tests/pkfcheck.json
 	rm -rf tests/*.dSYM tests/pathcheck-* build/android-*
 	rm -f $(FUZZ_BINS) $(FUZZ_DIR)/seeds   # not the corpora a campaign grew

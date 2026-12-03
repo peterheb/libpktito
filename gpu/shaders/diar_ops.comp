@@ -1,0 +1,39 @@
+#version 450
+
+/* Nemotron-3 Diarization head helper ops:
+ *   mode 0: 3-frame taps concat: In[T][P] -> Out[T][3*P] (zero-padded at ends)
+ *           Dispatch: ((T * 3 * P + 255) / 256, 1, 1)
+ *   mode 1: sigmoid + strip S16 padding: In[N][S16] -> Out[N][S]
+ *           Dispatch: ((N * S + 255) / 256, 1, 1)
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn  { float In[];  };
+layout(set = 0, binding = 1) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC {
+    uint A;    /* mode 0: T;   mode 1: N (U*T) */
+    uint B;    /* mode 0: P;   mode 1: S       */
+    uint C;    /* mode 0: 0;   mode 1: S16     */
+    uint mode; /* 0=taps, 1=sigmoid */
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (mode == 0u) {
+        uint P3 = 3u * B;
+        if (idx >= A * P3) return;
+        uint t   = idx / P3;
+        uint rem = idx - t * P3;
+        uint k   = rem / B;
+        uint c   = rem - k * B;
+        int src  = int(t) + int(k) - 1;
+        Out[idx] = (src >= 0 && src < int(A)) ? In[uint(src) * B + c] : 0.0;
+    } else {
+        if (idx >= A * B) return;
+        uint r = idx / B;
+        uint s = idx - r * B;
+        float v = In[r * C + s];
+        Out[idx] = 1.0 / (1.0 + exp(-v));
+    }
+}

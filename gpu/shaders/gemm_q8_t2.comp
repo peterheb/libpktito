@@ -1,0 +1,149 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+
+/* Tier 2 GEMM: bit-exact PK_Q8 (dotPacked4x8EXT, qb=32, fma).
+ *
+ * Reads .pkf's native PK_Q8 packed layout verbatim (panels of 16 rows, groups
+ * of 4 inputs per row) with 100% coalesced 64-byte global loads (adjacent
+ * threads read adjacent lanes l = 0..15) and bank-conflict-free padded LDS
+ * (stride 9). Produces 0 bit-diffs against backend/ref across Intel, AMD,
+ * and NVIDIA (Linux + Windows).
+ *
+ * 64x64 output tile per workgroup (16x16 threads, each computing a 4x4 block).
+ */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufW    { int   W[];   };
+layout(set = 0, binding = 1) readonly  buffer BufF    { float F[];   };
+layout(set = 0, binding = 2) readonly  buffer BufAq   { int   Aq[];  };
+layout(set = 0, binding = 3) readonly  buffer BufAd   { float Ad[];  };
+layout(set = 0, binding = 4)           buffer BufOut  { float Out[]; };
+
+layout(push_constant) uniform PC {
+    uint R;         /* output rows (multiple of 16) */
+    uint K;         /* input cols  (multiple of 32) */
+    uint T;         /* sequence frames */
+    uint os;        /* output row stride in floats (usually R) */
+    uint w_off;     /* int32 offset into BufW (byte_off / 4) */
+    uint ws_off;    /* float offset into BufF for row scales [R] */
+    uint bias_off;  /* float offset into BufF for bias [R] (if flags & 1) */
+    uint flags;     /* bit0=bias, bit1=add_residual, bit2=relu, bit3=silu, bit4=gelu */
+};
+
+/* Padded stride 9 avoids shared-memory bank conflicts */
+shared int shW[64][9];
+shared int shA[64][9];
+
+float act_fn(float x) {
+    if ((flags & 4u) != 0u) return x > 0.0 ? x : 0.0;
+    if ((flags & 8u) != 0u) return x / (1.0 + exp(-x));
+    if ((flags & 16u) != 0u) {
+        float z = abs(x) * 0.7071067811865475;
+        float t = 1.0 / (1.0 + 0.3275911 * z);
+        float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+                    - 0.284496736) * t + 0.254829592) * t;
+        float e = 1.0 - p * exp(-z * z);
+        if (x < 0.0) e = -e;
+        return x * 0.5 * (1.0 + e);
+    }
+    return x;
+}
+
+void main() {
+    uint r0  = gl_WorkGroupID.x * 64u;
+    uint t0  = gl_WorkGroupID.y * 64u;
+    uint lx  = gl_LocalInvocationID.x;
+    uint ly  = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    uint K4 = K >> 2u;
+    uint nb = K >> 5u;
+
+    precise float acc[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = 0.0;
+
+    /* 100% coalesced PK_Q8 load: adjacent threads load adjacent lanes wl=0..15 */
+    uint wl    = tid & 15u;
+    uint wg    = (tid >> 4u) & 7u;
+    uint wp_lo = tid >> 7u; /* 0 or 1 -> loads panels wp_lo and wp_lo+2 */
+    uint max_p = (R >> 4u) - 1u;
+    uint p0    = min((r0 >> 4u) + wp_lo, max_p);
+    uint p2    = min((r0 >> 4u) + wp_lo + 2u, max_p);
+
+    uint woff0 = w_off + p0 * K4 * 16u + wg * 16u + wl;
+    uint woff2 = w_off + p2 * K4 * 16u + wg * 16u + wl;
+
+    /* Coalesced Aq load: 32 rows x 8 int32 groups, 2 passes (+32 rows) */
+    uint ag    = tid & 7u;
+    uint ac_lo = tid >> 3u;
+    uint t_lo  = min(t0 + ac_lo, T - 1u);
+    uint t_hi  = min(t0 + ac_lo + 32u, T - 1u);
+    uint aoff0 = t_lo * K4 + ag;
+    uint aoff1 = t_hi * K4 + ag;
+
+    for (uint b = 0u; b < nb; b++) {
+        uint g0 = b * 8u;
+        shW[wp_lo * 16u + wl][wg]        = W[woff0 + g0 * 16u];
+        shW[(wp_lo + 2u) * 16u + wl][wg] = W[woff2 + g0 * 16u];
+        shA[ac_lo][ag]                   = Aq[aoff0 + g0];
+        shA[ac_lo + 32u][ag]             = Aq[aoff1 + g0];
+        barrier();
+
+        int s[4][4];
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                s[i][j] = 0;
+
+        for (uint g = 0u; g < 8u; g++) {
+            int wv0 = shW[lx +  0u][g];
+            int wv1 = shW[lx + 16u][g];
+            int wv2 = shW[lx + 32u][g];
+            int wv3 = shW[lx + 48u][g];
+
+            int av0 = shA[ly +  0u][g];
+            int av1 = shA[ly + 16u][g];
+            int av2 = shA[ly + 32u][g];
+            int av3 = shA[ly + 48u][g];
+
+            s[0][0] += dotPacked4x8EXT(wv0, av0); s[0][1] += dotPacked4x8EXT(wv0, av1);
+            s[0][2] += dotPacked4x8EXT(wv0, av2); s[0][3] += dotPacked4x8EXT(wv0, av3);
+            s[1][0] += dotPacked4x8EXT(wv1, av0); s[1][1] += dotPacked4x8EXT(wv1, av1);
+            s[1][2] += dotPacked4x8EXT(wv1, av2); s[1][3] += dotPacked4x8EXT(wv1, av3);
+            s[2][0] += dotPacked4x8EXT(wv2, av0); s[2][1] += dotPacked4x8EXT(wv2, av1);
+            s[2][2] += dotPacked4x8EXT(wv2, av2); s[2][3] += dotPacked4x8EXT(wv2, av3);
+            s[3][0] += dotPacked4x8EXT(wv3, av0); s[3][1] += dotPacked4x8EXT(wv3, av1);
+            s[3][2] += dotPacked4x8EXT(wv3, av2); s[3][3] += dotPacked4x8EXT(wv3, av3);
+        }
+
+        float d0 = Ad[min(t0 + ly +  0u, T - 1u) * nb + b];
+        float d1 = Ad[min(t0 + ly + 16u, T - 1u) * nb + b];
+        float d2 = Ad[min(t0 + ly + 32u, T - 1u) * nb + b];
+        float d3 = Ad[min(t0 + ly + 48u, T - 1u) * nb + b];
+
+        for (int i = 0; i < 4; i++) {
+            acc[i][0] = fma(float(s[i][0]), d0, acc[i][0]);
+            acc[i][1] = fma(float(s[i][1]), d1, acc[i][1]);
+            acc[i][2] = fma(float(s[i][2]), d2, acc[i][2]);
+            acc[i][3] = fma(float(s[i][3]), d3, acc[i][3]);
+        }
+        barrier();
+    }
+
+    for (int i = 0; i < 4; i++) {
+        uint r = r0 + lx + uint(i) * 16u;
+        if (r >= R) continue;
+        float sc = F[ws_off + r];
+        float bs = ((flags & 1u) != 0u) ? F[bias_off + r] : 0.0;
+        for (int j = 0; j < 4; j++) {
+            uint c = t0 + ly + uint(j) * 16u;
+            if (c >= T) continue;
+            precise float v = acc[i][j] * sc;
+            if ((flags & 1u) != 0u) v = v + bs;
+            if ((flags & 2u) != 0u) v = Out[c * os + r] + v;
+            if ((flags & 28u) != 0u) v = act_fn(v);
+            Out[c * os + r] = v;
+        }
+    }
+}

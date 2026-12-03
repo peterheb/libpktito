@@ -8,6 +8,7 @@
  *   pktito-c models                     the files for this machine, and where to get them
  *   pktito-c -m DIAR.pkf talk.wav       who said what: each turn's sentences, its speaker named
  *   pktito-c speakers -m DIAR.pkf talk.wav   who speaks when, from the diarizer alone
+ *   pktito-c embed -m EMBED.pkf clip.wav     whose voice: the clip's speaker embedding
  *
  * A file is read (mean of the channels; another rate is brought to 16 kHz)
  * and transcribed by pk_asr_transcribe, the library's high-level path: a
@@ -18,12 +19,13 @@
  * "Transcribing a recording"). --no-context and --no-retry leave those
  * out: each chunk NeMo's transcript of it.
  *
- * With a diarizer's model named by -m (--speakers says so too) the
- * diarizer (core/diar.c) hears the whole file first, and each word goes to
- * a speaker by NeMo's rule (pk_speakers), the speakers numbered from 1 in
- * the order they first say a word; a change of speaker ends a sentence and
- * a subtitle's cue (pk_sentences, pk_captions). --speakers without a
- * diarizer's -m takes models/'s, as a recognizer is found (find_diarizer).
+ * With --speakers (--diarizer, which names the diarizer's model, says so
+ * too) the diarizer (core/diar.c) hears the whole file first, and each
+ * word goes to a speaker by NeMo's rule (pk_speakers), the speakers
+ * numbered from 1 in the order they first say a word; a change of speaker
+ * ends a sentence and a subtitle's cue (pk_sentences, pk_captions).
+ * --speakers without --diarizer takes models/'s, as a recognizer is found
+ * (find_diarizer).
  */
 #include "pktito.h"
 #include "asr.h"
@@ -42,6 +44,8 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #include <shellapi.h>
 
@@ -122,40 +126,58 @@ static const char *utf8_getenv(const char *name) {    /* the environment is the 
 
 static const char *usage =
     "usage: pktito-c [options] FILE...        transcribe, a sentence a line\n"
-    "       pktito-c bench [options] FILE     time a transcription\n"
+    "       pktito-c bench [options] FILE     time a transcription, or with\n"
+    "                                         --speakers the diarizer alone\n"
     "       pktito-c segments [options] FILE  speech start and end times (s)\n"
     "       pktito-c probs [options] FILE     the speech probability every 32 ms, or\n"
-    "                                         with a diarizer's -m, each speaker's\n"
+    "                                         with --speakers, each speaker's\n"
     "                                         every 10 ms\n"
     "       pktito-c speakers [options] FILE  each turn's start, end (s) and speaker\n"
-    "       pktito-c embed -m MODEL FILE...   a speaker embedding, with a speaker\n"
-    "                                         embedder's model; --cosine, each later\n"
-    "                                         file's cosine with the first; --at S\n"
-    "                                         and --seconds S, the excerpt from S s\n"
-    "       pktito-c info [options]           describe the model\n"
+    "       pktito-c embed -m MODEL FILE...   each file's speaker embedding, -m a\n"
+    "                                         speaker embedder's model, which bench\n"
+    "                                         times and info describes\n"
+    "       pktito-c info [options]           describe the model, with --speakers\n"
+    "                                         the diarizer's\n"
     "       pktito-c models [--all]           the model files for this machine, and\n"
     "                                         where to get them; --all every one\n"
     "FILE is WAV or AIFF, or - for stdin; several print a line each: name, tab, text.\n"
+    "Past --, every argument is a FILE.\n";
+
+/* the options, a string of their own: together the two pass the 4095
+ * characters a C99 compiler has to take in one literal (-Wpedantic) */
+static const char *usage_options =
     "\n"
-    "  -m, --model FILE    model (default: $PKTITO_MODEL, else the only model in\n"
-    "                      ./models or in models/ beside pktito-c, in its edition\n"
-    "                      for this machine where that is all there: pktito-c models;\n"
-    "                      a preview runs only when named); twice, a recognizer's and\n"
-    "                      a diarizer's\n"
+    "  -m, --model FILE    the recognizer's model (default: $PKTITO_MODEL, else\n"
+    "                      the only model in ./models or in models/ beside\n"
+    "                      pktito-c, in its edition for this machine where that\n"
+    "                      is all there: pktito-c models; a preview runs only\n"
+    "                      when named)\n"
     "  -t, --threads N     threads (default: one per core)\n"
-    "      --fast          up to 7% faster; transcripts may differ slightly\n"
-    "      --npu FILE      the encoder on an NPU: a Core ML model (.mlmodelc) on the\n"
-    "                      Neural Engine (a build with ANE=1), or a QNN graph (.qnn)\n"
-    "                      on a Snapdragon (QNN=1); a slim model's is found beside it\n"
-    "      --qnn           with QNN=1, the NPU's graph built here from the whole\n"
-    "                      model, in a minute or two, and kept in $PKTITO_QNN_CACHE\n"
+    "      --fast          on the CPU, up to 7% faster; transcripts may differ\n"
+    "                      slightly (not with --gpu or --npu)\n"
+    "      --cpu, --gpu, --npu\n"
+    "                      where the encoder runs, and nowhere else: pktito-c says\n"
+    "                      why and stops where it cannot. Without one it chooses:\n"
+    "                      an NPU's edition that is all here, else a GPU its probe\n"
+    "                      finds faster than the CPU, else the CPU (-v says which)\n"
+    "                        --cpu  the CPU: the same transcript on every machine\n"
+    "                        --gpu  a GPU, through Vulkan (Linux and Windows)\n"
+    "                        --npu  the Neural Engine (a build with ANE=1) or a\n"
+    "                               Snapdragon's NPU (QNN=1), its encoder the one\n"
+    "                               beside the model (pktito-c models); with QNN=1\n"
+    "                               and none there, the graph is built here from\n"
+    "                               the whole model, in a minute or two, and kept\n"
+    "                               in $PKTITO_QNN_CACHE\n"
+    "      --encoder FILE  with --npu (which it implies), the NPU's encoder by\n"
+    "                      name: a Core ML model (.mlmodelc) or a QNN graph (.qnn)\n"
     "      --max-chunk S   longest chunk, in seconds (30.72); longer audio is cut\n"
     "                      at pauses\n"
     "      --no-retry      don't retranscribe speech that gave no words\n"
     "      --no-context    don't extend a cut made mid-sentence\n"
     "                      (with --no-retry: each chunk exactly as NeMo has it)\n"
     "      --speakers      who said what, each turn named, with the diarizer's model\n"
-    "                      in models/ (nemotron-3-diarization.pkf) or named by -m\n"
+    "                      in models/ (nemotron-3-diarization.pkf)\n"
+    "      --diarizer FILE the diarizer's model by name (and says --speakers)\n"
     "      --no-hold       give every voice a speaker's number as it is heard, a\n"
     "                      few seconds of an ad's too (the model as NeMo runs it)\n"
     "      --json          the transcript as JSON (pktito/1): sentences, words,\n"
@@ -163,16 +185,34 @@ static const char *usage =
     "      --srt, --vtt    subtitles\n"
     "      --stream        transcribe FILE as it arrives, a line per pause\n"
     "      --pause MS      with --stream, the pause that ends a line (1000)\n"
-    "  -v, --verbose       report the input and timings on stderr (and in --json)\n";
+    "      --cosine        with embed, each later file's cosine with the first's\n"
+    "      --at S          with embed, or bench of an embedder: the excerpt from S\n"
+    "                      seconds in\n"
+    "      --seconds S     and its length (the rest of the file)\n"
+    "                      The embedder runs on the CPU: besides these it takes -m,\n"
+    "                      -t, -v and --cpu, and refuses the rest.\n"
+    "  -v, --verbose       report the input and timings on stderr (and in --json)\n"
+    "\n"
+    "pktito-c ends 0, or 1 where the run failed (a file, a model or a device\n"
+    "that is not there), or 2 where the command line cannot be acted on.\n"
+    "PKTITO_GPU=0 in the environment keeps every model off the GPU (README,\n"
+    "\"Environment variables\", has the others).\n";
 
 enum { SUBS_SRT = 1, SUBS_VTT = 2 };
 
+/* Where the encoder runs when the command line says: --cpu, --gpu, --npu.
+ * One at most, and it is that or pktito-c stops, never another quietly. */
+enum { DEV_CPU = 1, DEV_GPU, DEV_NPU };
+
 typedef struct {
-    const char *cmd, *in, *npu;
-    const char *models[2];           /* -m's, a recognizer's and a diarizer's, in any order */
+    const char *cmd, *in, *npu;      /* npu: --encoder's file */
+    const char *model, *diarizer;    /* -m's file, a recognizer's, and --diarizer's */
     const char **ins;                /* every input file; in is the first */
-    int nmodels, nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, qnn, all;   /* subs: SUBS_SRT or SUBS_VTT */
-    int speakers, cosine;
+    const char *heard, *cut;         /* the first option a transcript or a diarizer takes and the embedder
+                                      * does not; the first of --at and --seconds, the embedder's alone */
+    int nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, all;   /* subs: SUBS_SRT or SUBS_VTT */
+    int speakers, dev;               /* dev: 0, pktito-c's choice, or DEV_CPU, DEV_GPU, DEV_NPU */
+    int cosine;
     double max_chunk, pause_ms, at, seconds;
 } opts;
 
@@ -184,6 +224,20 @@ static void die(const char *fmt, ...) {
     fputc('\n', stderr);
     va_end(ap);
     exit(1);
+}
+
+/* A command line that cannot be acted on, on any machine: an option not
+ * known, a value it does not take, two that contradict, no input. It ends 2,
+ * where a run that failed - a file, a model, a device not there - ends 1
+ * (die), so that a script can tell a call to correct from one to retry. */
+static void bad(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "pktito-c: ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(2);
 }
 
 /* pk_wav_open's reason; on Windows, for a name with a wildcard in it, the
@@ -203,8 +257,35 @@ static double num(const char *flag, const char *s, double lo, double hi) {
     char *end;
     double v = s ? strtod(s, &end) : 0;
     if (!s || end == s || *end || !(v >= lo && v <= hi))
-        die("%s wants a number in [%g, %g], not '%s'", flag, lo, hi, s ? s : "");
+        bad("%s wants a number in [%g, %g], not '%s'", flag, lo, hi, s ? s : "");
     return v;
+}
+
+/* An option that is a transcript's or a diarizer's and nothing to the
+ * speaker embedder, which hears a clip whole, on the CPU (embedder_takes) */
+static int not_embedders(const char *a) {
+    static const char *const k[] = { "--diarizer", "--speakers", "--max-chunk", "--pause", "--json", "--srt",
+                                     "--vtt", "--stream", "--fast", "--encoder", "--no-retry", "--no-hold",
+                                     "--no-context" };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
+        if (!strcmp(a, k[i]))
+            return 1;
+    return 0;
+}
+
+/* The speaker embedder's part of the command line, for `what` (pktito-c
+ * embed, or bench once -m's model is seen to be an embedder's): its model,
+ * -t, -v, the excerpt and --cpu. Nothing else is taken and dropped: an
+ * option it has no use for is refused, and so are --gpu and --npu, the
+ * embedder having the CPU's path alone (core/embed.c), where each of them
+ * means that device or nothing. */
+static void embedder_takes(const opts *o, const char *what) {
+    if (o->heard)
+        bad("%s takes no %s: the embedder's options are -m, -t, -v, --at, --seconds, --cosine and --cpu", what,
+            o->heard);
+    if (o->dev > DEV_CPU)
+        bad("%s: a speaker embedder runs on the CPU alone: with --cpu or no device named, not %s", what,
+            o->dev == DEV_GPU ? "--gpu" : "--npu");
 }
 
 static void parse(int argc, char **argv, opts *o) {
@@ -217,20 +298,31 @@ static void parse(int argc, char **argv, opts *o) {
     o->ins = calloc((size_t)argc, sizeof *o->ins);
     if (!o->ins)
         die("out of memory");
+    int names = 0;                   /* past --, every argument is a file's name */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "-h") || !strcmp(a, "--help")) { fputs(usage, stdout); exit(0); }
+        if (!names && !o->heard && not_embedders(a)) o->heard = a;
+        if (names) o->ins[o->nin++] = a;
+        else if (!strcmp(a, "--")) names = 1;
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { fputs(usage, stdout); fputs(usage_options, stdout); exit(0); }
         else if (!strcmp(a, "--version")) { puts("pktito-c " PKTITO_VERSION); exit(0); }
         else if (!strcmp(a, "-m") || !strcmp(a, "--model")) {
-            if (!v) die("%s wants a file", a);
-            if (o->nmodels == 2) die("-m at most twice: a recognizer's model and a diarizer's");
-            o->models[o->nmodels++] = v;
+            if (!v) bad("%s wants a file", a);
+            if (o->model) bad("one -m, the recognizer's model; the diarizer's is --diarizer's");
+            o->model = v;
+            i++;
+        }
+        else if (!strcmp(a, "--diarizer")) {
+            if (!v) bad("%s wants a file", a);
+            if (o->diarizer) bad("one --diarizer");
+            o->diarizer = v;
+            o->speakers = 1;
             i++;
         }
         else if (!strcmp(a, "--speakers")) o->speakers = 1;
         else if (!strcmp(a, "--cosine")) o->cosine = 1;
-        else if (!strcmp(a, "--at")) { o->at = num(a, v, 0, 1e6); i++; }
-        else if (!strcmp(a, "--seconds")) { o->seconds = num(a, v, 0.01, 600); i++; }
+        else if (!strcmp(a, "--at")) { o->at = num(a, v, 0, 1e6); if (!o->cut) o->cut = a; i++; }
+        else if (!strcmp(a, "--seconds")) { o->seconds = num(a, v, 0.01, 600); if (!o->cut) o->cut = a; i++; }
         else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o->threads = (int)num(a, v, 1, 256); i++; }
         else if (!strcmp(a, "--max-chunk")) { o->max_chunk = num(a, v, 1, 3600); i++; }
         else if (!strcmp(a, "--pause")) { o->pause_ms = num(a, v, 32, 10000); i++; }
@@ -239,14 +331,19 @@ static void parse(int argc, char **argv, opts *o) {
         else if (!strcmp(a, "--vtt")) o->subs = SUBS_VTT;
         else if (!strcmp(a, "--stream")) o->stream = 1;
         else if (!strcmp(a, "--fast")) o->fast = 1;
-        else if (!strcmp(a, "--npu")) { if (!v) die("%s wants an encoder: a .mlmodelc or a .qnn", a); o->npu = v; i++; }
+        else if (!strcmp(a, "--cpu") || !strcmp(a, "--gpu") || !strcmp(a, "--npu")) {
+            const int d = a[2] == 'c' ? DEV_CPU : a[2] == 'g' ? DEV_GPU : DEV_NPU;
+            if (o->dev && o->dev != d) bad("one of --cpu, --gpu and --npu");
+            o->dev = d;
+        }
+        else if (!strcmp(a, "--encoder")) { if (!v) bad("%s wants an NPU's encoder: a .mlmodelc or a .qnn", a); o->npu = v; i++; }
         else if (!strcmp(a, "--all")) o->all = 1;
-        else if (!strcmp(a, "--qnn")) o->qnn = 1;
+        else if (!strcmp(a, "--qnn")) bad("--qnn is --npu now, which builds the graph where none is beside the model");
         else if (!strcmp(a, "--no-retry")) o->no_retry = 1;
         else if (!strcmp(a, "--no-hold")) o->no_hold = 1;
         else if (!strcmp(a, "--no-context")) o->no_context = 1;
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) o->verbose = 1;
-        else if (a[0] == '-' && a[1]) die("unknown option %s", a);
+        else if (a[0] == '-' && a[1]) bad("unknown option %s", a);
         else if (!o->nin && !strcmp(o->cmd, "text") && (!strcmp(a, "bench") || !strcmp(a, "info")
                  || !strcmp(a, "segments") || !strcmp(a, "probs") || !strcmp(a, "models")
                  || !strcmp(a, "speakers") || !strcmp(a, "embed")))
@@ -254,26 +351,51 @@ static void parse(int argc, char **argv, opts *o) {
         else o->ins[o->nin++] = a;
     }
     o->in = o->nin ? o->ins[0] : NULL;
+    if (o->npu && o->dev && o->dev != DEV_NPU)
+        bad("--encoder names an NPU's encoder: with --npu, not %s", o->dev == DEV_CPU ? "--cpu" : "--gpu");
+    if (o->npu)
+        o->dev = DEV_NPU;
+    /* --fast is how the CPU's encoder adds up (pk_asr_set_fast_mode): with
+     * no device named it holds wherever the CPU is the one chosen, and -v
+     * says where it did */
+    if (o->fast && o->dev > DEV_CPU)
+        bad("--fast is the CPU's arithmetic: with --cpu or no device named, not %s",
+            o->dev == DEV_GPU ? "--gpu" : "--npu");
     const char *subs = o->subs == SUBS_VTT ? "--vtt" : "--srt";
     if (o->json && o->subs)
-        die("--json or %s, not both", subs);
-    if (o->nin > 1 && (o->subs || o->stream || (strcmp(o->cmd, "text") && strcmp(o->cmd, "embed"))))
-        die("one input file for %s", o->subs ? subs : o->stream ? "--stream" : o->cmd);
+        bad("--json or %s, not both", subs);
+    /* pktito-c embed's options, held before any file is opened; bench's
+     * with an embedder's model once main has seen what -m's is */
+    const int emb = !strcmp(o->cmd, "embed");
+    if (emb)
+        embedder_takes(o, "pktito-c embed");
+    if (o->nin > 1 && (o->subs || o->stream || (strcmp(o->cmd, "text") && !emb)))
+        bad("one input file for %s", o->subs ? subs : o->stream ? "--stream" : o->cmd);
     if (o->stream && o->subs)
-        die("--stream or %s, not both", subs);
+        bad("--stream or %s, not both", subs);
     if (o->all && strcmp(o->cmd, "models"))
-        die("--all is for pktito-c models");
-    if (o->cosine && (strcmp(o->cmd, "embed") || o->nin < 2))
-        die("--cosine is for pktito-c embed, with two files or more");
-    if ((o->at || o->seconds) && strcmp(o->cmd, "embed") && strcmp(o->cmd, "bench"))
-        die("--at and --seconds are for pktito-c embed and bench with an embedder's model");
+        bad("--all is for pktito-c models");
+    if (o->cosine && (!emb || o->nin < 2))
+        bad("--cosine is for pktito-c embed, with two files or more");
+    if (o->cut && !emb && (o->speakers || strcmp(o->cmd, "bench")))
+        bad("%s is for pktito-c embed, and bench with a speaker embedder's model; not %s", o->cut,
+            o->speakers ? "the diarizer" : strcmp(o->cmd, "text") ? o->cmd : "a transcript");
     if (o->speakers && o->stream)
-        die("--speakers with --stream: not yet");
-    if (o->speakers && strcmp(o->cmd, "text") && strcmp(o->cmd, "speakers"))
-        die("--speakers is for a transcript, not %s", o->cmd);
+        bad("--speakers with --stream: not yet");
+    /* --speakers (which --diarizer says too) is the diarizer's turn of a
+     * command: in a transcript who said what, of probs and bench the
+     * diarizer's own, of info its model. There a recognizer has no part
+     * but in the transcript, and in info, which describes both. */
+    const int text = !strcmp(o->cmd, "text"), spk = !strcmp(o->cmd, "speakers");
+    if (o->speakers && (!strcmp(o->cmd, "segments") || !strcmp(o->cmd, "models")))
+        bad("--speakers is for a transcript, pktito-c speakers, probs, bench and info; not %s", o->cmd);
+    if (o->model && (spk || (o->speakers && !text && strcmp(o->cmd, "info"))))
+        bad("-m is a recognizer's model, and %s%s hears the diarizer alone: --diarizer names its model", o->cmd,
+            spk ? "" : " --speakers");
     if (!o->in && strcmp(o->cmd, "info") && strcmp(o->cmd, "models")) {
         fputs(usage, stderr);
-        exit(1);
+        fputs(usage_options, stderr);
+        exit(2);
     }
 }
 
@@ -294,6 +416,52 @@ static int can_run(const ed_edition *e) {
 
 static char qnn_why[256];    /* why QNN named no chip, for pktito-c models */
 
+/* Windows on Snapdragon: the FastRPC under QNN's stub writes lines of its
+ * own to stderr, past QNN's log, the first time a process reaches the DSP:
+ * "DSP_INFO UNSUPPORTED_KEY: 49" to 51, twice, on snappy's X1E78100 and
+ * none on the X2E84100 (2026-12-03). A program's stderr is its own, so
+ * pktito-c, not the library, turns it to NUL for that first reach, unless
+ * PKTITO_QNN_LOG asks for what QNN says: the descriptor and the process's
+ * handle, as pktito-app's model.rs (hushed) turns them. One thread runs
+ * here; the library's reasons come back in err, printed after. */
+#if defined(_WIN32) && defined(PK_QNN)
+static int npu_reached;    /* the DSP's lines come once a process */
+static int hush_fd = -1;   /* descriptor 2 as it was, while hushed */
+
+static void hush_begin(void) {
+    const char *log = utf8_getenv("PKTITO_QNN_LOG");
+    if (npu_reached++ || (log && *log))
+        return;
+    const int nul = _open("NUL", _O_WRONLY);
+    if (nul < 0)
+        return;
+    fflush(stderr);
+    hush_fd = _dup(2);
+    if (hush_fd < 0) {    /* no descriptor 2 to turn */
+        _close(nul);
+        return;
+    }
+    _dup2(nul, 2);
+    _close(nul);
+    SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+}
+
+static void hush_end(void) {
+    if (hush_fd < 0)
+        return;
+    fflush(stderr);
+    _dup2(hush_fd, 2);
+    _close(hush_fd);
+    hush_fd = -1;
+    /* turning descriptor 2 closed the handle it stood on: the one to put
+     * back is the descriptor's new one */
+    SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+}
+#else
+static void hush_begin(void) {}
+static void hush_end(void) {}
+#endif
+
 static int qnn_chip(char *chip, unsigned cap) {
     return pk_qnn_chip(chip, cap, qnn_why, sizeof qnn_why);
 }
@@ -303,8 +471,11 @@ static int qnn_chip(char *chip, unsigned cap) {
 static const ed_device *device(void) {
     static ed_device d;
     static int asked;
-    if (!asked)
+    if (!asked) {
+        hush_begin();
         ed_this_device(&d, qnn_chip), asked = 1;
+        hush_end();
+    }
     return &d;
 }
 
@@ -392,6 +563,8 @@ static int named_only(const ed_model *m, char *why, size_t cap) {
  * pktito-c takes unasked in its edition for this machine where that
  * edition is all there (a slim file and its encoder), else its whole .pkf,
  * the CPU's; one model, or -m says which */
+static int want_dev;    /* the command line's --cpu, --gpu or --npu, for find_model */
+
 static const char *find_model(const char *argv0, char *found, size_t cap) {
     char dir[4096], p[4608], slim_alone[4608] = "", skipped[4608 + 64] = "";
     for (int d = 0; d < 2; d++) {
@@ -410,8 +583,9 @@ static const char *find_model(const char *argv0, char *found, size_t cap) {
             }
             snprintf(p, sizeof p, "%s%s-slim.pkf", dir, m->name);
             if (file_size(p) >= 0) {
+                /* --cpu and --gpu run the whole model's encoder, which a slim file has not */
                 const ed_edition *e = ed_choose(m, device(), can_run, 0);
-                if (e->kind != ED_CPU && edition_here(e, dir) == 2)
+                if (e->kind != ED_CPU && edition_here(e, dir) == 2 && want_dev != DEV_CPU && want_dev != DEV_GPU)
                     snprintf(pick, sizeof pick, "%s", p);
                 else
                     snprintf(slim_alone, sizeof slim_alone, "%s", p);
@@ -453,17 +627,16 @@ static pk_model *load_model(const char *flag, const char *argv0) {
         p = find_model(argv0, found, sizeof found);
     pk_model *m = open_model(p);
     if (pk_model_speakers(m))
-        die("%s is a diarizer's model, which says who speaks when, not what is said: --speakers takes it "
-            "beside a recognizer's", p);
+        die("%s is a diarizer's model, which says who speaks when, not what is said: --diarizer takes it", p);
     model_path = p;
     return m;
 }
 
-/* The diarizer where --speakers or pktito-c speakers has no -m for one: in
+/* The diarizer where --speakers or pktito-c speakers has no --diarizer: in
  * ./models, else models/ beside pktito-c, the .pkf of each of models.json's
  * diarizers that pktito-c takes unasked (stable, and no newer than it), as
- * find_model finds a recognizer; one, or -m says which. A recording is
- * diarized only where --speakers, or a diarizer's -m, asks. */
+ * find_model finds a recognizer; one, or --diarizer says which. A recording
+ * is diarized only where --speakers, or --diarizer, asks. */
 static pk_model *find_diarizer(const char *what, const char *argv0) {
     char dir[4096], p[4608], found[4608] = "", why[64];
     for (int d = 0; d < 2 && !found[0]; d++) {
@@ -476,12 +649,12 @@ static pk_model *find_diarizer(const char *what, const char *argv0) {
             if (file_size(p) < 0)
                 continue;
             if (found[0])
-                die("two diarizers' models, %s and %s: say which with -m", found, p);
+                die("two diarizers' models, %s and %s: say which with --diarizer", found, p);
             snprintf(found, sizeof found, "%s", p);
         }
     }
     if (!found[0])
-        die("%s needs a diarizer's model: -m FILE.pkf, or one in models/, such as nemotron-3-diarization.pkf "
+        die("%s needs a diarizer's model: --diarizer FILE.pkf, or one in models/, such as nemotron-3-diarization.pkf "
             "(pktito-c models says where to get it; README, \"Who said what\", makes it)", what);
     pk_model *m = open_model(found);
     if (!pk_model_speakers(m))
@@ -489,56 +662,127 @@ static pk_model *find_diarizer(const char *what, const char *argv0) {
     return m;
 }
 
-/* A slim model's encoder, beside it: its edition's for this machine, as
- * pktito-c models names it, a preview model's too, as it was named */
-static const char *slim_encoder(const pk_model *m, char *out, size_t cap) {
-    const ed_model *cm = ed_find(pk_model_name(m));
-    const ed_edition *e = cm ? ed_choose(cm, device(), can_run, 1) : NULL;
-    if (!e || e->kind == ED_CPU)
-        die("%s is a slim model file, which runs only on an NPU, and this pktito-c runs none here: the whole "
-            "model runs on the CPU (pktito-c models)", model_path);
-    char name[512];
-    encoder_name(e, name, sizeof name);
-    const char *slash = last_slash(model_path);
-    snprintf(out, cap, "%.*s%s", slash ? (int)(slash - model_path + 1) : 0, model_path, name);
-    if (!encoder_here(e, out))
-        die("%s runs with its encoder for %s, %s, beside it, or one given with --npu (pktito-c models says "
-            "where to get it)", model_path, e->about, name);
-    return out;
-}
-
 /* Where the encoder runs, for -v and bench: NULL for the CPU, else the NPU,
  * and in npu_file the encoder it was given */
 static const char *npu_name;
 static char npu_file[4608];
 
-/* A transcriber for m, its encoder on the NPU where --npu names one, or the
- * model is slim and its edition's sits beside it; the VAD alone (encodes
- * 0) takes none */
+/* The NPU's encoder for m beside it, by its edition's name for this
+ * machine: 1 and its path in out where it is there, 0 where it is not or
+ * this pktito-c runs no NPU here (*e then NULL or the CPU's edition) */
+static int edition_encoder(const pk_model *m, char *out, size_t cap, const ed_edition **e) {
+    const ed_model *cm = ed_find(pk_model_name(m));
+    *e = cm ? ed_choose(cm, device(), can_run, 1) : NULL;
+    if (!*e || (*e)->kind == ED_CPU)
+        return 0;
+    char name[512];
+    encoder_name(*e, name, sizeof name);
+    const char *slash = last_slash(model_path);
+    snprintf(out, cap, "%.*s%s", slash ? (int)(slash - model_path + 1) : 0, model_path, name);
+    return encoder_here(*e, out);
+}
+
+/* A transcriber for m, its encoder where the command line says (--cpu,
+ * --gpu, --npu: there, or pktito-c stops with the reason), else where
+ * pktito-c chooses: on the NPU where its edition's encoder for this
+ * machine is beside the model, a slim file or a whole one (as pktito-app
+ * leaves a whole model it has added the NPU's encoder to), else on a GPU
+ * the library's probe adopts, else on the CPU. The VAD alone (encodes 0)
+ * takes none. */
+/* --gpu is that device or nothing, to a run's end as at its start (asr_new,
+ * diar_new). A GPU that fails partway is dropped and the CPU finishes
+ * (pk_asr_drop_gpu), so what the run wrote is whole; what it is not is the
+ * run that was asked for, and it ends 1, saying so once. `on` is
+ * pk_asr_gpu's or pk_diar_gpu's answer when the work is done. */
+static int gpu_left;
+
+static void gpu_held(const opts *o, int on, const pk_gpu_info *gi) {
+    if (o->dev != DEV_GPU || on || gpu_left)
+        return;
+    gpu_left = 1;
+    fprintf(stderr, "pktito-c: --gpu: %s: the CPU ran the rest\n", gi->reason[0] ? gi->reason : "the GPU stopped");
+}
+
 static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     pk_asr *a = pk_asr_new(m, o->threads);
     if (!a)
         die("out of memory");
     pk_asr_set_fast_mode(a, o->fast);
     char err[512], here[4608];
+    const int whole = pk_model_has_encoder(m);
+    if (o->dev == DEV_CPU || o->dev == DEV_GPU) {
+        const char *flag = o->dev == DEV_CPU ? "--cpu" : "--gpu";
+        if (encodes && !whole)
+            die("%s: %s is a slim model file, whose only encoder is an NPU's: the whole model runs on the CPU "
+                "and a GPU (pktito-c models)", flag, model_path);
+        pk_asr_set_gpu(a, o->dev == DEV_CPU ? 0 : 2);
+        pk_gpu_info gi;
+        if (encodes && o->dev == DEV_GPU && !pk_asr_gpu_open(a, &gi))
+            die("--gpu: no GPU runs the encoder here: %s", gi.reason[0] ? gi.reason : "none found");
+        return a;
+    }
+    if (!encodes)
+        return a;
     const char *npu = o->npu;
-    if (encodes && !npu && !o->qnn && !pk_model_has_encoder(m))
-        npu = slim_encoder(m, here, sizeof here);
-    if (encodes && npu) {
-        if (pk_asr_use_encoder(a, npu, err, sizeof err))
+    const ed_edition *e = NULL;
+    int build = 0;              /* --npu with QNN=1 and no graph beside the model: built here */
+    if (!npu && edition_encoder(m, here, sizeof here, &e))
+        npu = here;
+    else if (!npu && (o->dev == DEV_NPU || !whole)) {
+        if (!e || e->kind == ED_CPU) {
+            if (o->dev == DEV_NPU)
+                die("--npu: this pktito-c runs no NPU here for %s (a build with ANE=1 on a Mac, QNN=1 on a "
+                    "Snapdragon; pktito-c models)", model_path);
+            die("%s is a slim model file, which runs only on an NPU, and this pktito-c runs none here: the "
+                "whole model runs on the CPU (pktito-c models)", model_path);
+        }
+#ifdef PK_QNN
+        else if (o->dev == DEV_NPU && whole && e->kind == ED_QNN)
+            build = 1;
+#endif
+        else
+            die("%s runs on %s with its encoder, %s, beside it, or one named with --encoder (pktito-c models "
+                "says where to get it)", model_path, e->about, last_slash(here) ? last_slash(here) + 1 : here);
+    }
+    if (npu) {
+        hush_begin();
+        const int rc = pk_asr_use_encoder(a, npu, err, sizeof err);
+        hush_end();
+        if (rc)
             die("%s: %s", npu, err);
         const size_t n = strlen(npu);
         npu_name = n > 4 && !strcmp(npu + n - 4, ".qnn") ? "the Hexagon NPU" : "Apple's Neural Engine";
         snprintf(npu_file, sizeof npu_file, "%s", npu);
     }
-    if (encodes && o->qnn) {
+    if (build) {
         const char *cache = utf8_getenv("PKTITO_QNN_CACHE");
-        if (pk_asr_use_qnn(a, 1, cache, err, sizeof err))
-            die("--qnn: %s", err);
+        hush_begin();
+        const int rc = pk_asr_use_qnn(a, 1, cache, err, sizeof err);
+        hush_end();
+        if (rc)
+            die("--npu: %s", err);
         npu_name = "the Hexagon NPU";
-        snprintf(npu_file, sizeof npu_file, "%s", cache ? cache : "--qnn's graph");
+        snprintf(npu_file, sizeof npu_file, "%s", cache ? cache : "the graph built here");
     }
     return a;
+}
+
+/* The diarizer where the command line says: --cpu its CPU, --gpu a GPU or
+ * pktito-c stops. It has no NPU's encoder: with --npu it is the CPU's, so
+ * that a named device leaves nothing to a probe. */
+static pk_diar *diar_new(const opts *o, const pk_model *dm) {
+    pk_diar *dz = pk_diar_new(dm, o->threads);
+    if (!dz)
+        die("out of memory");
+    if (o->dev == DEV_CPU || o->dev == DEV_NPU)
+        pk_diar_set_gpu(dz, 0);
+    else if (o->dev == DEV_GPU) {
+        pk_gpu_info gi;
+        pk_diar_set_gpu(dz, 2);
+        if (!pk_diar_gpu_open(dz, &gi))
+            die("--gpu: no GPU runs the diarizer here: %s", gi.reason[0] ? gi.reason : "none found");
+    }
+    return dz;
 }
 
 /* A transcription's -1: memory run out, or, in a slim model, which has no
@@ -924,6 +1168,41 @@ static void json_str(const char *s) {
  * machine, what the -v line on stderr says. Without -v the document is the
  * same on every machine and every run, so that a transcript compares byte
  * for byte, as check-c compares test.wav's. */
+static const char *gpu_status_str(pk_gpu_status s) {
+    switch (s) {
+    case PK_GPU_ACTIVE:   return "active";
+    case PK_GPU_REJECTED: return "rejected";
+    case PK_GPU_NONE:     return "none";
+    default:              return "off";
+    }
+}
+
+static void json_gpu(sbuf *b, const pk_gpu_info *gi) {
+    sb_printf(b, ", \"gpu\": {\"status\": ");
+    sb_str(b, gpu_status_str(gi->status));
+    if (gi->api[0]) {
+        sb_printf(b, ", \"api\": ");
+        sb_str(b, gi->api);
+    }
+    if (gi->device[0]) {
+        sb_printf(b, ", \"device\": ");
+        sb_str(b, gi->device);
+    }
+    if (gi->driver[0]) {
+        sb_printf(b, ", \"driver\": ");
+        sb_str(b, gi->driver);
+    }
+    if (gi->tier[0]) {
+        sb_printf(b, ", \"tier\": ");
+        sb_str(b, gi->tier);
+    }
+    if (gi->reason[0]) {
+        sb_printf(b, ", \"reason\": ");
+        sb_str(b, gi->reason);
+    }
+    sb_printf(b, "}");
+}
+
 static void json_run(sbuf *b, const pk_asr *a, int top, double audio_s, double asr_s, double diar_s) {
     sb_printf(b, "{\"transcription\": %.3f", asr_s);
     if (diar_s >= 0)
@@ -940,6 +1219,9 @@ static void json_run(sbuf *b, const pk_asr *a, int top, double audio_s, double a
             sb_printf(b, ", \"npu\": ");
             sb_str(b, npu_file);
         }
+        pk_gpu_info gi;
+        pk_asr_gpu(a, &gi);
+        json_gpu(b, &gi);
     }
     sb_printf(b, "}");
 }
@@ -1707,10 +1989,10 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
     rows_buf rb = { 0 };
     double diar_s = 0;
     if (dm) {    /* freed before the recognizer runs: 34 MB at -t 4 (x86-64) */
-        pk_diar *dz = pk_diar_new(dm, o->threads);
-        if (!dz)
-            die("out of memory");
+        pk_diar *dz = diar_new(o, dm);
         diar_s = diarize(dz, dm, &x, &f, path, &rb, !o->no_hold);
+        pk_gpu_info dgi;
+        gpu_held(o, pk_diar_gpu(dz, &dgi), &dgi);
         pk_diar_free(dz);
         *diar_total += diar_s;
         out.dm = dm;
@@ -1813,15 +2095,24 @@ static int transcribe(const opts *o, pk_model *m, const pk_model *dm) {
         printf("}\n");
     } else if (o->json && written)
         putchar('\n');
-    char on[sizeof npu_file + 64] = "", who[96] = "";
-    if (npu_name)
-        snprintf(on, sizeof on, ", the encoder on %s (%s)", npu_name, npu_file);
-    if (dm)
-        snprintf(who, sizeof who, "; who spoke, %.2f s more (%.1fx)", diar_s, diar_s > 0 ? audio_s / diar_s : 0.0);
-    if (o->verbose)
+    if (o->verbose) {
+        char on[sizeof npu_file + 64] = "", who[96] = "";
+        pk_gpu_info gi;
+        int on_gpu = 0;
+        if (npu_name)
+            snprintf(on, sizeof on, ", the encoder on %s (%s)", npu_name, npu_file);
+        else if (pk_asr_gpu(a, &gi)) {
+            on_gpu = 1;
+            snprintf(on, sizeof on, ", GPU %s (%s, %s)", gi.device, gi.driver, gi.tier);
+        }
+        if (dm)
+            snprintf(who, sizeof who, "; who spoke, %.2f s more (%.1fx)", diar_s, diar_s > 0 ? audio_s / diar_s : 0.0);
         fprintf(stderr, "pktito-c: %.1f s of audio: transcribed in %.2f s with its VAD (%.1fx "
                 "real time)%s, %s, %d threads%s%s\n", audio_s, asr_s, asr_s > 0 ? audio_s / asr_s : 0.0, who,
-                pk_backend(), pk_asr_threads(a), o->fast ? ", fast mode" : "", on);
+                pk_backend(), pk_asr_threads(a), (o->fast && !on_gpu && !npu_name) ? ", fast mode" : "", on);
+    }
+    pk_gpu_info agi;
+    gpu_held(o, pk_asr_gpu(a, &agi), &agi);
     pk_asr_free(a);
     return refused ? 1 : 0;
 }
@@ -1976,6 +2267,8 @@ static int stream(const opts *o, pk_model *m) {
     pk_wav_close(w);
     pk_resampler_free(rs);
     pk_vad_free(v);
+    pk_gpu_info agi;
+    gpu_held(o, pk_asr_gpu(a, &agi), &agi);
     pk_asr_free(a);
     free(buf);
     free(probs);
@@ -2095,9 +2388,15 @@ static int bench(const opts *o, pk_model *m) {
 #endif
     printf("model     %s\n", pk_model_name(m));
     printf("backend   %s, %d threads\n", pk_backend(), pk_asr_threads(a));
+    pk_gpu_info gi;
+    int on_gpu = 0;
     if (npu_name)
         printf("encoder   %s: %s\n", npu_name, npu_file);
-    if (o->fast)
+    else if (pk_asr_gpu(a, &gi)) {
+        on_gpu = 1;
+        printf("gpu       %s (%s, %s; %s)\n", gi.device, gi.driver, gi.tier, gi.reason);
+    }
+    if (o->fast && !on_gpu && !npu_name)
         printf("mode      fast: the encoder's activations in blocks of 64\n");
     printf("compiler  %s\n", pk_compiler());
     printf("audio     %.1f s in %zu chunk%s, %ld tokens\n", audio, nc, nc == 1 ? "" : "s", ntok);
@@ -2106,6 +2405,7 @@ static int bench(const opts *o, pk_model *m) {
         printf("resample  %u Hz to %d, best of 5 %.1f ms\n", (unsigned)from, rate, rs_s * 1e3);
     free(c);
     free(all);
+    gpu_held(o, pk_asr_gpu(a, &gi), &gi);
     pk_asr_free(a);
     return 0;
 }
@@ -2119,9 +2419,7 @@ static int bench_diar(const opts *o, const pk_model *dm) {
     const int rate = pk_model_rate(dm);
     float *all = whole_audio(o->in, rate, o, &n);
     const pk_audio x = pk_audio_floats(all, n);
-    pk_diar *dz = pk_diar_new(dm, o->threads);
-    if (!dz)
-        die("out of memory");
+    pk_diar *dz = diar_new(o, dm);
     double best = 1e30, took[5];
     rows_buf rb = { 0 };
     for (int rep = 0; rep < 5; rep++) {
@@ -2143,12 +2441,16 @@ static int bench_diar(const opts *o, const pk_model *dm) {
 #endif
     printf("model     %s\n", pk_model_name(dm));
     printf("backend   %s, %d threads\n", pk_backend(), pk_diar_threads(dz));
+    pk_gpu_info gi;
+    if (pk_diar_gpu(dz, &gi))
+        printf("gpu       %s (%s, %s; %s)\n", gi.device, gi.driver, gi.tier, gi.reason);
     printf("compiler  %s\n", pk_compiler());
     printf("audio     %.1f s, %zu rows of %d speakers\n", audio, rb.n, pk_model_speakers(dm));
     printf("best of 5 %.3f s  %.1fx real time\n", best, audio / best);
     free(rb.p);
     pk_held_free(&rb.held);
     free(all);
+    gpu_held(o, pk_diar_gpu(dz, &gi), &gi);
     pk_diar_free(dz);
     return 0;
 }
@@ -2178,9 +2480,7 @@ static int diar_probs(const opts *o, const pk_model *dm) {
     const int rate = pk_model_rate(dm);
     file_audio f;
     const pk_audio x = open_audio(o->in, rate, o, &f, 0);
-    pk_diar *dz = pk_diar_new(dm, o->threads);
-    if (!dz)
-        die("out of memory");
+    pk_diar *dz = diar_new(o, dm);
     row_printer rp = { (size_t)pk_model_speakers(dm), llround(pk_model_frame_seconds(dm) * rate), rate };
     if (o->no_hold)
         hear(dz, &x, &f, o->in, print_rows, &rp);
@@ -2192,6 +2492,8 @@ static int diar_probs(const opts *o, const pk_model *dm) {
         pk_held_free(&rb.held);
     }
     close_audio(&f);
+    pk_gpu_info gi;
+    gpu_held(o, pk_diar_gpu(dz, &gi), &gi);
     pk_diar_free(dz);
     return 0;
 }
@@ -2210,9 +2512,7 @@ static int speakers(const opts *o, const pk_model *dm) {
     const size_t n = (size_t)x.n;
     if (!n)
         die("%s: no audio in it", o->in);
-    pk_diar *dz = pk_diar_new(dm, o->threads);
-    if (!dz)
-        die("out of memory");
+    pk_diar *dz = diar_new(o, dm);
     rows_buf rb;
     const double secs = diarize(dz, dm, &x, &f, o->in, &rb, !o->no_hold);
     close_audio(&f);
@@ -2264,20 +2564,31 @@ static int speakers(const opts *o, const pk_model *dm) {
             sb_str(&b, pk_backend());
             sb_printf(&b, ", \"compiler\": ");
             sb_str(&b, pk_compiler());
-            sb_printf(&b, ", \"threads\": %d}", pk_diar_threads(dz));
+            sb_printf(&b, ", \"threads\": %d", pk_diar_threads(dz));
+            pk_gpu_info gi;
+            pk_diar_gpu(dz, &gi);
+            json_gpu(&b, &gi);
+            sb_printf(&b, "}");
         }
         sb_printf(&b, "\n}\n");
         fwrite(b.s, 1, b.n, stdout);
         free(b.s);
     }
-    if (o->verbose)
+    if (o->verbose) {
+        pk_gpu_info gi;
+        char on[320] = "";
+        if (pk_diar_gpu(dz, &gi))
+            snprintf(on, sizeof on, ", GPU %.127s (%.63s, %.63s)", gi.device, gi.driver, gi.tier);
         fprintf(stderr, "pktito-c: %.1f s of audio: %d speakers heard in %.2f s (%.1fx real time), %s, %d "
-                "threads\n", (double)n / rate, heard, secs, secs > 0 ? (double)n / rate / secs : 0.0,
-                pk_backend(), pk_diar_threads(dz));
+                "threads%s\n", (double)n / rate, heard, secs, secs > 0 ? (double)n / rate / secs : 0.0,
+                pk_backend(), pk_diar_threads(dz), on);
+    }
     free(sp.s);
     free(seg);
     free(rb.p);
     pk_held_free(&rb.held);
+    pk_gpu_info gi;
+    gpu_held(o, pk_diar_gpu(dz, &gi), &gi);
     pk_diar_free(dz);
     return 0;
 }
@@ -2540,54 +2851,52 @@ static int bench_embed(const opts *o, const pk_model *em) {
 }
 
 static int info(pk_model *m) {
-    if (pk_embed_dim(m)) {
-        pk_model_info mi;
-        pk_model_describe(m, &mi);
-        printf("model     %s, %.1f MB\n", pk_model_name(m), mi.file_bytes / 1e6);
-        printf("embedder  a speaker embedding of %d from %u mel bands at %u Hz\n", pk_embed_dim(m), mi.n_mels,
-               mi.sample_rate);
-        printf("backend   %s, %d threads by default\n", pk_backend(), pk_os_fast_cores());
-        printf("compiler  %s\n", pk_compiler());
-        const char *k, *v;
-        for (int i = 0; pk_model_meta_at(m, i, &k, &v) == 0; i++) {
-            const char *nl = strchr(v, '\n');
-            if (!strcmp(k, "model_config") || !strcmp(k, "state_layout"))
-                printf("  %-16s (%zu bytes of JSON)\n", k, strlen(v));
-            else if (nl)
-                printf("  %-16s %.*s (and more lines)\n", k, (int)(nl - v), v);
-            else
-                printf("  %-16s %s\n", k, v);
-        }
-        return 0;
-    }
+    const int emb = pk_embed_dim(m);
     pk_model_info mi;
     pk_model_describe(m, &mi);
     printf("model     %s, %.1f MB\n", pk_model_name(m), mi.file_bytes / 1e6);
-    printf("encoder   %u layers of %u, %u heads, feed-forward %u; %u mel bands at %u Hz\n",
-           mi.n_layers, mi.d_model, mi.n_heads, mi.ff_dim, mi.n_mels, mi.sample_rate);
-    if (pk_model_speakers(m)) {
-        printf("speakers  %d, a row of probabilities every %g ms\n", pk_model_speakers(m),
-               pk_model_frame_seconds(m) * 1e3);
+    if (emb) {
+        /* the embedder: the CPU's path alone, on the fast cores (pk_embed_new) */
+        printf("embedder  a speaker embedding of %d from %u mel bands at %u Hz\n", emb, mi.n_mels, mi.sample_rate);
+        printf("backend   %s, %d threads by default\n", pk_backend(), pk_os_fast_cores());
     } else {
-        printf("decoder   %u-unit LSTM x %u, joint %u; %u tokens and blank; durations",
-               mi.pred_hidden, mi.pred_layers, mi.joint_hidden, mi.vocab);
-        for (uint32_t i = 0; i < mi.n_durations; i++)
-            printf(" %u", mi.durations[i]);
-        printf("\n");
+        printf("encoder   %u layers of %u, %u heads, feed-forward %u; %u mel bands at %u Hz\n",
+               mi.n_layers, mi.d_model, mi.n_heads, mi.ff_dim, mi.n_mels, mi.sample_rate);
+        if (pk_model_speakers(m)) {
+            printf("speakers  %d, a row of probabilities every %g ms\n", pk_model_speakers(m),
+                   pk_model_frame_seconds(m) * 1e3);
+        } else {
+            printf("decoder   %u-unit LSTM x %u, joint %u; %u tokens and blank; durations",
+                   mi.pred_hidden, mi.pred_layers, mi.joint_hidden, mi.vocab);
+            for (uint32_t i = 0; i < mi.n_durations; i++)
+                printf(" %u", mi.durations[i]);
+            printf("\n");
+        }
+        printf("backend   %s, %d threads by default\n", pk_backend(), pk_os_cores());
+        char picks[256];                        /* what the pick timed, where a backend competed */
+        if (pk_k_picks(picks, sizeof picks))
+            printf("probe     %s\n", picks);
+        pk_gpu_info gi;
+        pk_gpu_describe(&gi);
+        if (gi.status == PK_GPU_ACTIVE)
+            printf("gpu       %s (%s, %s; %s)\n", gi.device, gi.driver, gi.tier, gi.reason);
+        else if (gi.status == PK_GPU_REJECTED)
+            printf("gpu       %s — not used (%s)\n", gi.device, gi.reason);
+        else
+            printf("gpu       none (%s)\n", gi.reason);
     }
-    printf("backend   %s, %d threads by default\n", pk_backend(), pk_os_cores());
-    char picks[256];                        /* what the pick timed, where a backend competed */
-    if (pk_k_picks(picks, sizeof picks))
-        printf("probe     %s\n", picks);
     printf("compiler  %s\n", pk_compiler());
     const char *k, *v;
     for (int i = 0; pk_model_meta_at(m, i, &k, &v) == 0; i++) {
-        /* a value of many lines, a licence's text, by its first */
+        /* a value of many lines, a licence's text, by its first; the
+         * embedder's architecture, a line of JSON, by its length */
         const char *nl = strchr(v, '\n');
         int lines = 1;
         for (const char *c = v; (c = strchr(c, '\n')); c++)
             lines++;
-        if (nl)
+        if (emb && (!strcmp(k, "model_config") || !strcmp(k, "state_layout")))
+            printf("  %-16s (%zu bytes of JSON)\n", k, strlen(v));
+        else if (nl)
             printf("  %-16s %.*s (and %d lines more)\n", k, (int)(nl - v), v, lines - 1);
         else
             printf("  %-16s %s\n", k, v);
@@ -2608,78 +2917,71 @@ int main(int argc, char **argv) {
     if (!(argv = utf8_args(&argc, argv)))
         die("cannot read the command line");
     parse(argc, argv, &o);
+    want_dev = o.dev;
     if (!strcmp(o.cmd, "models")) {
         const int rc = models(&o, argv[0]);
         free(o.ins);
         return rc;
     }
-    /* -m's models, a recognizer's and a diarizer's, told apart by what
-     * they are */
-    pk_model *m = NULL, *dm = NULL, *em = NULL;
-    for (int i = 0; i < o.nmodels; i++) {
-        pk_model *x = open_model(o.models[i]);
-        if (pk_embed_dim(x)) {
-            if (em)
-                die("two embedders' models: -m one of them");
-            em = x;
-        } else if (pk_model_speakers(x)) {
-            if (dm)
-                die("two diarizers' models: -m one of them");
-            dm = x;
-        } else {
-            if (m)
-                die("two models, %s and %s: -m one of them", model_path, o.models[i]);
-            m = x;
-            model_path = o.models[i];
-        }
+    /* --diarizer's model, or with --speakers alone models/'s; the
+     * recognizer's is opened where a command hears one (load_model) */
+    pk_model *m = NULL, *dm = NULL;
+    const char *what = !strcmp(o.cmd, "speakers") ? "pktito-c speakers" : "--speakers";
+    if (o.diarizer) {
+        dm = open_model(o.diarizer);
+        if (!pk_model_speakers(dm))
+            die("%s is not a diarizer's model: -m takes a recognizer's", o.diarizer);
+    } else if (o.speakers || !strcmp(o.cmd, "speakers")) {
+        dm = find_diarizer(what, argv[0]);
     }
     int rc;
-    if (em && (m || dm))
-        die("an embedder's model is for pktito-c embed, bench and info on its own");
-    if (!strcmp(o.cmd, "embed") && !em)
-        die("pktito-c embed wants a speaker embedder's model: -m redimnet2-b2-vox2-lm.pkf");
-    if (em) {
-        if (strcmp(o.cmd, "embed") && strcmp(o.cmd, "bench") && strcmp(o.cmd, "info"))
-            die("an embedder's model is for pktito-c embed, bench and info; not %s", o.cmd);
-        rc = !strcmp(o.cmd, "embed") ? embed(&o, em) : !strcmp(o.cmd, "bench") ? bench_embed(&o, em) : info(em);
-        pk_model_free(em);
-        free(o.ins);
-        return rc;
-    }
-    if (!strcmp(o.cmd, "speakers")) {
-        if (!dm)
-            dm = find_diarizer("pktito-c speakers", argv[0]);
+    if (!strcmp(o.cmd, "embed")) {
+        /* the embedder's model by name, -m's or $PKTITO_MODEL's: a preview,
+         * which models/ is not searched for */
+        const char *p = o.model ? o.model : utf8_getenv("PKTITO_MODEL");
+        if (!p)
+            die("pktito-c embed needs a speaker embedder's model: -m FILE.pkf, such as redimnet2-b2-vox2-lm.pkf "
+                "(pktito-c models --all says where to get it)");
+        m = open_model(p);
+        if (!pk_embed_dim(m))
+            die("%s is not a speaker embedder's model", p);
+        rc = embed(&o, m);
+    } else if (!strcmp(o.cmd, "speakers")) {
         rc = speakers(&o, dm);
     } else if (!strcmp(o.cmd, "info")) {
-        if (!m && !dm)
-            m = load_model(NULL, argv[0]);
+        if (o.model || !dm)
+            m = load_model(o.model, argv[0]);
         rc = m ? info(m) : 0;
         if (dm) {
             if (m)
                 putchar('\n');
             rc |= info(dm);
         }
-    } else if (!strcmp(o.cmd, "probs") && dm && !m) {
+    } else if (!strcmp(o.cmd, "probs") && dm) {
         rc = diar_probs(&o, dm);
-    } else if (!strcmp(o.cmd, "bench") && dm && !m) {
+    } else if (!strcmp(o.cmd, "bench") && dm) {
         rc = bench_diar(&o, dm);
     } else {
-        /* a diarizer's -m asks for --speakers, as the flag does */
-        if (dm && o.stream)
-            die("a diarizer's model with --stream: not yet");
-        if (dm && strcmp(o.cmd, "text"))
-            die("a diarizer's model is for a transcript with --speakers, pktito-c speakers or probs; not %s",
-                o.cmd);
-        if (o.speakers && !dm)
-            dm = find_diarizer("--speakers", argv[0]);
-        if (!m)
-            m = load_model(NULL, argv[0]);
-        rc = !strcmp(o.cmd, "bench") ? bench(&o, m)
-           : !strcmp(o.cmd, "segments") || !strcmp(o.cmd, "probs") ? vad(&o, m)
-           : o.stream ? stream(&o, m) : transcribe(&o, m, dm);
+        m = load_model(o.model, argv[0]);
+        if (pk_embed_dim(m)) {
+            /* an embedder's model is told from a recognizer's once it is
+             * open: bench times it, and nothing else here hears one */
+            if (strcmp(o.cmd, "bench"))
+                die("%s is a speaker embedder's model, which says whose voice a clip is, not what is said: "
+                    "pktito-c embed takes it", model_path);
+            embedder_takes(&o, "pktito-c bench with a speaker embedder's model");
+            rc = bench_embed(&o, m);
+        } else {
+            if (o.cut)
+                bad("%s is for pktito-c embed, and bench with a speaker embedder's model; %s is a recognizer's",
+                    o.cut, model_path);
+            rc = !strcmp(o.cmd, "bench") ? bench(&o, m)
+               : !strcmp(o.cmd, "segments") || !strcmp(o.cmd, "probs") ? vad(&o, m)
+               : o.stream ? stream(&o, m) : transcribe(&o, m, dm);
+        }
     }
     pk_model_free(m);
     pk_model_free(dm);
     free(o.ins);
-    return rc;
+    return rc ? rc : gpu_left;
 }

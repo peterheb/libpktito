@@ -1,0 +1,241 @@
+/* Internal Vulkan context, buffer, pipeline, and model weight declarations. */
+#ifndef PK_VK_INTERNAL_H
+#define PK_VK_INTERNAL_H
+
+#include "gpu.h"
+#include "pool.h"
+#include "vk_min.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    PK_VK_TIER_NONE        = 0,
+    PK_VK_TIER_1_W8A16     = 1, /* VK_KHR_cooperative_matrix f16x16x16 -> f32 */
+    PK_VK_TIER_2_Q8_DOT4X8 = 2, /* dotPacked4x8EXT, native PK_Q8, exact qb=32 */
+    PK_VK_TIER_3_W8A16     = 3  /* f16vec2 fallback (Vega 8, Vulkan 1.2) */
+};
+
+enum {
+    PK_VK_PIPES_ASR  = 1,
+    PK_VK_PIPES_DIAR = 2,
+    PK_VK_PIPES_ALL  = 7
+};
+
+enum {
+    PK_VK_U_DIAR = 1,
+    PK_VK_U_ASR  = 2
+};
+
+#define PK_VK_ADOPT_RATIO_DISCRETE       1.35
+#define PK_VK_ADOPT_RATIO_UNIFIED_DIAR   1.50
+
+typedef struct {
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    VkDeviceSize   size;
+    void          *mapped;     /* non-NULL if host-visible & permanently mapped */
+    int            coherent;   /* 1 if HOST_COHERENT */
+    int            device_only;/* 1 if pure DEVICE_LOCAL (requires staging copy) */
+} pk_vk_buf;
+
+typedef struct {
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      pl;
+    VkPipeline            pipe;
+    uint32_t              n_bindings;
+    uint32_t              pc_size;
+} pk_vk_pipe;
+
+/* Shared push constant layouts (must match gpu/shaders) */
+typedef struct { uint32_t R, K, T, os, w_off, ws_off, bias_off, flags; } pk_vk_pc_gemm;
+typedef struct { uint32_t T, D, w_off, b_off, mode; float eps; }         pk_vk_pc_ln;
+typedef struct { uint32_t T, N, mode, flags; }                           pk_vk_pc_qcast;
+typedef struct { uint32_t Ti, Fi, C, w_off, b_off, flags; }              pk_vk_pc_conv2d;
+typedef struct { uint32_t T_stride, D, K, dw_off, dwb_off, mode, T0, T1, T2, T3; } pk_vk_pc_gludw;
+typedef struct { uint32_t T, D, freq_off, unused; }                                 pk_vk_pc_pos;
+typedef struct { uint32_t T_stride, D, H, dk, bu_off, bv_off; float scale; uint32_t T0, T1, T2, T3; } pk_vk_pc_relattn;
+typedef struct { uint32_t T, D, H, dk; float scale; }                    pk_vk_pc_ropeattn;
+typedef struct { uint32_t A, B, C, mode; }                               pk_vk_pc_diarop;
+
+/* Shared compute pipelines created once per logical device */
+typedef struct {
+    int        ready;
+    pk_vk_pipe gemm_t1;
+    pk_vk_pipe gemm_t2;
+    pk_vk_pipe gemm_t3;
+    pk_vk_pipe layernorm;
+    pk_vk_pipe quant_cast;
+    pk_vk_pipe conv3x3s2;
+    pk_vk_pipe conv_glu_dw;
+    pk_vk_pipe pos_emb;
+    pk_vk_pipe rel_attn;
+    pk_vk_pipe rope_attn;
+    pk_vk_pipe diar_ops;
+} pk_vk_pipes;
+
+typedef struct {
+    void *lib;
+    PFN_vkGetInstanceProcAddr                             vkGetInstanceProcAddr;
+    PFN_vkCreateInstance                                  vkCreateInstance;
+    PFN_vkDestroyInstance                                 vkDestroyInstance;
+    PFN_vkEnumeratePhysicalDevices                        vkEnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties                     vkGetPhysicalDeviceProperties;
+    PFN_vkGetPhysicalDeviceProperties2                    vkGetPhysicalDeviceProperties2;
+    PFN_vkGetPhysicalDeviceFeatures2                      vkGetPhysicalDeviceFeatures2;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties          vkGetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties               vkGetPhysicalDeviceMemoryProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties2              vkGetPhysicalDeviceMemoryProperties2;
+    PFN_vkEnumerateDeviceExtensionProperties              vkEnumerateDeviceExtensionProperties;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR;
+    PFN_vkCreateDevice                                    vkCreateDevice;
+    PFN_vkDestroyDevice                                   vkDestroyDevice;
+    PFN_vkGetDeviceProcAddr                               vkGetDeviceProcAddr;
+
+    PFN_vkGetDeviceQueue             vkGetDeviceQueue;
+    PFN_vkQueueSubmit                vkQueueSubmit;
+    PFN_vkQueueWaitIdle              vkQueueWaitIdle;
+    PFN_vkDeviceWaitIdle             vkDeviceWaitIdle;
+    PFN_vkCreateFence                vkCreateFence;
+    PFN_vkDestroyFence               vkDestroyFence;
+    PFN_vkResetFences                vkResetFences;
+    PFN_vkWaitForFences              vkWaitForFences;
+    PFN_vkCreateBuffer               vkCreateBuffer;
+    PFN_vkDestroyBuffer              vkDestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements vkGetBufferMemoryRequirements;
+    PFN_vkAllocateMemory             vkAllocateMemory;
+    PFN_vkFreeMemory                 vkFreeMemory;
+    PFN_vkBindBufferMemory           vkBindBufferMemory;
+    PFN_vkMapMemory                  vkMapMemory;
+    PFN_vkUnmapMemory                vkUnmapMemory;
+    PFN_vkFlushMappedMemoryRanges    vkFlushMappedMemoryRanges;
+    PFN_vkInvalidateMappedMemoryRanges vkInvalidateMappedMemoryRanges;
+    PFN_vkCreateShaderModule         vkCreateShaderModule;
+    PFN_vkDestroyShaderModule        vkDestroyShaderModule;
+    PFN_vkCreateDescriptorSetLayout  vkCreateDescriptorSetLayout;
+    PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout;
+    PFN_vkCreatePipelineLayout       vkCreatePipelineLayout;
+    PFN_vkDestroyPipelineLayout      vkDestroyPipelineLayout;
+    PFN_vkCreateComputePipelines     vkCreateComputePipelines;
+    PFN_vkDestroyPipeline            vkDestroyPipeline;
+    PFN_vkCreateDescriptorPool       vkCreateDescriptorPool;
+    PFN_vkDestroyDescriptorPool      vkDestroyDescriptorPool;
+    PFN_vkResetDescriptorPool        vkResetDescriptorPool;
+    PFN_vkAllocateDescriptorSets     vkAllocateDescriptorSets;
+    PFN_vkUpdateDescriptorSets       vkUpdateDescriptorSets;
+    PFN_vkCreateCommandPool          vkCreateCommandPool;
+    PFN_vkDestroyCommandPool         vkDestroyCommandPool;
+    PFN_vkAllocateCommandBuffers     vkAllocateCommandBuffers;
+    PFN_vkFreeCommandBuffers         vkFreeCommandBuffers;
+    PFN_vkResetCommandBuffer         vkResetCommandBuffer;
+    PFN_vkBeginCommandBuffer         vkBeginCommandBuffer;
+    PFN_vkEndCommandBuffer           vkEndCommandBuffer;
+    PFN_vkCmdBindPipeline            vkCmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets      vkCmdBindDescriptorSets;
+    PFN_vkCmdPushConstants           vkCmdPushConstants;
+    PFN_vkCmdDispatch                vkCmdDispatch;
+    PFN_vkCmdCopyBuffer              vkCmdCopyBuffer;
+    PFN_vkCmdPipelineBarrier         vkCmdPipelineBarrier;
+
+    VkInstance       inst;
+    VkPhysicalDevice phys;
+    VkDevice         dev;
+    VkQueue          queue;
+    pk_lock         *q_lock;     /* serializes queue submits across threads */
+    uint32_t         qfam;
+    uint32_t         api_version;
+    uint32_t         dev_type;
+    uint32_t         vendor_id;  /* PCI's: 0x8086 Intel, 0x1002 AMD, 0x10de NVIDIA, 0x5143 Qualcomm */
+    uint32_t         subg_size;
+    uint32_t         max_ssbo_range;
+    uint64_t         vram_bytes;
+    uint32_t         dev_heap_idx;
+    int              is_unified;
+    int              unified_flags;
+    int              has_mem_budget;
+    int              pinned_tier;
+    uint32_t         dev_mem_type;
+    uint32_t         dev_mem_flags;
+    uint32_t         host_mem_type;
+    uint32_t         host_mem_flags;
+
+    int              has_dot4x8;
+    int              has_fp16;
+    int              has_coop_f16;
+    int              has_subg_ctrl;
+    int              tier;       /* selected PK_VK_TIER_* */
+    int              exact_t2;   /* 1 if Tier 2 verified 0 bit-diffs vs ref */
+
+    /* Reusable transfer staging command resources (protected by q_lock) */
+    VkCommandPool    xfer_pool;
+    VkCommandBuffer  xfer_cmd;
+    VkFence          xfer_fen;
+
+    /* A submission's proof that it ran to its end (pk_vk_cmd_done,
+     * pk_vk_submit_done): four bytes the host writes in done_src, which the
+     * submission's last command copies to done_dst. Under q_lock. */
+    pk_vk_buf        done_src, done_dst;
+    uint32_t         done_seq;
+
+    pk_vk_pipes      pipes;
+    pk_gpu_info      info;
+} pk_vk_ctx;
+
+/* Probe & singleton device access */
+void       pk_vk_probe(pk_gpu_info *out);
+pk_vk_ctx *pk_vk_acquire(int mode, pk_gpu_info *info_out);
+int        pk_vk_asr_never(pk_gpu_info *out);
+int        pk_vk_ensure_pipes(pk_vk_ctx *c);
+int        pk_vk_ensure_model_pipes(pk_vk_ctx *c, int which, int tier);
+uint64_t   pk_vk_avail_bytes(pk_vk_ctx *c);
+
+/* Buffer, descriptor, submit & pipeline helpers */
+int  pk_vk_buf_alloc(pk_vk_ctx *c, pk_vk_buf *b, VkDeviceSize size, VkFlags usage, int host_visible);
+void pk_vk_buf_free(pk_vk_ctx *c, pk_vk_buf *b);
+int  pk_vk_buf_upload(pk_vk_ctx *c, pk_vk_buf *dst, const void *src, VkDeviceSize size, VkDeviceSize dst_off);
+int  pk_vk_buf_download(pk_vk_ctx *c, void *dst, pk_vk_buf *src, VkDeviceSize size, VkDeviceSize src_off);
+
+int  pk_vk_pipe_create(pk_vk_ctx *c, pk_vk_pipe *p, const uint32_t *spv, size_t spv_bytes,
+                       uint32_t n_bindings, uint32_t pc_size, uint32_t req_subg);
+void pk_vk_pipe_free(pk_vk_ctx *c, pk_vk_pipe *p);
+
+void pk_vk_write_ds(pk_vk_ctx *c, VkDescriptorSet ds, uint32_t n, const VkBuffer *bufs);
+int  pk_vk_submit_sync(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen);
+int  pk_vk_cmd_done(pk_vk_ctx *c, VkCommandBuffer cmd);
+int  pk_vk_submit_done(pk_vk_ctx *c, VkCommandBuffer cmd, VkFence fen);
+
+/* Barrier helpers inside a recorded command buffer */
+void pk_vk_barrier_compute(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_xfer_to_compute(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_compute_to_xfer(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_compute_to_host(pk_vk_ctx *c, VkCommandBuffer cmd);
+void pk_vk_barrier_xfer_to_host(pk_vk_ctx *c, VkCommandBuffer cmd);
+
+/* Exact IEEE-754 binary16 round-to-nearest-even conversion */
+uint16_t pk_f32_to_f16(float x);
+float    pk_f16_to_f32(uint16_t h);
+
+/* Model cache cleanup */
+void pk_vk_model_release(const pk_model *m);
+void pk_vk_parakeet_release(const pk_model *m);
+void pk_vk_diar_release(const pk_model *m);
+
+/* Parakeet & Diarization encoder handles (implemented in vk_parakeet.c / vk_diar.c) */
+typedef struct pk_vk_asr  pk_vk_asr;
+typedef struct pk_vk_diar pk_vk_diar;
+
+#define PK_VK_ASR_MAX_BATCH 4
+
+pk_vk_asr  *pk_vk_asr_open(const pk_model *m, int mode, pk_gpu_info *info_out);
+void        pk_vk_asr_free(pk_vk_asr *g);
+int         pk_vk_asr_info(const pk_vk_asr *g, pk_gpu_info *out);
+uint32_t    pk_vk_asr_encode(pk_vk_asr *g, const float *feat, uint32_t T0, float *x_out);
+int         pk_vk_asr_encode_batch(pk_vk_asr *g, uint32_t B, const float *const *feats,
+                                   const uint32_t *T0s, float *const *x_outs, uint32_t *T3_outs);
+
+pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out);
+void        pk_vk_diar_free(pk_vk_diar *g);
+int         pk_vk_diar_info(const pk_vk_diar *g, pk_gpu_info *out);
+int         pk_vk_diar_step(pk_vk_diar *g, const float *in, uint32_t T, float *prob_out);
+
+#endif /* PK_VK_INTERNAL_H */

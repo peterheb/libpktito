@@ -17,6 +17,7 @@ run() {
 }
 run ./tests/mathcheck
 run ./tests/kcheck "$MODEL"
+run ./tests/vkcheck
 run ./tests/q8check
 run ./tests/pkfcheck $TINY tests/pkfcheck.wav
 run ./tests/pkfcheck $TINY_DIAR
@@ -28,9 +29,9 @@ run ./tests/langcheck
 run ./tests/editioncheck tests/editions.tsv
 run ./tests/editioncheck tests/editions-rules.tsv
 run ./tests/chunkcheck
-run ./tests/transcheck "$MODEL" tests/data/test.wav
-run ./tests/growcheck "$MODEL" tests/data/test.wav
-run ./tests/sentcheck "$MODEL" tests/data/test.wav
+run env PKTITO_GPU=0 ./tests/transcheck "$MODEL" tests/data/test.wav
+run env PKTITO_GPU=0 ./tests/growcheck "$MODEL" tests/data/test.wav
+run env PKTITO_GPU=0 ./tests/sentcheck "$MODEL" tests/data/test.wav
 run ./tests/voicecheck
 
 ./pktito-c -m $TINY --json tests/pkfcheck.wav > tests/pkfcheck.json \
@@ -39,11 +40,11 @@ run ./tests/voicecheck
   && ./pktito-c -m $TINY --fast tests/pkfcheck.wav > /dev/null \
   && echo "pktito-c: the tiny model through the CLI, chunked, four ways" \
   || { echo "pktito-c: FAIL on the tiny model"; exit 1; }
-./pktito-c -m $TINY -m $TINY_DIAR --json tests/pkfcheck.wav > /dev/null \
-  && ./pktito-c -m $TINY -m $TINY_DIAR tests/pkfcheck.wav tests/pkfcheck.wav > /dev/null \
-  && ./pktito-c -m $TINY -m $TINY_DIAR --srt tests/pkfcheck.wav > /dev/null \
-  && ./pktito-c -m $TINY_DIAR speakers --json tests/pkfcheck.wav > /dev/null \
-  && ./pktito-c -m $TINY_DIAR probs tests/pkfcheck.wav > /dev/null \
+./pktito-c -m $TINY --diarizer $TINY_DIAR --json tests/pkfcheck.wav > /dev/null \
+  && ./pktito-c -m $TINY --diarizer $TINY_DIAR tests/pkfcheck.wav tests/pkfcheck.wav > /dev/null \
+  && ./pktito-c -m $TINY --diarizer $TINY_DIAR --srt tests/pkfcheck.wav > /dev/null \
+  && ./pktito-c --diarizer $TINY_DIAR speakers --json tests/pkfcheck.wav > /dev/null \
+  && ./pktito-c --diarizer $TINY_DIAR probs tests/pkfcheck.wav > /dev/null \
   && echo "pktito-c --speakers: the tiny models through the CLI, five ways" \
   || { echo "pktito-c: FAIL on the tiny models with --speakers"; exit 1; }
 # a recording with no samples is refused, and the files beside it are heard;
@@ -91,45 +92,160 @@ else
 fi
 for v in v2 v3; do f=models/parakeet-tdt-0.6b-$v.pkf
   if [ ! -f $f ]; then echo "test.wav: no $f - skipped"; continue; fi
-  ./pktito-c --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.json \
+  ./pktito-c --cpu --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.json \
     && echo "test.wav: $v transcript is ref's, every token and time" \
     || { echo "test.wav: FAIL - $v transcript differs from tests/data/test.$v.json"; exit 1; }
-  ./pktito-c --fast --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.fast.json \
+  ./pktito-c --cpu --fast --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.fast.json \
     && echo "test.wav: $v transcript in the fast mode is ref's" \
     || { echo "test.wav: FAIL - $v --fast transcript differs from tests/data/test.$v.fast.json"; exit 1; }
 done
+# default mode and GPU verification (determinism across repeated runs +
+# bounded word distance from CPU ref; also tests --gpu when a GPU is present)
+g=tests/gpucheck
+has_gpu=0
+if ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu ' && ! ./pktito-c info -m "$MODEL" 2>/dev/null | grep -q '^gpu *none'; then
+  has_gpu=1
+fi
+# --cpu, --gpu and --npu: one at most, and each that device or exit 1 with the reason, never
+# another device quietly. A build with no GPU path, or a machine with no GPU, refuses --gpu
+o=$(./pktito-c --cpu --gpu -m "$MODEL" tests/data/test.wav 2>&1) && { echo "pktito-c: FAIL - --cpu --gpu ran"; exit 1; }
+[ "$has_gpu" = 1 ] || { o=$(./pktito-c --gpu -m "$MODEL" tests/data/test.wav 2>&1) && { echo "pktito-c: FAIL - --gpu ran with no GPU"; exit 1; }
+  echo "$o" | grep -q '^pktito-c: --gpu: no GPU runs the encoder here' || { echo "pktito-c: FAIL - --gpu with no GPU said: $o"; exit 1; }; }
+echo "pktito-c: --cpu, --gpu and --npu name one device, and --gpu stops where there is no GPU$([ "$has_gpu" = 1 ] && echo " (one is here: not tried)")"
+# a command line that cannot be acted on ends 2, a run that failed 1; past -- every argument
+# is a file; --fast is the CPU's and refused beside --gpu; a variable of core/env.c holding
+# what it does not take is refused by the model's load, and PKTITO_GPU=0 keeps --gpu off the GPU
+rc() { want=$1; shift; "$@" > /dev/null 2>&1; got=$?
+  [ $got = $want ] || { echo "pktito-c: FAIL - $* ended $got, not $want"; exit 1; }; }
+rc 2 ./pktito-c --nope -m "$MODEL" tests/data/test.wav
+rc 2 ./pktito-c --cpu --gpu -m "$MODEL" tests/data/test.wav
+rc 2 ./pktito-c --fast --gpu -m "$MODEL" tests/data/test.wav
+rc 2 ./pktito-c -m "$MODEL" -m "$MODEL" tests/data/test.wav
+rc 2 ./pktito-c -m "$MODEL"
+rc 1 ./pktito-c -m "$MODEL" tests/data/no-such.wav
+rc 1 ./pktito-c -m "$MODEL" --diarizer "$MODEL" tests/data/test.wav
+rc 0 ./pktito-c --cpu -m "$MODEL" -- tests/data/test.wav
+rc 1 env PKTITO_GPU=1 ./pktito-c -m "$MODEL" tests/data/test.wav
+rc 1 env PKTITO_GPU_TIER=tier1 ./pktito-c -m "$MODEL" tests/data/test.wav
+rc 1 env PKTITO_GPU_CHECK=yes ./pktito-c -m "$MODEL" tests/data/test.wav
+rc 1 env PKTITO_GPU=0 ./pktito-c --gpu -m "$MODEL" tests/data/test.wav
+[ "$has_gpu" = 0 ] || PKTITO_GPU=0 ./pktito-c --gpu -m "$MODEL" tests/data/test.wav 2>&1 | grep -q 'PKTITO_GPU=0' \
+  || { echo "pktito-c: FAIL - PKTITO_GPU=0 --gpu did not name the variable"; exit 1; }
+echo "pktito-c: ends 2 for a command line it cannot act on and 1 for a run that failed; PKTITO_GPU=0 keeps --gpu off the GPU"
+# the speaker embedder has the CPU's path alone: embed, and bench with its model, take --cpu
+# and refuse --gpu and --npu, and every option that is a transcript's; --at and --seconds are
+# its own, refused of a transcript and of bench with a recognizer's model; a model of the
+# wrong kind is a run that failed
+rc 0 ./pktito-c embed --cpu -m $TINY_EMBED --seconds 2 tests/data/test.wav
+rc 0 ./pktito-c bench --cpu -m $TINY_EMBED --seconds 2 tests/data/test.wav
+for x in --gpu --npu --fast --json --speakers --no-retry "--max-chunk 20" "--encoder x.qnn"; do
+  rc 2 ./pktito-c embed $x -m $TINY_EMBED --seconds 2 tests/data/test.wav
+  rc 2 ./pktito-c bench $x -m $TINY_EMBED --seconds 2 tests/data/test.wav
+done
+rc 2 ./pktito-c embed --cosine -m $TINY_EMBED tests/data/test.wav
+rc 2 ./pktito-c embed --at -m $TINY_EMBED tests/data/test.wav
+rc 2 ./pktito-c --at 0 -m "$MODEL" tests/data/test.wav
+rc 2 ./pktito-c bench --seconds 2 -m "$MODEL" tests/data/test.wav
+rc 2 ./pktito-c bench --speakers --seconds 2 --diarizer $TINY_DIAR tests/data/test.wav
+rc 1 ./pktito-c embed tests/data/test.wav
+rc 1 ./pktito-c embed -m "$MODEL" tests/data/test.wav
+rc 1 ./pktito-c -m $TINY_EMBED tests/data/test.wav
+rc 1 ./pktito-c embed -m $TINY_EMBED --at 100 tests/data/test.wav
+o=$(./pktito-c embed --gpu -m $TINY_EMBED tests/data/test.wav 2>&1)
+echo "$o" | grep -q 'runs on the CPU alone' || { echo "pktito-c: FAIL - embed --gpu said: $o"; exit 1; }
+echo "pktito-c embed: --cpu or no device, and --gpu, --npu and a transcript's options end 2; a model of the wrong kind ends 1"
+def_n=3
+[ "$has_gpu" = 1 ] && def_n=10
+./pktito-c --cpu -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-cpu.w \
+  && ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-def1.json \
+  && grep -q '"text":' $g-def1.json
+gok=$?
+i=2
+while [ "$gok" = 0 ] && [ "$i" -le "$def_n" ]; do
+  ./pktito-c --json -m "$MODEL" tests/data/test.wav > $g-defi.json && cmp -s $g-def1.json $g-defi.json
+  gok=$?
+  i=$((i + 1))
+done
+if [ "$gok" = 0 ]; then
+  ./pktito-c -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-def.w \
+    && wdiff=$(diff -u $g-cpu.w $g-def.w | grep -c '^[+-][^+-]' || true) \
+    && [ "$wdiff" -le 8 ]
+  gok=$?
+fi
+[ "$gok" = 0 ] \
+  && echo "test.wav: default (auto GPU/CPU) stable $def_n/$def_n and within CPU ref ($wdiff word lines)" \
+  || { rm -f $g-*; echo "test.wav: FAIL - default transcript unstable or diverged from CPU"; exit 1; }
+if [ "$has_gpu" = 1 ]; then
+  ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g1.json \
+    && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g2.json && cmp -s $g-g1.json $g-g2.json \
+    && ./pktito-c --gpu --json -m "$MODEL" tests/data/test.wav > $g-g3.json && cmp -s $g-g1.json $g-g3.json \
+    && ./pktito-c --gpu -m "$MODEL" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-gpu.w \
+    && gdiff=$(diff -u $g-cpu.w $g-gpu.w | grep -c '^[+-][^+-]' || true) \
+    && [ "$gdiff" -le 8 ] \
+    && echo "test.wav: --gpu stable 3/3 and within CPU ref ($gdiff word lines)" \
+    || { rm -f $g-*; echo "test.wav: FAIL - --gpu transcript unstable or diverged from CPU"; exit 1; }
+fi
+rm -f $g-*
 # a minute of two LibriSpeech readers in conversation: the diarizer's
 # stretches of speech, and v2's words with their speakers
 d=models/nemotron-3-diarization.pkf
 if [ ! -f $d ]; then echo "conv2.wav: no $d - skipped"
 else
-  ./pktito-c speakers -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.speakers.txt \
+  ./pktito-c --cpu speakers --diarizer $d tests/data/conv2.wav | cmp -s - tests/data/conv2.speakers.txt \
     && echo "conv2.wav: the diarizer's stretches of speech are ref's" \
     || { echo "conv2.wav: FAIL - the diarizer's stretches differ from tests/data/conv2.speakers.txt"; exit 1; }
-  # the held run as the recording is heard, against it read whole
-  o=$(./tests/holdcheck $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
+  if [ "$has_gpu" = 1 ]; then
+    gd=tests/gpudiar
+    ./pktito-c --gpu speakers --diarizer $d tests/data/conv2.wav > $gd-1.txt \
+      && ./pktito-c --gpu speakers --diarizer $d tests/data/conv2.wav > $gd-2.txt && cmp -s $gd-1.txt $gd-2.txt \
+      && ./pktito-c --gpu speakers --diarizer $d tests/data/conv2.wav > $gd-3.txt && cmp -s $gd-1.txt $gd-3.txt \
+      && awk 'NR==FNR{a[NR]=$1;b[NR]=$2;s[NR]=$3;n=NR;next}
+              {if(FNR>n||$3!=s[FNR]){exit 1}
+               d1=$1-a[FNR]; if(d1<0)d1=-d1; d2=$2-b[FNR]; if(d2<0)d2=-d2;
+               if(d1>0.055||d2>0.055){exit 1}}
+              END{if(FNR!=n)exit 1}' tests/data/conv2.speakers.txt $gd-1.txt \
+      && echo "conv2.wav: --gpu diarizer stable 3/3 and turn edges within 0.05 s of ref" \
+      || { rm -f $gd-*; echo "conv2.wav: FAIL - --gpu diarizer unstable or turn edges > 0.05 s from ref"; exit 1; }
+    rm -f $gd-*
+  fi
+  # the held run as the recording is heard, against it read whole (CPU ref, plus GPU when present)
+  o=$(./tests/holdcheck --cpu $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
   echo "$o" | tail -1
+  if [ "$has_gpu" = 1 ]; then
+    o=$(./tests/holdcheck --gpu $d tests/data/conv2.wav) || { echo "$o"; exit 1; }
+    echo "gpu $(echo "$o" | tail -1)"
+  fi
+  # what a transcriber and a diarizer say of the GPU before they hear anything, against the
+  # machine's probe: as the build is, and with PKTITO_GPU=0
+  pm=models/parakeet-tdt-0.6b-v2.pkf
+  [ -f $pm ] || pm=models/parakeet-tdt-0.6b-v3.pkf
+  if [ -f $pm ]; then
+    o=$(./tests/gpucheck $pm $d) || { echo "$o"; exit 1; }
+    echo "$o" | grep -v '^gpucheck: ok'
+    o=$(PKTITO_GPU=0 ./tests/gpucheck $pm $d) || { echo "$o"; exit 1; }
+    echo "$o" | tail -1
+  fi
   f=models/parakeet-tdt-0.6b-v2.pkf
   if [ ! -f $f ]; then echo "conv2.wav: no $f - skipped"
   else
-    ./pktito-c --speakers --json -m $f -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.json \
+    ./pktito-c --cpu --speakers --json -m $f --diarizer $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.json \
       && echo "conv2.wav: v2 transcript's words and speakers are ref's" \
       || { echo "conv2.wav: FAIL - v2 --speakers transcript differs from tests/data/conv2.v2.json"; exit 1; }
     for x in txt srt vtt; do o=; [ $x = txt ] || o=--$x
-      ./pktito-c $o -m $f -m $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.$x \
+      ./pktito-c --cpu $o -m $f --diarizer $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.$x \
         || { echo "conv2.wav: FAIL - v2 --speakers ${o:-text} differs from tests/data/conv2.v2.$x"; exit 1; }
     done
     # --speakers alone finds the diarizer in models/, and without it no one is named
-    ./pktito-c --speakers -m $f tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.txt \
-      && ! ./pktito-c -m $f tests/data/conv2.wav | grep -q '^Speaker ' \
+    ./pktito-c --cpu --speakers -m $f tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.txt \
+      && ! ./pktito-c --cpu -m $f tests/data/conv2.wav | grep -q '^Speaker ' \
       || { echo "conv2.wav: FAIL - --speakers did not find models/'s diarizer, or it ran unasked"; exit 1; }
     # the diarizer hears a recording a stretch at a time, as the transcriber
     # reads it: down a pipe, at 16 kHz and at 48 kHz, the file's document
     q=tests/spkpipe
     ./tests/streamcheck tests/data/conv2.wav 48000 $q-48k.wav $q-16k.wav; r=$?
     for w in tests/data/conv2.wav $q-48k.wav; do
-      [ $r = 0 ] && ./pktito-c --speakers --json -m $f -m $d - < $w > $q-a.json \
-        && cat $w | ./pktito-c --speakers --json -m $f -m $d - > $q-b.json && cmp -s $q-a.json $q-b.json; r=$?
+      [ $r = 0 ] && ./pktito-c --cpu --speakers --json -m $f --diarizer $d - < $w > $q-a.json \
+        && cat $w | ./pktito-c --cpu --speakers --json -m $f --diarizer $d - > $q-b.json && cmp -s $q-a.json $q-b.json; r=$?
     done
     rm -f $q-48k.wav $q-16k.wav $q-a.json $q-b.json
     [ $r = 0 ] && echo "conv2.wav: --speakers down a pipe at 16 and 48 kHz, as the file reads" \
@@ -142,8 +258,8 @@ fi
 s=tests/streamcheck
 for hz in 8000 48000; do
   ./tests/streamcheck tests/data/test.wav $hz $s-in.wav $s-16k.wav \
-    && ./pktito-c --stream --json -m "$MODEL" $s-in.wav > $s-in.json && [ -s $s-in.json ] \
-    && ./pktito-c --stream --json -m "$MODEL" $s-16k.wav | cmp -s - $s-in.json \
+    && ./pktito-c --cpu --stream --json -m "$MODEL" $s-in.wav > $s-in.json && [ -s $s-in.json ] \
+    && ./pktito-c --cpu --stream --json -m "$MODEL" $s-16k.wav | cmp -s - $s-in.json \
     && echo "pktito-c --stream: test.wav at $hz Hz, resampled as it streams, as resampled first" \
     || { echo "pktito-c --stream: FAIL at $hz Hz - not the lines of the same samples resampled first"; exit 1; }
 done
@@ -154,16 +270,20 @@ rm -f $s-in.wav $s-16k.wav $s-in.json
 p=tests/pipecheck
 ./tests/streamcheck tests/data/test.wav 48000 $p-48k.wav $p-16k.wav; r=$?
 for w in tests/data/test.wav $p-48k.wav; do
-  [ $r = 0 ] && ./pktito-c --json -m "$MODEL" - < $w > $p-a.json \
-    && cat $w | ./pktito-c --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
+  [ $r = 0 ] && ./pktito-c --cpu --json -m "$MODEL" - < $w > $p-a.json \
+    && cat $w | ./pktito-c --cpu --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
 done
-[ $r = 0 ] && cat tests/data/test.wav | ./pktito-c -v -m "$MODEL" - 2>&1 >/dev/null | grep -q 'transcribed as it is read'; r=$?
+if [ $r = 0 ] && [ "$has_gpu" = 1 ]; then
+  ./pktito-c --json -m "$MODEL" - < tests/data/test.wav > $p-a.json \
+    && cat tests/data/test.wav | ./pktito-c --json -m "$MODEL" - > $p-b.json && cmp -s $p-a.json $p-b.json; r=$?
+fi
+[ $r = 0 ] && cat tests/data/test.wav | ./pktito-c --cpu -v -m "$MODEL" - 2>&1 >/dev/null | grep -q 'transcribed as it is read'; r=$?
 rm -f $p-48k.wav $p-16k.wav $p-a.json $p-b.json
 [ $r = 0 ] && echo "pktito-c -: a pipe at 16 and 48 kHz, transcribed as it is read, as the file reads" \
   || { echo "pktito-c -: FAIL - a pipe's lines are not the file's, or it was not transcribed as it was read"; exit 1; }
 # the example writes a chunk a line, the CLI a sentence: the words held in order
-./examples/transcribe "$MODEL" tests/data/test.wav | tr -d '\r' | cut -d' ' -f3- | tr -s '\n' ' ' > tests/example.out
-./pktito-c --no-context --no-retry -m "$MODEL" tests/data/test.wav | tr -s '\n' ' ' | cmp -s - tests/example.out \
+PKTITO_GPU=0 ./examples/transcribe "$MODEL" tests/data/test.wav | tr -d '\r' | cut -d' ' -f3- | tr -s '\n' ' ' > tests/example.out
+./pktito-c --cpu --no-context --no-retry -m "$MODEL" tests/data/test.wav | tr -s '\n' ' ' | cmp -s - tests/example.out \
   && echo "examples/transcribe: the CLI's transcript without the context and the retry, through the library alone" \
   || { echo "examples/transcribe: FAIL - not the CLI's transcript"; exit 1; }
 rm -f tests/example.out
