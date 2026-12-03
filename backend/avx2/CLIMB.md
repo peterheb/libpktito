@@ -4027,7 +4027,7 @@ Hypothesis: every one of the six is the same arithmetic in each channel
 channels in a ymm (sixteen in a zmm) do ref's operations in ref's order,
 products rounded and then added as ref writes them, and give its bits.
 ref's loops run one channel at a time with the weights at a stride of
-kf * kt; turned tap-major on the stack, as k_dwconv does, the depthwise
+kf \* kt; turned tap-major on the stack, as k_dwconv does, the depthwise
 convolutions should be bound by the adds' latency over 5 to 30 chains,
 about 8x on dwconv2d and patchconv, which is 25 to 28 ms of the 53.8.
 chanscale's one-frame calls cost the call as much as the work, so it is
@@ -4041,12 +4041,12 @@ Measured at e9846e6 (embed with main merged), 9950X, `pktito-c bench -m
 redimnet2-b2-vox2-lm.pkf --at 20 --seconds 4 tests/data/test.wav`, best of
 20, three rounds alternating the builds, ranges over the rounds:
 
-| build               | 1 thread        | 8 threads     | default (16)  |
-| ------------------- | --------------- | ------------- | ------------- |
-| gcc 15.2, ref's six | 52.97-53.00 ms  | 10.97-11.04   | 12.64-12.88   |
-| gcc 15.2, these     | 22.84-22.84     | 5.91-6.05     | 10.19-10.34   |
-| clang 21.1, ref's   | 74.62-74.89     | 13.60-13.67   | 13.78-13.98   |
-| clang 21.1, these   | 24.20-24.51     | 6.02-6.10     | 10.06-10.31   |
+| build               | 1 thread       | 8 threads   | default (16) |
+| ------------------- | -------------- | ----------- | ------------ |
+| gcc 15.2, ref's six | 52.97-53.00 ms | 10.97-11.04 | 12.64-12.88  |
+| gcc 15.2, these     | 22.84-22.84    | 5.91-6.05   | 10.19-10.34  |
+| clang 21.1, ref's   | 74.62-74.89    | 13.60-13.67 | 13.78-13.98  |
+| clang 21.1, these   | 24.20-24.51    | 6.02-6.10   | 10.06-10.31  |
 
 The embedding's bytes are ref's from every backend (PKTITO_KERNELS=ref,
 avx2, avx2-vnni, avx512-vnni) and both compilers, on the 4 s clip and on
@@ -4088,12 +4088,12 @@ then single calls of 1440 x 128 x 396, 512 x 400 x 399, 128 x 1440 x 396
 about 0.5 ms each. A microbenchmark of the table's own gemm_f32 at those
 shapes, warm, best of 7:
 
-| shape (rows x n x T) | avx2       | avx2-vnni | avx512-vnni |
-| -------------------- | ---------- | --------- | ----------- |
-| 48 x 40 x 64         | 79.7 GMAC/s | 81.6     | 157.5       |
-| 128 x 120 x 64       | 81.6       | 81.3      | 170.5       |
-| 240 x 240 x 594      | 82.0       | 81.4      | 170.7       |
-| 1440 x 128 x 396     | 81.8       | 82.0      | 173.3       |
+| shape (rows x n x T) | avx2        | avx2-vnni | avx512-vnni |
+| -------------------- | ----------- | --------- | ----------- |
+| 48 x 40 x 64         | 79.7 GMAC/s | 81.6      | 157.5       |
+| 128 x 120 x 64       | 81.6        | 81.3      | 170.5       |
+| 240 x 240 x 594      | 82.0        | 81.4      | 170.7       |
+| 1440 x 128 x 396     | 81.8        | 82.0      | 173.3       |
 
 Zen 5 issues two FMAs a cycle: 16 MACs a cycle in ymm, 32 in zmm, at
 about 5.7 GHz on one core 91 and 182 GMAC/s. The ymm form runs at 88-90%
