@@ -4077,3 +4077,28 @@ a 10.4 ms run's 166 thread-ms, and dwconv2d's grows from 4.4 ms at 1
 thread to 19.6 at 16 over 3856 items: a 4 s clip is too little work to
 pay for the second CCD. The thread count is core/embed.c's, not a
 kernel's: left to it.
+
+## 2026-12-03 - gemm_f32 at the speaker embedder's shapes (measurement; nothing changed)
+
+After a970c72, gemm_f32 is about half of B2's 4 s clip at 1 thread
+(12.1 ms of 23.5). Its time a run by shape, 9950X, gcc 15.2, avx512-vnni,
+dispatch timing (not committed): 4000 calls of 48 rows x 40 inputs x 64
+frames 3.5 ms, 514 of 128 x 120 x 64 3.1 ms, 6 of 240 x 240 x 594 1.3 ms,
+then single calls of 1440 x 128 x 396, 512 x 400 x 399, 128 x 1440 x 396
+about 0.5 ms each. A microbenchmark of the table's own gemm_f32 at those
+shapes, warm, best of 7:
+
+| shape (rows x n x T) | avx2       | avx2-vnni | avx512-vnni |
+| -------------------- | ---------- | --------- | ----------- |
+| 48 x 40 x 64         | 79.7 GMAC/s | 81.6     | 157.5       |
+| 128 x 120 x 64       | 81.6       | 81.3      | 170.5       |
+| 240 x 240 x 594      | 82.0       | 81.4      | 170.7       |
+| 1440 x 128 x 396     | 81.8       | 82.0      | 173.3       |
+
+Zen 5 issues two FMAs a cycle: 16 MACs a cycle in ymm, 32 in zmm, at
+about 5.7 GHz on one core 91 and 182 GMAC/s. The ymm form runs at 88-90%
+of that and the zmm form at 86-95%, the least at the smallest shape. The
+most a better tile could give back is the 48 x 40 x 64 calls' 14%, about
+0.4 ms of a 23 ms run, under 2%, in a kernel the recognizer and the VAD
+share. Not attempted. What remains of the embedder at 1 thread is the
+arithmetic itself.
