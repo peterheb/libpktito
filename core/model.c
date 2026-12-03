@@ -1023,7 +1023,7 @@ static int bind_redimnet2(pk_file *f, pk_model *m) {
     const uint32_t bins = e->bins, win = e->win;
     float *dft, *mel;
     if (e->preemph) {
-        const float *p;
+        const float *p = NULL;       /* f32t's 0 has set it, which gcc 13.3 does not see (-Wmaybe-uninitialized) */
         if (f32t(f, "spec.preemph", 2, 1, &p))
             return -1;
         e->pre[0] = p[0];
