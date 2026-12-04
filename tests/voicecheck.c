@@ -144,12 +144,19 @@ static void name(void) {
     for (int i = 0; i < 3; i++)
         at(x + i * DIM, PK_VOICE_CUTOFF - 0.001, 1);
     CHECK(pk_voice_name(x, 3, people, own, 2, DIM) == -1, "under the cutoff names no one");
-    /* one clip alone names at the higher cutoff, and not under it; and no
-     * clip names no one */
-    at(x, PK_VOICE_ALONE + 0.001, 1);
+    /* one clip alone names at the higher cutoff; under it, at the rule's
+     * when it is PK_VOICE_CLEAR ahead of the next person, and not when it
+     * is less; and no clip names no one */
+    near(x, PK_VOICE_ALONE + 0.001, 0, 0.45);
     CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == 0, "one clip over the cutoff for one: person 0");
-    at(x, PK_VOICE_ALONE - 0.001, 1);
+    near(x, PK_VOICE_ALONE - 0.001, 0, 0.45);
     CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip under the cutoff for one names no one");
+    near(x, 0.49, 0, 0.49 - PK_VOICE_CLEAR - 0.01);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == 0, "one clip at 0.49, clear of the next: person 0");
+    near(x, 0.49, 0, 0.49 - PK_VOICE_CLEAR + 0.01);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip at 0.49, not clear, names no one");
+    near(x, PK_VOICE_CUTOFF - 0.001, 0, 0);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip under the rule's cutoff names no one");
     CHECK(pk_voice_name(x, 0, people, own, 2, DIM) == -1, "no clip names no one");
     /* and needs the margin as any vote does: 0.6 with person 0, 0.58 with person 1 */
     near(x, 0.6, 0, 0.58);

@@ -13,7 +13,8 @@
  * clips and more than half of them voted for. One loud clip or an even
  * split names no one, and naming no one is always the safe answer: the
  * person is asked. A speaker heard in one clip has one vote, and it
- * counts only when nearer still (PK_VOICE_ALONE).
+ * counts only when nearer still (PK_VOICE_ALONE) or well clear of
+ * everyone else (PK_VOICE_CLEAR).
  *
  * The clip length, the margin and the votes come from the research that
  * chose the model; the cutoff from a test with many saved people
@@ -216,7 +217,7 @@ size_t pk_voice_first(const float *clips, size_t n, int dim) {
  * the old best was nearer than all the rest and is not the new person's,
  * so it is the new other. */
 static int32_t vote(const float *x, const float *profiles, const int32_t *person, size_t n, int dim,
-                    double cutoff) {
+                    double cutoff, double margin) {
     double  best = -2, other = -1;
     int32_t who = -1;
     for (size_t p = 0; p < n; p++) {
@@ -229,7 +230,7 @@ static int32_t vote(const float *x, const float *profiles, const int32_t *person
             other = c;
         }
     }
-    return best > cutoff && best - other >= PK_VOICE_MARGIN ? who : -1;
+    return best > cutoff && best - other >= margin ? who : -1;
 }
 
 int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const int32_t *person,
@@ -237,13 +238,22 @@ int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const
     if (n == 0 || n_profiles == 0)
         return -1;
     /* One clip is all a speaker of a few seconds has, a soundbite of 6 s:
-     * it names them alone at a higher cutoff. Each of the test's 1,541
-     * clips of known speakers taken alone: at the rule's cutoff 15 name a
-     * stranger, at PK_VOICE_ALONE one does, a host's stretch that is
-     * another person's voice, and 82% name their person (docs/VOICES.md,
-     * "Speakers with little speech"). */
-    if (n == 1)
-        return vote(clips, profiles, person, n_profiles, dim, PK_VOICE_ALONE);
+     * it names them alone at a higher cutoff, or at the rule's when no
+     * one else is near. Each of the test's 1,541 clips of known speakers
+     * taken alone: at the rule's cutoff and margin 15 name a stranger; at
+     * PK_VOICE_ALONE one does, a host's stretch that is another person's
+     * voice, and 82.0% name their person; with the clips PK_VOICE_CLEAR
+     * ahead of the next person as well, 4 do, all as one person whose
+     * voice a host's is like, and 85.1% name theirs. A wrong name in 400
+     * for a soundbite named in a recording more (docs/VOICES.md, "One
+     * clip"; a clip of 0.49 with the next person at 0.26 was the case).
+     * With few people saved the next person is far, and the second test
+     * is the rule's cutoff alone: of 14 saved, a stranger's clip is named
+     * 1 time in 1,000, of 30, 1.7 (the same section). */
+    if (n == 1) {
+        int32_t who = vote(clips, profiles, person, n_profiles, dim, PK_VOICE_ALONE, PK_VOICE_MARGIN);
+        return who >= 0 ? who : vote(clips, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF, PK_VOICE_CLEAR);
+    }
     /* A name needs more than half the clips' votes, so it is the majority
      * vote if there is one (Boyer and Moore's: the one candidate left when
      * each vote cancels a different one), counted again to see that it is.
@@ -251,7 +261,8 @@ int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const
     int32_t cand = -1;
     size_t  lead = 0;
     for (size_t i = 0; i < n; i++) {
-        int32_t v = vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF);
+        int32_t v = vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF,
+                         PK_VOICE_MARGIN);
         if (lead == 0)
             cand = v, lead = 1;
         else
@@ -261,6 +272,7 @@ int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const
         return -1;
     size_t votes = 0;
     for (size_t i = 0; i < n; i++)
-        votes += vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF) == cand;
+        votes += vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF,
+                         PK_VOICE_MARGIN) == cand;
     return votes >= 2 && votes * 2 > n ? cand : -1;
 }

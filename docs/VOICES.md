@@ -36,7 +36,9 @@ say who it is.
   are not runners-up.
 - **A name**: the person at least two clips and more than half of them
   voted for (`pk_voice_name`). A speaker with one clip is the person it
-  votes for at a cutoff of 0.55 (`PK_VOICE_ALONE`); with none, no one.
+  votes for at a cutoff of 0.55 (`PK_VOICE_ALONE`), or at 0.46 when it is
+  0.20 over the nearest profile of anyone else (`PK_VOICE_CLEAR`); with
+  none, no one.
 
 The clip length, the margin and the votes come from the research that
 chose the model (two speakers' embeddings, two models, four lengths). The
@@ -372,7 +374,57 @@ not named; the rest are at 0.44 and under. None of these has been
 listened to. 31 speakers still have no clip: under 1.5 s clean at a time,
 or under 4 s of it in all.
 
-`pk_voice_pieces` gives the same pieces as the Python that made this
-table, sample for sample, on all 575 speakers of the 106 episodes' turns
+**One clip, clear of everyone else.** The rule above went to a store of
+14 people saved from other recordings. Short speakers who are none of them
+stayed unnamed in four recordings (0.31 and under with the nearest
+person), and so did the soundbite this began with: its clip is at 0.49
+with its person, saved from another recording, and the next person is at
+0.26. A clip that near to one person and that far from the rest is rare
+for a stranger, so one clip also names when it is over the rule's cutoff
+and well clear of the next person. The same 1,541 clips, named when over
+0.55 or:
+
+| or over, and clear by    | names its person | names someone else | named with its person not saved | of the 26 named |
+| ------------------------ | ---------------- | ------------------ | ------------------------------- | --------------- |
+| (0.55 only)              | 1,263 (82.0%)    | 1                  | 1                               | 4               |
+| 0.46, 0.25               | 1,277 (82.9%)    | 1                  | 1                               | 4               |
+| 0.50, 0.20               | 1,305 (84.7%)    | 1                  | 2                               | 4               |
+| **0.46, 0.20**           | 1,311 (85.1%)    | 1                  | 4                               | 4               |
+| 0.50, 0.15               | 1,371 (89.0%)    | 1                  | 2                               | 5               |
+| 0.46, 0.15               | 1,393 (90.4%)    | 1                  | 5                               | 5               |
+| 0.50, 0.15 or 0.46, 0.20 | 1,377 (89.4%)    | 1                  | 4                               | 5               |
+
+A margin without the higher cutoff is worse: over 0.46 and 0.20 clear
+alone names 79.8% and 4 strangers. The strangers named are all one host's
+clips as the stand-in host whose voice hers is like (0.46 to 0.54, 0.22 to
+0.24 clear; the fifth, at 0.15, a guest as another guest), a pair no
+margin here separates. Taken: 0.46 and 0.20 (`PK_VOICE_CLEAR`), the
+loosest row that names the soundbite, on Peter's word that a wrong name
+in a few hundred is better than a blank as often: a name the rule gives
+is marked as one, is corrected by renaming, and adds no profile to the
+person. The last row names 66 clips more with the same four strangers and
+is not taken: a third step for a band of clips that differs only where
+many people are saved.
+
+With fewer people saved the next person is farther, and with one saved
+there is none, so the second test is the rule's cutoff alone. 40 draws of
+n of the 65 people, every clip against each draw, a clip whose person is
+not drawn a stranger's:
+
+| people saved | known clips named right, 0.55 only | with 0.46 and 0.20 | strangers' clips named, 0.55 only | with 0.46 and 0.20 |
+| ------------ | ---------------------------------- | ------------------ | --------------------------------- | ------------------ |
+| 1            | 93.2%                              | 98.3%              | 0 of 60,147                       | 10 (0.02%)         |
+| 2            | 85.4%                              | 94.9%              | 1 of 59,512                       | 18 (0.03%)         |
+| 5            | 78.9%                              | 92.0%              | 4 of 55,661                       | 40 (0.07%)         |
+| 14           | 80.7%                              | 89.8%              | 8 of 45,364                       | 45 (0.10%)         |
+| 30           | 82.8%                              | 88.7%              | 14 of 36,212                      | 60 (0.17%)         |
+
+Known clips named as someone else are 0.05% and under in every row, the
+same with either rule. (The strangers here are the test's known speakers,
+who are mostly unlike each other; the 26 above are the kind a recording
+brings.)
+
+`pk_voice_pieces` gives the same pieces as the Python that made these
+tables, sample for sample, on all 575 speakers of the 106 episodes' turns
 (208 of them with fewer than three clips; 126 pooled clips, four pieces
 in a clip at most).
