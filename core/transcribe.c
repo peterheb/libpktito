@@ -169,17 +169,40 @@
 #define SEAM_FRAMES 4
 #define SEAM_TOKS   64          /* tokens kept of those words, at most */
 
-/* Where a chunk heard to its cut alone meets the next, as a speech chunk
- * meets the gap's piece after it, a word the cut fell in is written whole
- * by the one and its end by the other: of LIB-18's song, "misunderstood. |
- * Understood my role", the word ending 0.16 s before the cut and its end
- * starting 0.24 s after (v3). So the chunk's first word goes where it
- * starts within EDGE_S of the cut, the last chunk's last word ends within
- * EDGE_END_S before it, and its letters are the end of that word's,
- * EDGE_LETTERS or more, and fewer: "reve" of "grieve", never "very | very".
- * At a pause, where speech chunks meet with nothing heard past the cut, it
- * is a second or more, and the cut half way into it. */
-#define EDGE_S       1.0
+/* Where a speech chunk meets the gap's piece after it, the chunk is heard
+ * to its cut alone, and a word the cut fell in is written whole by the one
+ * and its end by the other: of LIB-18's song, "misunderstood. | Understood
+ * my role", the word ending 0.17 s before the cut and its end starting in
+ * the piece's frame 2 (v2) or 3 (v3, parakeet-ultra). So a piece's first
+ * word goes where it starts in the piece's first EDGE_FRAMES encoder
+ * frames, the last chunk's last word ends within EDGE_END_S before the cut,
+ * and its letters are the end of that word's, EDGE_LETTERS or more, and
+ * fewer: "reve" of "grieve", never "very | very".
+ *
+ * Only a piece's first word. Two speech chunks meet heard to their cuts
+ * alone too, at a pause of a second or more with the cut half way into it,
+ * and there the times say nothing: over AliceBench, long40, long300, four
+ * podcasts and a play with three models (2026-12-03) the last word ends
+ * within 0.4 s of the cut at 575 of 683 such seams, the full stop the model
+ * puts after it being 4 frames long, and at 263 of those the next starts in
+ * frames 0 to 4. The word after a pause was said: the rule there would take
+ * the "And" out of "with each hand. | And now, which is which?" (AliceBench's
+ * chapter 5, v2: 0.27 s, and frame 11 where the bound was a second).
+ *
+ * EDGE_FRAMES is from cuts made in words on purpose: AliceBench and long40
+ * as a gap's pieces of 7 to 30.72 s with nothing heard past a cut, 37,537
+ * seams over the three models (README, "Between the speech"). Of the first
+ * words there whose letters are the end of the last word's, 121 were the
+ * end of a word cut in two, in frames 0 to 4 (3, 17, 46, 47 and 8 of them),
+ * 120 with the last word ending within EDGE_END_S; and 10 were said ("one
+ * hand, | And a piece of bread"), in frames 0, 3, 4, 4, 5, 5, 10, 10, 23
+ * and 24. Frame 4 is the last where more are cut than said. In sound the
+ * two share their frames, and the rule takes 4 of those 10 with the 120; a
+ * bound of a second would take 8.
+ *
+ * With the context off every chunk is heard to its cut alone, and is
+ * NeMo's transcript of it: the rule is the context's, as the seam is. */
+#define EDGE_FRAMES  5
 #define EDGE_END_S   0.4
 #define EDGE_LETTERS 3
 
@@ -622,6 +645,35 @@ static size_t repeat(run *r, const pk_seg *ch, size_t n) {
     return n - drop;
 }
 
+/* Whether a chunk is a gap's piece: none of the segments the chunks are cut
+ * between lies in it. Those up to a chunk's end are final once it is cut;
+ * the lock is for a lane that may be adding the ones after them. */
+static int gap_piece(run *r, const pk_seg *ch) {
+    int speech = 0;
+    pk_lock_take(r->lock);
+    for (size_t k = 0; k < r->ncs && r->cs[k].start < ch->end; k++)
+        speech |= r->cs[k].end > ch->start;
+    pk_lock_give(r->lock);
+    return !speech;
+}
+
+/* This chunk, a gap's piece that starts where the last chunk was heard to,
+ * without its first word where that is the end of the last chunk's last
+ * word (the edge, above); the tokens left, and in *head the frames the word
+ * covered */
+static size_t cut_word(run *r, const pk_seg *ch, size_t n, int64_t *head) {
+    const pk_model *m = r->m;
+    if (ch->start != r->edge_cut || !gap_piece(r, ch) || !pk_words(m, r->t, n, r->w))
+        return n;
+    const pk_word *w = &r->w[0];
+    if (w->start >= EDGE_FRAMES || !end_of(m, r->t + w->tok, w->ntok, r->edge, r->nedge))
+        return n;
+    const size_t drop = (size_t)(w->tok + w->ntok);
+    *head = (int64_t)w->end;
+    memmove(r->t, r->t + drop, (n - drop) * sizeof *r->t);
+    return n - drop;
+}
+
 /* Chunk at's tokens toks[0, nt): into r->t the words that start before its
  * cut, through the seam with the chunk before, and its stretches to hear
  * again into r->st. 0, or -1 if memory runs out. */
@@ -676,16 +728,8 @@ static int take_chunk(run *r, const pk_tok *toks, long nt) {
         tail_end = ch->start + (int64_t)last->end * spf;
     }
     int64_t head = 0;           /* frames the last chunk's words cover */
-    const int64_t edge = (int64_t)(EDGE_S * pk_model_rate(m));
-    if (r->nedge && n && ch->start == r->edge_cut && pk_words(m, r->t, n, r->w)) {
-        const pk_word *w = &r->w[0];
-        if ((int64_t)w->start * spf < edge && end_of(m, r->t + w->tok, w->ntok, r->edge, r->nedge)) {
-            const size_t drop = (size_t)(w->tok + w->ntok);
-            memmove(r->t, r->t + drop, (n - drop) * sizeof *r->t);
-            n -= drop;
-            head = (int64_t)w->end;
-        }
-    }
+    if (r->nedge && n)
+        n = cut_word(r, ch, n, &head);
     r->nedge = 0;
     if (r->ntail) {
         if (n)
@@ -701,8 +745,9 @@ static int take_chunk(run *r, const pk_tok *toks, long nt) {
     r->ntail = ntail;
     memcpy(r->tail, tail, (size_t)ntail * sizeof *tail);
     r->tail_end = tail_end;
-    /* the last word, where the chunk was heard to its cut alone */
-    const size_t nw = wn->end == ch->end && n ? pk_words(m, r->t, n, r->w) : 0;
+    /* the last word, where the chunk was heard to its cut alone though the
+     * context is on: with it off every chunk is, and stays NeMo's */
+    const size_t nw = r->ctx && wn->end == ch->end && n ? pk_words(m, r->t, n, r->w) : 0;
     if (nw) {
         const pk_word *w = &r->w[nw - 1];
         if (ch->start + (int64_t)w->end * spf > ch->end - (int64_t)(EDGE_END_S * pk_model_rate(m))
