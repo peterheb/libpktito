@@ -23,8 +23,9 @@ say who it is.
 - **A person**: one profile, the speaker they were saved as, or several,
   their voices: one more each time the user says a speaker the rule did
   not name is them, up to the five the rule was measured with. A name the
-  rule gave adds none, so a wrong name cannot change who a person is. Keeping people and their
-  profiles is the caller's; the rule is told whose each profile is.
+  rule gave adds none, so a wrong name cannot change who a person is.
+  Keeping people and their profiles is the caller's; the rule is told
+  whose each profile is.
 - **A vote**: each clip votes for the person whose profile it is nearest,
   when its cosine is over 0.46 and 0.05 over the nearest profile of anyone
   else (`PK_VOICE_CUTOFF`, `PK_VOICE_MARGIN`). A person's other profiles
@@ -225,3 +226,49 @@ case is only as near as a badly saved host); a voice added by mistake,
 which names that speaker's later appearances as the person, as it was
 told; a speaker with one clip as a voice; and what the first test left
 out.
+
+## Names before the end (2026-12-04)
+
+Measured and not built: what the rule says of a speaker from the clips
+there are 2, 5 and 10 minutes into a recording, beside what it says at
+the end. The same 104 episodes and the first test's 65 profiles. The rows
+are the held diarizer's as `pk_hold_to` gives them at each time, the clips
+`pk_voice_clips`' over the stretches so far, and an early speaker is the
+end's speaker it shares most speech with. (The same run's end gives the
+first test's turns for every episode and its names for all 504 speakers;
+101 of the episodes are long enough for the 10 minutes.)
+
+| Into the recording | Speakers named | The end's name | Another name at the end | No name at the end | Hosts named, of those the end names |
+| ------------------ | -------------- | -------------- | ----------------------- | ------------------ | ----------------------------------- |
+| 2 minutes          | 101            | 98             | 2                       | 1                  | 96 of 152                           |
+| 5 minutes          | 144            | 143            | 0                       | 1                  | 128 of 147                          |
+| 10 minutes         | 149            | 148            | 0                       | 1                  | 130 of 145                          |
+
+The two renamed at 2 minutes were named against their label: a host named
+as a stand-in host from the six clips of her first two minutes, and a
+host named as the guest saved from the host's line. The one that loses its
+name at 5 and 10 minutes is a host, named right, whom the end gives four
+votes of eight: the host the first test leaves unnamed.
+
+A stricter rule for the early name: at 2 minutes only 0.55 with four votes
+leaves none of the three, and names 29 (29 of the 152 hosts). At 5
+minutes a cutoff of 0.50 names 137, every one the end's name (124 of 147
+hosts). At 10 minutes 0.50 still names the host the end does not, and
+0.55 names 121, every one the end's (107 of 145 hosts).
+
+**The diarizer's numbers are not the end's.** A voice held later takes the
+diarizer back, and the rows from there are heard again: in 22 of the 104
+episodes it goes back past 2:00 later on, in 4 past 5:00 and in 1 past
+10:00. Of the speakers with 10 s of speech by then, 69 of 256, 16 of 264
+and 5 of 267 are in another column at the end (83.7%, 96.8% and 98.7% of
+their speech stays in its column). The number a speaker is shown by, the
+order of first speech, is another at the end for 27, 50 and 51 of them,
+in 16, 25 and 27 episodes: the voices held are heard again after the
+recording and take their places in the order (of the 25 episodes at 5
+minutes, voices were held in 24 and two numbers joined in 6). Of the 144
+speakers named at 5 minutes, 5 are in another column at the end and 24
+have another number. An early name belongs to the speech it was heard in,
+not to a number.
+
+Not measured: a time between these three, an early name with several
+voices a person, and anything that is not these two shows.
