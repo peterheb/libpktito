@@ -1034,9 +1034,9 @@ whole 2 s past it is there, heard on into the speech after it. Where a
 speech chunk ends and a piece begins, nothing is heard past the cut, and a
 word it fell in comes out whole from the one and as its end from the
 other ("misunderstood. | Understood my role"): so the piece's first word
-goes where its letters are the end of the last word's, it starts within a
-second of the cut, and that word ends within 0.4 s before it - at a pause
-it ends half a second or more before. Both lines come out whole. Against each recording's transcript whole (`--max-chunk
+goes where its letters are the end of the last word's, three or more and
+fewer, it starts in the piece's first five encoder frames (0.4 s), and
+that word ends within 0.4 s before the cut. Both lines come out whole. Against each recording's transcript whole (`--max-chunk
 3600`), runs of three words or more lost in six decodings of four songs
 went from 45 to 32 words with v2 and from 38 to 23 with v3, and the words
 written twice at a cut from 1 to 0. Of 40 of LibriSpeech's long40 with 1.5
@@ -1047,6 +1047,28 @@ out, with a song under them at 10 and 0 dB and with six other readers
 under them at 5 dB, come out as they did with both models, word for word;
 the talks (their 28 recordings) have 3 chunks more, and one of them, from
 Apollo 11, four words different.
+
+The five frames are from cuts made in words on purpose (M4 Pro,
+2026-12-03, LIB-20): AliceBench's twelve chapters and long40, each heard as
+one gap with nothing past a cut, in pieces of 7, 8, 9, 10, 11, 13, 20 and
+30.72 s, by v2, v3 and Parakeet Ultra (models.json's `parakeet-ultra`):
+37,537 places where two pieces meet with words either side. Of the first
+words there whose letters are the end of the last word's, each held
+against the book's or LibriSpeech's text and the recording's transcript cut
+at its pauses, 121 were the end of a word cut in two ("unimportant. |
+Important.", "caterpillar. | Pillar that") and 10 were said ("one hand, |
+And a piece of bread", "a happy husband. | And would"):
+
+| the piece's first word starts in frame | 0   | 1   | 2   | 3   | 4   | 5 to 12 | 13 on |
+| -------------------------------------- | --- | --- | --- | --- | --- | ------- | ----- |
+| the end of a word cut in two           | 3   | 17  | 46  | 47  | 8   | 0       | 0     |
+| a word that was said                   | 1   | 0   | 0   | 1   | 2   | 4       | 2     |
+
+All but one of the 121 follow a word that ends within 0.4 s of the cut. So
+the rule takes 120 of them out and 4 of the 10 with them; within a second
+of the cut, as it first was, it took 8 of the 10. With one more, "a long
+hand. | And a sad tale" (v3; the book has "a long and a sad tale"), it is
+one word wrong either way.
 
 What did not work, on the same recordings:
 
@@ -1063,6 +1085,18 @@ What did not work, on the same recordings:
 - **A short piece with nothing past it** to hear, at a recording's end:
   "Mm-hmm", "Yeah" and the like at the ends of 6 of long40's recordings
   and 12 of the 12 with a song under them at 10 dB.
+- **The cut word's rule wherever a chunk is heard to its cut alone**, as
+  it first was (0237012): two speech chunks at a pause of a second or
+  more are, and there it took the "And" out of "with each hand. | And
+  now, which is which?" (AliceBench's chapter 5, v2), which was said. By
+  the model's times a pause looks like a cut in a word: of 683 such
+  pauses in AliceBench, long40, long300, four podcasts and a play, by the
+  three models (2026-12-03, LIB-20), the last word ends within 0.4 s of
+  the cut at 575, its full stop four frames long, and the two first words
+  whose letters are the end of the last word's are that "And", v2's and
+  Parakeet Ultra's. And with `--no-context`, where every chunk is: it took
+  the "and" out of "in a golden band, | and never part" (long40's
+  908-157963, all three models) and a chunk was no longer NeMo's.
 
 A recording that fits in a chunk is one chunk if it has speech and a gap if
 it has none, so the VAD runs on it too: 8 ms of the 0.25 s a 30 s recording

@@ -654,6 +654,54 @@ int main(int argc, char **argv) {
             sr.t[0] = (pk_tok){ was, 1, 1 };
             k = repeat(&sr, &ch, 2);
             CHECK(k == 2 && sr.t[0].id == was, "seam: another word there stays");
+            /* the edge: the last chunk, heard to its cut alone, ended "hand."
+             * and this one starts at the cut and opens "And no" */
+            char bh[16], bA[16];
+            snprintf(bh, sizeof bh, "%sh", sp);
+            snprintf(bA, sizeof bA, "%sAnd", sp);
+            const int32_t ha = piece(m, bh), nd = piece(m, "and"), stop = piece(m, "."), And = piece(m, bA);
+            pk_seg said = { ch.start + 12 * spf, ch.start + 200 * spf };
+            sr.lock = pk_lock_new();
+            CHECK(ha >= 0 && nd >= 0 && stop >= 0 && And >= 0 && sr.lock, "edge: the model has the test's pieces");
+            if (ha >= 0 && nd >= 0 && stop >= 0 && And >= 0 && sr.lock) {
+                sr.nedge = 3;
+                sr.edge[0] = (pk_tok){ ha, 0, 1 }, sr.edge[1] = (pk_tok){ nd, 0, 1 }, sr.edge[2] = (pk_tok){ stop, 0, 1 };
+                sr.edge_cut = ch.start;
+                /* a speech chunk after a pause, as AliceBench's chapter 5 has
+                 * "with each hand. | And now, which is which?": "And" was said */
+                sr.cs = &said, sr.ncs = 1;
+                sr.t[0] = (pk_tok){ And, 2, 1 };
+                sr.t[1] = (pk_tok){ no, 4, 1 };
+                head = 0;
+                k = cut_word(&sr, &ch, 2, &head);
+                CHECK(k == 2 && sr.t[0].id == And && head == 0, "edge: a speech chunk's first word stays, whatever its letters");
+                /* a gap's piece, as the song has "misunderstood. | Understood
+                 * my role": the end of the word the cut fell in */
+                sr.ncs = 0;
+                k = cut_word(&sr, &ch, 2, &head);
+                CHECK(k == 1 && sr.t[0].id == no && head == 3, "edge: a piece's first word, the end of the last word, goes");
+                sr.t[0] = (pk_tok){ And, EDGE_FRAMES, 1 };
+                sr.t[1] = (pk_tok){ no, EDGE_FRAMES + 2, 1 };
+                head = 0;
+                k = cut_word(&sr, &ch, 2, &head);
+                CHECK(k == 2 && sr.t[0].id == And && head == 0, "edge: that word starting EDGE_FRAMES into the piece stays");
+                sr.t[0] = (pk_tok){ And, EDGE_FRAMES - 1, 1 };
+                sr.edge_cut = ch.start - 1;
+                k = cut_word(&sr, &ch, 2, &head);
+                CHECK(k == 2 && sr.t[0].id == And, "edge: and in a piece that starts past the last chunk's cut");
+                sr.edge_cut = ch.start;
+                sr.nedge = 1;
+                sr.edge[0] = (pk_tok){ And, 0, 1 };
+                k = cut_word(&sr, &ch, 2, &head);
+                CHECK(k == 2 && sr.t[0].id == And, "edge: the last word whole again stays");
+                sr.nedge = 3;
+                sr.edge[0] = (pk_tok){ ha, 0, 1 };
+                k = cut_word(&sr, &ch, 2, &head);
+                CHECK(k == 1 && sr.t[0].id == no && head == EDGE_FRAMES, "edge: the end of the last word in the last of those frames goes");
+            }
+            sr.cs = NULL, sr.ncs = 0, sr.nedge = 0;
+            pk_lock_free(sr.lock);
+            sr.lock = NULL;
             /* the retry's level: speech between two words in a chunk 6 dB
              * under the recording's, 0.6 dB under the chunk's and then 4.5 */
             pk_seg speech = { ch.start, ch.start + 250 * spf };
