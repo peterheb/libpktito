@@ -296,6 +296,71 @@ and 4% slower. The bench table at the top of this section is from
 before: its chunked column now runs two lanes on 8 threads or more, and
 one on the Pis.
 
+AliceBench is the figure for a whole recording: the twelve chapters of
+LibriVox's _Alice's Adventures in Wonderland_ (10,731 s, 2:58:51, as 16 kHz
+WAVs) given to one `./pktito-c -v`, and the time its last line reports, the
+VAD and the reading of the files in it and the model's load out of it. At
+091a8ec, 2026-12-03, each machine's own compiler, through v2, v3 and
+Parakeet Ultra (models.json's `parakeet-ultra`: Moondream's, post-trained
+from v3, and v3's size), the best of three rounds with the models taken in
+turn (the M4 Pro's eight, the Pi 5's two); seconds, and how many times real
+time:
+
+|                              | compiler         | backend       | threads | the encoder on            | v2             | v3             | Ultra          |
+| ---------------------------- | ---------------- | ------------- | ------- | ------------------------- | -------------- | -------------- | -------------- |
+| Ryzen 9 9950X, Windows 11    | clang 23.1       | `avx512-vnni` | 16      | the CPU (`--cpu`)         | 28.43 (377x)   | 28.23 (380x)   | 28.33 (379x)   |
+|                              |                  |               |         | an RTX 5090 (the default) | 8.30 (1293x)   | 8.48 (1266x)   | 8.27 (1298x)   |
+| Ryzen 9 9950X, Linux in WSL2 | gcc 15.2         | `avx512-vnni` | 16      | the CPU                   | 30.65 (350x)   | 30.23 (355x)   | 30.14 (356x)   |
+| Apple M4 Pro, in use         | Apple clang 21.0 | `neon-sme`    | 12      | the CPU                   | 44.10 (243x)   | 44.96 (239x)   | 44.39 (242x)   |
+| DGX Spark GB10               | gcc 13.3         | `neon-sve`    | 20      | the CPU (`--cpu`)         | 49.93 (215x)   | 51.21 (210x)   | 50.78 (211x)   |
+|                              |                  |               |         | its GPU (the default)     | 17.04 (630x)   | 17.44 (615x)   | 16.91 (635x)   |
+| Snapdragon X2 Elite X2E84100 | clang 23.1       | `neon-sve`    | 12      | the CPU, rested           | 82.03 (131x)   | 83.27 (129x)   | 82.71 (130x)   |
+|                              |                  |               |         | its NPU (`--npu`)         | 37.83 (284x)   | 37.99 (283x)   | 36.45 (294x)   |
+| Snapdragon X Elite X1E78100  | clang 23.1       | `neon-i8mm`   | 12      | the CPU                   | 89.93 (119x)   | 91.10 (118x)   | 90.46 (119x)   |
+|                              |                  |               |         | its NPU (`--npu`)         | 71.76 (150x)   | 72.23 (149x)   | 69.91 (154x)   |
+| Intel Core i9-12900HK        | gcc 15.2         | `avx2-vnni`   | 14      | the CPU                   | 143.87 (74.6x) | 148.49 (72.3x) | 144.54 (74.2x) |
+| Raspberry Pi 5               | gcc 14.2         | `neon-dp-a76` | 4       | the CPU                   | 658.76 (16.3x) | 672.90 (15.9x) | 667.39 (16.1x) |
+
+A machine's rounds are within 3.3% of its best, with three exceptions: the
+M4 Pro's, where other work on the machine made a round up to 7.5% slower;
+the RTX 5090's first round of v2, 17.52 s before 8.44 and 8.30; and the X2
+Elite's CPU, a laptop whose second and third rounds of 82 s on every core
+took 92 to 96 s until each run had 240 s of rest before it, which is the
+row here. The Snapdragons' are Windows 11 on Arm builds with `QNN=1`, the
+9950X's clang is llvm-mingw's, and its clang 21.1 under Linux is within 1%
+of its gcc.
+
+The CPU's transcript is the same bytes on the seven machines and under both
+of the 9950X's systems, model by model. v2's was one word from pktito-app's AliceBench reference (its
+scripts/alicebench/ref) at 091a8ec: chapter 5's "And", the first word after
+a pause, left out by 0237012's rule for a word cut in two. Since 71c0b40
+(LIB-20, "Between the speech") it is the reference's 27,137 words, chapter
+by chapter, and one transcript where it was run again: the M4 Pro, the
+9950X under both systems and the two Snapdragons. v3's and Ultra's did not
+move.
+
+A GPU or an NPU gives its own transcript, the same in every round, and its
+distance is from the same machine's CPU: words changed, the WER between the
+two, and character edits.
+
+| the encoder on     | v2 (27,113 words) | v3 (27,157)    | Ultra (27,141) |
+| ------------------ | ----------------- | -------------- | -------------- |
+| the GB10's GPU     | 20, 0.074%, 83    | 24, 0.088%, 75 | 5, 0.018%, 40  |
+| the RTX 5090       | 20, 0.074%, 83    | 24, 0.088%, 75 | 5, 0.018%, 40  |
+| the X2 Elite's NPU | 17, 0.063%, 78    | 30, 0.110%, 92 | 17, 0.063%, 76 |
+| the X Elite's NPU  | 17, 0.063%, 68    | 24, 0.088%, 91 | 11, 0.041%, 72 |
+
+The GB10's and the 9950X's defaults put the encoder on the GPU, which the
+probe's list adopts for Parakeet at tier 1 ("Vulkan GPU acceleration"): 2.9
+to 3.0 times the GB10's twenty cores and 3.3 to 3.4 times the 9950X's
+sixteen. Under WSL2 the 9950X shows no Vulkan GPU and its default is the
+CPU's. The 12900HK's Iris Xe, the Pi 5's V3D and the Snapdragons' Adrenos
+the probe declines (0.52 to 0.65, 0.02 and 0.12 of their CPUs' rate), so
+the default there is the CPU's path and its bytes, at its speed: v2 in
+144.04 s against `--cpu`'s 143.87 on the 12900HK, 660.30 against 658.76 on
+the Pi 5. The M4 Pro's 131x in the table above was `neon-dp`'s, before
+`neon-sme`, and the 12900HK's and the GB10's there are six of the chapters.
+
 ## Why int8
 
 A 0.6B model in float32 is 2.5 GB, and a Pi 3 has 0.9 GB. `tools/quantcheck.py`
