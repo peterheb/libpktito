@@ -13,8 +13,7 @@ say who it is.
 
 - **Clips**: 4 s of the speaker, 0.25 s into a stretch of at least 4.5 s
   that no other speaker's stretch overlaps; at most eight, spread evenly
-  over the recording (`pk_voice_clips`). A speaker with fewer than two is
-  never named.
+  over the recording (`pk_voice_clips`).
 - **A speaker with little speech**, fewer than three such clips, is heard
   in more of what they said (`pk_voice_pieces`): 4 s windows back to back
   through each clean piece of their speech of 4.5 s or more, and then the
@@ -36,7 +35,8 @@ say who it is.
   else (`PK_VOICE_CUTOFF`, `PK_VOICE_MARGIN`). A person's other profiles
   are not runners-up.
 - **A name**: the person at least two clips and more than half of them
-  voted for (`pk_voice_name`).
+  voted for (`pk_voice_name`). A speaker with one clip is the person it
+  votes for at a cutoff of 0.55 (`PK_VOICE_ALONE`); with none, no one.
 
 The clip length, the margin and the votes come from the research that
 chose the model (two speakers' embeddings, two models, four lengths). The
@@ -333,25 +333,44 @@ people's own saved speakers left out):
 
 | the rule's clips | speakers | two clips or more now | one | none | named before | named now |
 | ---------------- | -------- | --------------------- | --- | ---- | ------------ | --------- |
-| none             | 61       | 14                    | 16  | 31   | 0            | 0         |
+| none             | 61       | 14                    | 16  | 31   | 0            | 4         |
 | one              | 77       | 67                    | 10  | 0    | 0            | 7         |
 | two              | 62       | 62                    | 0   | 0    | 18           | 18        |
 
-22 of them are known to be a saved person (the label, or Peter's ear):
-15 were named, all right, and 19 are, all right; the 18 named before keep
-their names. The seven new names are four of a host's (about a minute of
-speech each: one clip by the rule, eight now), two ads named as
-the hosts of the show they are in, which no one has listened to, and a
-soundbite named as the president it is by its words. The three known and
-not named: a soundbite with one pooled clip (0.56 with its person), a
-host with no clean piece, and a speaker labelled a host whose four clips
-are at 0.10 and under with him.
+"Named now" is with one clip's vote, below; the windows and pooled clips
+alone are the seven of the middle row. 22 of the 200 are known to be a
+saved person (the label, or Peter's ear): 15 were named, all right, and
+20 are, all right; the 18 named before keep their names. The seven new
+names from two clips or more are four of a host's (about a minute of
+speech each: one clip by the rule, eight now), two ads named as the hosts
+of the show they are in, which no one has listened to, and a soundbite
+named as the president it is by its words. The two known and not named:
+a host with no clean piece, and a speaker labelled a host whose four
+clips are at 0.10 and under with him.
 
-**Left as it was:** a speaker with one clip is not named. At 0.55 one
-clip would name four of the test's 26: three soundbites that read as the
-people named, and one of two voices under one number; none has been
-listened to. And 31 speakers still have no clip: under 1.5 s clean at a
-time, or under 4 s of it in all.
+**One clip** is all a speaker of a few seconds has: in the recording this
+began with, the two soundbites are 6 s and 7 s of speech, a clip each.
+Each of the 1,541 clips of the 214 known speakers, taken alone:
+
+| cutoff | names its person | names someone else | named with its person not saved |
+| ------ | ---------------- | ------------------ | ------------------------------- |
+| 0.46   | 1,474 (95.7%)    | 1                  | 15                              |
+| 0.50   | 1,412 (91.6%)    | 1                  | 4                               |
+| 0.55   | 1,263 (82.0%)    | 1                  | 1                               |
+| 0.60   | 1,049 (68.1%)    | 1                  | 1                               |
+
+The one left from 0.55 on, in both columns, is the clip of the host's
+stretch that is the stand-in host's voice, named as her. A margin of 0.10
+or 0.15 in place of 0.05 changes nothing at 0.55 but 16 right names lost
+at 0.15. So one clip names at 0.55 (`PK_VOICE_ALONE`), with the margin
+every vote has. Of the test's 26 speakers with one clip, four are named:
+soundbites at 0.60, 0.57 and 0.56 with the people named (the next
+person's 0.41 and 0.38), each theirs by its words or its label, and a
+montage of a show's stand-in hosts at 0.59 with one of them (next 0.30).
+A fifth soundbite, the first one's speaker by its words, is at 0.54 and
+not named; the rest are at 0.44 and under. None of these has been
+listened to. 31 speakers still have no clip: under 1.5 s clean at a time,
+or under 4 s of it in all.
 
 `pk_voice_pieces` gives the same pieces as the Python that made this
 table, sample for sample, on all 575 speakers of the 106 episodes' turns

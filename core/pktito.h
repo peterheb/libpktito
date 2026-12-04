@@ -957,10 +957,13 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * for the person of the nearest profile when its cosine is over
  * PK_VOICE_CUTOFF and PK_VOICE_MARGIN over the nearest profile of anyone
  * else; the speaker is the person at least two clips and more than half of
- * them voted for. Embeddings are one model's (pk_embed_run): the cutoff is
- * ReDimNet2 B2's. */
+ * them voted for. A speaker with one clip, all a soundbite of a few
+ * seconds has, is the person that clip votes for at the higher cutoff
+ * PK_VOICE_ALONE, and with none is no one. Embeddings are one model's
+ * (pk_embed_run): the cutoffs are ReDimNet2 B2's. */
 #define PK_VOICE_CUTOFF 0.46
 #define PK_VOICE_MARGIN 0.05
+#define PK_VOICE_ALONE  0.55
 /* A piece of a clip: n samples from start, at 16 kHz, of clip `clip`. */
 typedef struct {
     int64_t start;

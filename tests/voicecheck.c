@@ -144,9 +144,16 @@ static void name(void) {
     for (int i = 0; i < 3; i++)
         at(x + i * DIM, PK_VOICE_CUTOFF - 0.001, 1);
     CHECK(pk_voice_name(x, 3, people, own, 2, DIM) == -1, "under the cutoff names no one");
-    /* one clip is not enough, however near */
-    at(x, 0.9, 1);
-    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip names no one");
+    /* one clip alone names at the higher cutoff, and not under it; and no
+     * clip names no one */
+    at(x, PK_VOICE_ALONE + 0.001, 1);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == 0, "one clip over the cutoff for one: person 0");
+    at(x, PK_VOICE_ALONE - 0.001, 1);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip under the cutoff for one names no one");
+    CHECK(pk_voice_name(x, 0, people, own, 2, DIM) == -1, "no clip names no one");
+    /* and needs the margin as any vote does: 0.6 with person 0, 0.58 with person 1 */
+    near(x, 0.6, 0, 0.58);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip between two people names no one");
     /* two of four is not more than half */
     at(x, 0.6, 1), at(x + DIM, 0.6, 1), at(x + 2 * DIM, 0.1, 1), at(x + 3 * DIM, 0.1, 1);
     CHECK(pk_voice_name(x, 4, people, own, 2, DIM) == -1, "two votes of four names no one");
