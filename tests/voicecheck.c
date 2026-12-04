@@ -1,4 +1,4 @@
-/* voicecheck: pk_voice_clips, pk_voice_first, pk_voice_profile and pk_voice_name
+/* voicecheck: pk_voice_clips, pk_voice_pieces, pk_voice_first, pk_voice_profile and pk_voice_name
  * (core/voices.c) on stretches and embeddings made up to sit on each side
  * of the rule's edges, with a profile a person and with several. No model,
  * no audio.
@@ -58,6 +58,68 @@ static void clips(void) {
     for (size_t i = 0; i < n; i++)
         CHECK(st[i] == (int64_t)want[i] * 10 * SR + SR / 4, "clip %zu at %lld, want stretch %d", i,
               (long long)st[i], want[i]);
+}
+
+/* A speaker with little speech: windows through a long piece, short
+ * pieces pooled, and the rule's own clips where there are three. */
+static void pieces(void) {
+    pk_voice_piece out[PK_VOICE_PIECES * 8];
+    size_t         np, n;
+
+    /* three clean stretches: the rule's clips, a piece each */
+    pk_spk_seg three[] = {{0, 13 * SR, 0}, {20 * SR, 25 * SR, 0}, {30 * SR, 35 * SR, 0}, {40 * SR, 41 * SR, 1}};
+    n = pk_voice_pieces(three, 4, 0, 8, out, &np);
+    CHECK(n == 3 && np == 3, "three stretches: %zu clips of %zu pieces, want 3 of 3", n, np);
+    CHECK(out[0].start == SR / 4 && out[1].start == 20 * SR + SR / 4 && out[2].n == 4 * SR && out[2].clip == 2,
+          "three stretches: not the rule's clips");
+
+    /* one stretch of 13 s: one clip by the rule, three windows here (the
+     * fourth would end 0.25 s past where a window may) */
+    n = pk_voice_pieces(three, 1, 0, 8, out, &np);
+    CHECK(n == 3 && np == 3, "13 s: %zu clips, want 3", n);
+    for (size_t i = 0; i < np; i++)
+        CHECK(out[i].start == (int64_t)i * 4 * SR + SR / 4 && out[i].n == 4 * SR && out[i].clip == (int32_t)i,
+              "13 s: window %zu at %lld", i, (long long)out[i].start);
+
+    /* 60 s is 14 windows; 8 taken, the (i 14 / 8)th */
+    pk_spk_seg long1[] = {{0, 60 * SR, 0}};
+    n = pk_voice_pieces(long1, 1, 0, 8, out, &np);
+    static const int want[8] = {0, 1, 3, 5, 7, 8, 10, 12};
+    CHECK(n == 8 && np == 8, "60 s: %zu clips, want 8", n);
+    for (size_t i = 0; i < np; i++)
+        CHECK(out[i].start == (int64_t)want[i] * 4 * SR + SR / 4, "60 s: clip %zu at %lld, want window %d", i,
+              (long long)out[i].start, want[i]);
+
+    /* another speaker over the middle of a stretch: the rule has no clip
+     * (its 4 s is overlapped), the piece after the other has one window,
+     * and the 2 s before it is pooled with two short answers: 1.5 s of
+     * each, 4 s of the 4.5 s, the rest let go */
+    pk_spk_seg cut[] = {
+        {0, 9 * SR, 0},        {2 * SR, 3 * SR, 1},          /* pieces 0-2 s and 3-9 s */
+        {20 * SR, 22 * SR, 0}, {30 * SR, 32 * SR, 0},        /* 2 s each */
+        {40 * SR, 41 * SR + SR / 4, 0},                      /* 1.25 s: not pooled */
+    };
+    int64_t st[8];
+    CHECK(pk_voice_clips(cut, 5, 0, 8, st) == 0, "cut: the rule has a clip");
+    n = pk_voice_pieces(cut, 5, 0, 8, out, &np);
+    CHECK(n == 2 && np == 4, "cut: %zu clips of %zu pieces, want 2 of 4", n, np);
+    CHECK(out[0].start == 3 * SR + SR / 4 && out[0].n == 4 * SR && out[0].clip == 0, "cut: the window at %lld",
+          (long long)out[0].start);
+    static const struct {
+        int64_t start;
+        int32_t n;
+    } pooled[3] = {{SR / 4, 3 * SR / 2}, {20 * SR + SR / 4, 3 * SR / 2}, {30 * SR + SR / 4, SR}};
+    for (int i = 0; i < 3; i++)
+        CHECK(out[1 + i].start == pooled[i].start && out[1 + i].n == pooled[i].n && out[1 + i].clip == 1,
+              "cut: pooled piece %d is %lld + %d", i, (long long)out[1 + i].start, out[1 + i].n);
+
+    /* 1.5 s is pooled and a sample less is not; under 4 s in all is no clip */
+    pk_spk_seg shorts[] = {{0, 3 * SR / 2, 0}, {10 * SR, 10 * SR + 3 * SR / 2 - 1, 0}, {20 * SR, 22 * SR, 0}};
+    n = pk_voice_pieces(shorts, 3, 0, 8, out, &np);
+    CHECK(n == 0 && np == 0, "shorts: %zu clips of %zu pieces, want none", n, np);
+    /* and no speech is no clip */
+    n = pk_voice_pieces(shorts, 3, 5, 8, out, &np);
+    CHECK(n == 0 && np == 0, "no speech: %zu clips", n);
 }
 
 /* A unit vector with cosines c0, c1 and c3 to axes 0, 1 and 3, the rest of
@@ -215,6 +277,7 @@ static void profile(void) {
 
 int main(void) {
     clips();
+    pieces();
     name();
     several();
     first();

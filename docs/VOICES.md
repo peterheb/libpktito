@@ -15,6 +15,11 @@ say who it is.
   that no other speaker's stretch overlaps; at most eight, spread evenly
   over the recording (`pk_voice_clips`). A speaker with fewer than two is
   never named.
+- **A speaker with little speech**, fewer than three such clips, is heard
+  in more of what they said (`pk_voice_pieces`): 4 s windows back to back
+  through each clean piece of their speech of 4.5 s or more, and then the
+  clean pieces of 1.5 s to 4.5 s put end to end and cut into 4 s. Eight
+  at most, as before, and the same votes.
 - **A profile**: one clip of a speaker: the first that is their voice,
   over the cutoff with at least half of their other clips, and the first
   of all where none is (`pk_voice_first`). (`pk_voice_profile` sums
@@ -272,3 +277,83 @@ not to a number.
 
 Not measured: a time between these three, an early name with several
 voices a person, and anything that is not these two shows.
+
+## Speakers with little speech (2026-12-04)
+
+A soundbite, an ad, a caller: the rule takes one clip from a stretch
+however long it is, and none from a stretch under 4.5 s, so a speaker of
+one long stretch has one clip and a speaker of short answers none, and
+neither is named or, with none, saved. In the app a soundbite of a
+president, named by hand, was "Speaker 4" again in the next recording he
+was in. Of the test's 575 speakers 82 have one clip (22 s of clean
+speech at the median) and 61 none (5.5 s).
+
+**What a short speaker could be heard in**, tried on the 214 speakers
+known to be a saved person in another episode, each cut down to the
+clips named (the rule as it is, against the 65 people; "stranger" is the
+same speaker with their person not saved, where any name is wrong):
+
+| heard only in                              | speakers | named right | named wrong | stranger named |
+| ------------------------------------------ | -------- | ----------- | ----------- | -------------- |
+| two of the rule's clips (two stretches)    | 214      | 195 (91.1%) | 0           | 1              |
+| three of the rule's clips                  | 199      | 197 (99.0%) | 0           | 1              |
+| two windows back to back in one stretch    | 211      | 198 (93.8%) | 1           | 1              |
+| three windows back to back                 | 149      | 148 (99.3%) | 0           | 0              |
+| two pooled clips (short pieces end to end) | 170      | 151 (88.8%) | 0           | 0              |
+| three pooled clips                         | 164      | 158 (96.3%) | 0           | 0              |
+| two 2 s clips                              | 214      | 167 (78.0%) | 1           | 1              |
+| four 2 s clips                             | 204      | 176 (86.3%) | 1           | 1              |
+| one clip, cutoff 0.46                      | 214      | 205 (95.8%) | 1           | 6              |
+| one clip, cutoff 0.55                      | 214      | 184 (86.0%) | 1           | 1              |
+| one clip, cutoff 0.65                      | 214      | 129 (60.3%) | 1           | 1              |
+
+Windows in one stretch and pooled pieces name as two clips of two
+stretches do; 2 s clips name fewer; one clip alone names six strangers at
+the rule's cutoff, and 86% of its people at 0.55, where the one stranger
+left is the stretch that follows. The wrong name in the windows' row, and
+in the one-clip rows, is a
+host's stretch that is another person's voice (the diarizer's column
+opens on a stand-in host: cosine 0.67 with her, 0.30 with the host): the
+whole of a short speaker is one voice, and a long speaker's other clips
+outvote such a stretch. The stranger named from two of the rule's clips
+is a guest at 0.48 and 0.49 from another guest.
+
+**The rule taken** (`pk_voice_pieces`): a speaker with fewer than three of
+the rule's clips is heard instead in windows, 4 s back to back from
+0.25 s into each clean piece of 4.5 s or more (a stretch of theirs less
+every other speaker's stretches), spread evenly when there are more than
+eight; and, while there is room, in pooled clips, the clean pieces of
+1.5 s to 4.5 s with 0.25 s off each end, end to end in order, each 4 s a
+clip and what is left over dropped. Three or more of the rule's clips are
+kept as they are, so every speaker the two tests above name is heard as
+before.
+
+On the test's 200 speakers with fewer than three of the rule's clips (the
+people's own saved speakers left out):
+
+| the rule's clips | speakers | two clips or more now | one | none | named before | named now |
+| ---------------- | -------- | --------------------- | --- | ---- | ------------ | --------- |
+| none             | 61       | 14                    | 16  | 31   | 0            | 0         |
+| one              | 77       | 67                    | 10  | 0    | 0            | 7         |
+| two              | 62       | 62                    | 0   | 0    | 18           | 18        |
+
+22 of them are known to be a saved person (the label, or Peter's ear):
+15 were named, all right, and 19 are, all right; the 18 named before keep
+their names. The seven new names are four of a host's (about a minute of
+speech each: one clip by the rule, eight now), two ads named as
+the hosts of the show they are in, which no one has listened to, and a
+soundbite named as the president it is by its words. The three known and
+not named: a soundbite with one pooled clip (0.56 with its person), a
+host with no clean piece, and a speaker labelled a host whose four clips
+are at 0.10 and under with him.
+
+**Left as it was:** a speaker with one clip is not named. At 0.55 one
+clip would name four of the test's 26: three soundbites that read as the
+people named, and one of two voices under one number; none has been
+listened to. And 31 speakers still have no clip: under 1.5 s clean at a
+time, or under 4 s of it in all.
+
+`pk_voice_pieces` gives the same pieces as the Python that made this
+table, sample for sample, on all 575 speakers of the 106 episodes' turns
+(208 of them with fewer than three clips; 126 pooled clips, four pieces
+in a clip at most).

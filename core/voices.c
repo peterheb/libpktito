@@ -23,7 +23,17 @@
  * the 27 he heard as the same person 0.49-0.76. The cutoff is the middle
  * of that gap; with it, 185 of the 187 returning speakers were named, and
  * none wrongly. Several profiles a person are from the same test gone
- * through as the app is used (docs/VOICES.md, 2026-12-04). */
+ * through as the app is used (docs/VOICES.md, 2026-12-04).
+ *
+ * A speaker with little speech has few such clips or none: one stretch,
+ * however long, is one clip, and a stretch under 4.5 s is none. One with
+ * fewer than three is heard in more of what they said (pk_voice_pieces):
+ * 4 s windows back to back through each clean piece of their speech, and
+ * the shorter pieces put end to end. Of the same test's 200 speakers with
+ * fewer than three clips, 62 had two and 143 have two or more with these;
+ * of the 22 known to be a saved person 15 were named and now 19, none
+ * wrongly either way, and all 18 the rule had named kept their names
+ * (docs/VOICES.md, "Speakers with little speech"). */
 #include "pktito.h"
 
 #include <math.h>
@@ -33,8 +43,14 @@
 #define CLIP   (4 * 16000)
 #define INTO   (16000 / 4)
 #define LEAST  (CLIP + 2 * INTO)
+/* The clips under which a speaker is heard in windows and pooled pieces,
+ * and the shortest clean piece pooled: 1.5 s, 1 s of it used. */
+#define FEW    3
+#define POOL   (3 * 16000 / 2)
 
-size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts) {
+/* The rule's clips, as starts or, where starts is NULL, as pieces. */
+static size_t rule_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts,
+                         pk_voice_piece *out) {
     /* The candidates first, in order; then, if there are more than max,
      * max of them spread evenly over the recording. Two passes keep this
      * from needing memory of its own. */
@@ -51,19 +67,98 @@ size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max
                     clean = 0;
             if (!clean)
                 continue;
-            if (pass == 0) {
-                c++;
-            } else if (c <= max) {
-                starts[taken++] = a;
-            } else if (taken < max && k == taken * c / max) {
-                starts[taken++] = a;
+            if (pass == 1 && (c <= max || (taken < max && k == taken * c / max))) {
+                if (starts)
+                    starts[taken] = a;
+                else
+                    out[taken] = (pk_voice_piece){a, CLIP, (int32_t)taken};
+                taken++;
             }
+            c += pass == 0;
             k++;
         }
         if (pass == 1)
             return taken;
     }
     return 0;
+}
+
+size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts) {
+    return rule_clips(s, n, speaker, max, starts, NULL);
+}
+
+/* The speaker's next clean piece, a stretch of theirs less every other
+ * speaker's stretches, in order: [*a, *b), from the place (*i, *at) keeps
+ * (stretch *i, read from *at; start with *i = 0 and *at = -1). 0 when
+ * there are no more. No memory: each piece looks through the stretches
+ * for the next of anyone else's over what is left of this one. */
+static int next_piece(const pk_spk_seg *s, size_t n, int32_t speaker, size_t *i, int64_t *at, int64_t *a,
+                      int64_t *b) {
+    for (; *i < n; ++*i, *at = -1) {
+        if (s[*i].speaker != speaker)
+            continue;
+        if (*at < 0)
+            *at = s[*i].start;
+        while (*at < s[*i].end) {
+            int64_t c = -1, d = 0;
+            for (size_t j = 0; j < n; j++)
+                if (s[j].speaker != speaker && s[j].start < s[*i].end && s[j].end > *at &&
+                    (c < 0 || s[j].start < c))
+                    c = s[j].start, d = s[j].end;
+            *a = *at;
+            if (c < 0) {
+                *b = s[*i].end;
+                ++*i, *at = -1;
+                return 1;
+            }
+            *at = d > *at ? d : *at;
+            if (c > *a) {
+                *b = c;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+size_t pk_voice_pieces(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, pk_voice_piece *out,
+                       size_t *pieces) {
+    size_t  clips = 0, np = 0, i;
+    int64_t at, a, b, few[FEW];
+    /* The rule's clips where there are FEW or more: every speaker the
+     * rule was measured on but those it rarely named. */
+    if (rule_clips(s, n, speaker, FEW, few, NULL) >= FEW)
+        return *pieces = rule_clips(s, n, speaker, max, NULL, out);
+    /* Windows: how many there are, then max of them, spread as the
+     * rule's clips are. */
+    size_t c = 0, k = 0;
+    for (i = 0, at = -1; next_piece(s, n, speaker, &i, &at, &a, &b);)
+        if (b - a >= LEAST)
+            c += (size_t)((b - a - 2 * INTO) / CLIP);
+    for (i = 0, at = -1; next_piece(s, n, speaker, &i, &at, &a, &b);) {
+        if (b - a < LEAST)
+            continue;
+        for (int64_t w = a + INTO; w + CLIP <= b - INTO; w += CLIP, k++)
+            if (c <= max || (clips < max && k == clips * c / max))
+                out[np++] = (pk_voice_piece){w, CLIP, (int32_t)clips}, clips++;
+    }
+    /* Pooled: the short pieces end to end, a clip each 4 s of them; the
+     * pieces of a clip not filled are let go. */
+    size_t  whole = np;
+    int64_t have = 0;
+    for (i = 0, at = -1; clips < max && next_piece(s, n, speaker, &i, &at, &a, &b);) {
+        if (b - a < POOL || b - a >= LEAST)
+            continue;
+        for (int64_t p = a + INTO, q = b - INTO; p < q && clips < max;) {
+            int64_t take = q - p < CLIP - have ? q - p : CLIP - have;
+            out[np++] = (pk_voice_piece){p, (int32_t)take, (int32_t)clips};
+            have += take, p += take;
+            if (have == CLIP)
+                clips++, whole = np, have = 0;
+        }
+    }
+    *pieces = whole;
+    return clips;
 }
 
 void pk_voice_profile(const float *clips, size_t n, int dim, float *out) {

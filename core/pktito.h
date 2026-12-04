@@ -921,6 +921,21 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * spread evenly over the recording when there are more. starts has room
  * for max; returns how many. 8 is what the rule was measured with.
  *
+ * pk_voice_pieces: the speaker's clips as the pieces of the recording
+ * each is made of, for a caller who would hear a speaker with little
+ * speech too: put a clip's pieces end to end, in order, and it is 4 s.
+ * A speaker pk_voice_clips finds three clips or more of has those, one
+ * piece each. One with fewer has instead 4 s windows back to back through
+ * every clean piece of their speech of 4.5 s or more (a stretch less the
+ * other speakers' stretches; from 0.25 s in, ending 0.25 s before its end
+ * or sooner), spread evenly when there are more than max, and after them,
+ * while there is room, the clean pieces of 1.5 s to 4.5 s, 0.25 s off
+ * each end, put end to end and cut into 4 s. So a soundbite of one long
+ * stretch is several clips, and a speaker of short answers may be one or
+ * two (docs/VOICES.md, "Speakers with little speech"). out has room for
+ * PK_VOICE_PIECES * max pieces; *pieces is how many it was given, clip
+ * by clip, and the clips are returned.
+ *
  * pk_voice_first: which of a speaker's clips[n][dim] to save them by, as
  * a person's first profile or one more voice: the first whose cosine is
  * over PK_VOICE_CUTOFF with at least half of the others, or 0 if none is
@@ -946,7 +961,17 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * ReDimNet2 B2's. */
 #define PK_VOICE_CUTOFF 0.46
 #define PK_VOICE_MARGIN 0.05
+/* A piece of a clip: n samples from start, at 16 kHz, of clip `clip`. */
+typedef struct {
+    int64_t start;
+    int32_t n, clip;
+} pk_voice_piece;
+/* The most pieces a clip has: a pooled piece is 1 s at least, so 4 s is
+ * three whole ones and a part at each end. */
+#define PK_VOICE_PIECES 5
 size_t  pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts);
+size_t  pk_voice_pieces(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, pk_voice_piece *out,
+                        size_t *pieces);
 size_t  pk_voice_first(const float *clips, size_t n, int dim);
 void    pk_voice_profile(const float *clips, size_t n, int dim, float *out);
 int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const int32_t *person,
