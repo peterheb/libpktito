@@ -15,17 +15,25 @@ say who it is.
   that no other speaker's stretch overlaps; at most eight, spread evenly
   over the recording (`pk_voice_clips`). A speaker with fewer than two is
   never named.
-- **A vote**: each clip votes for the saved person whose profile it is
-  nearest, when its cosine is over 0.46 and 0.05 over the next person's
-  (`PK_VOICE_CUTOFF`, `PK_VOICE_MARGIN`).
+- **A profile**: one clip of a speaker, the first they had.
+  (`pk_voice_profile` sums several clips' embeddings and makes the sum
+  length 1; the rule is measured with one clip.)
+- **A person**: one profile, the speaker they were saved as, or several,
+  their voices: one more each time the user says a speaker the rule did
+  not name is them, up to the five the rule was measured with. A name the
+  rule gave adds none, so a wrong name cannot change who a person is. Keeping people and their
+  profiles is the caller's; the rule is told whose each profile is.
+- **A vote**: each clip votes for the person whose profile it is nearest,
+  when its cosine is over 0.46 and 0.05 over the nearest profile of anyone
+  else (`PK_VOICE_CUTOFF`, `PK_VOICE_MARGIN`). A person's other profiles
+  are not runners-up.
 - **A name**: the person at least two clips and more than half of them
   voted for (`pk_voice_name`).
-- **A profile**: one clip of the person, the first they had; several
-  clips' embeddings summed and made length 1 (`pk_voice_profile`).
 
 The clip length, the margin and the votes come from the research that
 chose the model (two speakers' embeddings, two models, four lengths). The
-cutoff comes from the test below.
+cutoff comes from the first test below, and several profiles a person
+from the second.
 
 ## The test (2026-11-25)
 
@@ -73,3 +81,122 @@ Not measured: recordings that are not podcasts, a room or microphone
 change for the same person beyond the shows' own, children's voices,
 languages other than English, and a person saved from a clip of someone
 else (the app's ask decides that, not this).
+
+## The test with several voices (2026-12-04)
+
+A person is not always heard as their one saved clip has them: another
+room, another microphone, an ad they read. In the app, a host reading an ad
+was not named as the host. So a person may have several profiles, and the
+question is what names that adds, and what wrong ones.
+
+The same episodes, labels and verdicts as the first test: 104 episodes
+(the two uploaded twice left out), 504 speakers with clips, the 65 people.
+187 speakers are a saved person in another episode by their label, and 27
+more by Peter's ear (17 ads a host read, 10 others); 4 he heard as someone
+else and 2 he was unsure of; 93 are ads, clips and guests no one has
+listened to, and 39 are two voices under one number.
+
+**The rule.** With the margin against the next profile, whoever's, a
+person's second voice is their first's runner-up and takes their names
+away: with every person given a voice from each of the first five episodes
+they are known in, 0 of 166 returning speakers were named. With the margin
+against the nearest profile of anyone else, 166 of 166. With one profile a
+person the two are one rule: core/voices.c gives the names it gave before
+on all 504 speakers, and with several the names of the test's Python
+(100 profiles, and 269; a local check, like the first test's).
+
+**As the app is used.** The episodes are gone through in an order. Each
+person is saved from one clip of the first episode they speak in. A
+speaker known to be a saved person whom the rule does not name is named by
+the user, and that adds a voice to the person, the speaker's first clip;
+the episodes after are named against every voice.
+
+In the test's own order, by date, one voice names 185 of the 187 and all
+27, and several voices change nothing. The two not named each add a voice
+(a host in one episode, whose clips score 0.41 to 0.57, four votes of
+eight; a guest whose second appearance scores -0.07 to 0.20 with the clip
+she was saved from, two labels the test took as one person), and no later
+speaker's name changes, with two, three or five voices allowed: 185, 27,
+and none of the 4 heard as someone else.
+
+That order saved the hosts from clips that serve them well. Over 30 random
+orders of the episodes, each person saved from whichever episode comes
+first, summed:
+
+| Voices a person, at most | Returning speakers named, of 5,597 | Ad reads named, of 505 | Named as someone else | Times the user named someone |
+| ------------------------ | ---------------------------------- | ---------------------- | --------------------- | ---------------------------- |
+| 1                        | 5,178 (92.5%)                      | 374 (74%)              | 20                    | 550                          |
+| 2                        | 5,459 (97.5%)                      | 453 (90%)              | 1                     | 190                          |
+| 3                        | 5,483 (98.0%)                      | 470 (93%)              | 1                     | 149                          |
+| 5                        | 5,490 (98.1%)                      | 471 (93%)              | 1                     | 141                          |
+| 5, the rule as it was    | 4,086 (73.0%)                      | 280 (55%)              | 1                     | 1,736                        |
+
+The 10 others heard as a saved person were named in every order by every
+row, and none of the 4 heard as someone else in any. No speaker one voice
+named right went unnamed with two, three or five. An order has 213 such
+speakers on average; the worst named 125 of its own with one voice, and
+with five the worst named 204.
+
+The ad reads are what one voice loses first, and what several bring back:
+97 more of them named with five voices, 42 by a voice that was itself an
+ad read and 50 by a voice from an episode's own track. Of the 135 voices
+added, 72 were a host's track of an episode, 33 an ad a host read, and 30
+the second label of the guest above.
+
+**Named as someone else.** All 20 with one voice are a host named as one
+guest, whose saved clip is the host's voice: the diarizer's track of the
+guest opens on the host's line introducing him (0.55 with the host's own
+profile, 0.04 to 0.11 with the rest of the guest's track). A host saved
+from a clip that serves them badly is then nearer his. Several voices
+leave 1 of the 20, an ad read at 0.43 to 0.49 with that clip. It is the
+case the first test left unmeasured, a person saved from a clip of someone
+else, and the cutoff does not answer it: 0.50 leaves that one unnamed, and
+with it 45 speakers that one voice named right at 0.46.
+
+**How many.** In 1,950 saved people over the 30 orders, 83 gained a voice:
+50 ended with two, 20 with three, 7 with four, 6 with five. Five was
+reached in 2 orders, by 6 of the user's 141 acts. Turning those away named
+5,490 returning speakers and replacing the oldest added voice 5,492: the
+test does not tell the two apart. Two voices lose 31 returning speakers
+and 18 ad reads that five name.
+
+**Which clip.** A voice is the speaker's first clip, as a person's first
+profile is. The sum of the speaker's clips as the voice named more (5,517
+and 487, in 98 acts) and no one else wrongly here, but a sum is nearer to
+strangers too: with each person's one profile the sum of their saved
+track's clips, the ad voice Peter heard as someone else is named as a
+guest at 0.46, 0.50 and 0.55, and with the clip nearest the track's other
+clips, at 0.46. With the first clip it is not named at any. One profile
+alone, tried on every speaker known to be someone else (64,215 trials, no
+other profile to be the margin against): the first clip names 15 (7 by
+two tracks whose first clip is another speaker's, 0.04 to 0.25 with the
+rest of its own track; 7 a host as a guest whose clip is near his; 1 a
+guest as another), and the sum 7, six of them one guest as another.
+
+**The cutoff and the margin stay.** At 0.50, five voices name 5,473
+returning speakers and 464 ad reads, and with a margin of 0.10 they name
+5,436 and 463. Neither removes a name known to be wrong but the 1 above.
+
+**The most profiles.** With no user, and every person given a voice from
+each of the first five episodes they are known in (100 profiles), from
+sixteen, or from every one (269, a host's 82): none of the 4 heard as
+someone else is named, and the nearest of them stays at one vote of three
+(0.59 with the first profile of the guest it was compared with). Only 18
+of the 65 people are known in a second episode, 15 of them in four more
+at most, so what many voices of a guest would name is measured on few
+people.
+
+**Not listened to.** Names several voices give that no one has heard,
+counted neither way: two unnamed guests of two episodes, each named by
+the second voice of the guest above (0.48 to 0.62, eight votes of eight);
+a news clip named as a politician by a second clip of him (0.47 and 0.55,
+its only two clips); and one or two tracks of two voices under one number,
+named as a returning guest or a host. One voice gives the same names in
+the orders where that clip is the one the person was saved from.
+
+Not measured: an ad read that no saved clip of the host names (in this
+test a host saved from a good clip has every ad read named, so the app's
+case is only as near as a badly saved host); a voice added by mistake,
+which names that speaker's later appearances as the person, as it was
+told; a speaker with one clip as a voice; and what the first test left
+out.

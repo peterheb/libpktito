@@ -921,20 +921,27 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * spread evenly over the recording when there are more. starts has room
  * for max; returns how many. 8 is what the rule was measured with.
  *
- * pk_voice_profile: a saved person's embedding from n of their clips'
- * embeddings, clips[n][dim]: their sum made length 1. One clip saved
- * names people as well as three did (core/voices.c's test).
+ * pk_voice_profile: a profile from n clips' embeddings, clips[n][dim]:
+ * their sum made length 1. The rule is measured with one clip a profile,
+ * the first the speaker had: a sum draws strangers nearer too, and named a
+ * speaker heard as someone else at cutoffs up to 0.55 (docs/VOICES.md).
  *
- * pk_voice_name: the index in people[n_people][dim] of the person whose
- * profile a speaker with clips[n][dim] is, or -1 for no one. Each clip
- * votes for the nearest profile when its cosine is over PK_VOICE_CUTOFF
- * and PK_VOICE_MARGIN over the next; the speaker is the person at least
- * two clips and more than half of them voted for. Embeddings are one
- * model's (pk_embed_run): the cutoff is ReDimNet2 B2's. */
+ * pk_voice_name: the saved person a speaker with clips[n][dim] is, or -1
+ * for no one. profiles[n_profiles][dim] are the saved people's and
+ * person[n_profiles] says whose each is, a number of the caller's, 0 or
+ * more: a person has one profile, or several where the caller has said a
+ * speaker the rule did not name is them (another room, an ad they read;
+ * five a person at most is what it was measured with). Each clip votes
+ * for the person of the nearest profile when its cosine is over
+ * PK_VOICE_CUTOFF and PK_VOICE_MARGIN over the nearest profile of anyone
+ * else; the speaker is the person at least two clips and more than half of
+ * them voted for. Embeddings are one model's (pk_embed_run): the cutoff is
+ * ReDimNet2 B2's. */
 #define PK_VOICE_CUTOFF 0.46
 #define PK_VOICE_MARGIN 0.05
-size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts);
-void   pk_voice_profile(const float *clips, size_t n, int dim, float *out);
-int    pk_voice_name(const float *clips, size_t n, const float *people, size_t n_people, int dim);
+size_t  pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts);
+void    pk_voice_profile(const float *clips, size_t n, int dim, float *out);
+int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const int32_t *person,
+                      size_t n_profiles, int dim);
 
 #endif /* PKTITO_H */
