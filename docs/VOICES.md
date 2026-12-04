@@ -15,9 +15,11 @@ say who it is.
   that no other speaker's stretch overlaps; at most eight, spread evenly
   over the recording (`pk_voice_clips`). A speaker with fewer than two is
   never named.
-- **A profile**: one clip of a speaker, the first they had.
-  (`pk_voice_profile` sums several clips' embeddings and makes the sum
-  length 1; the rule is measured with one clip.)
+- **A profile**: one clip of a speaker: the first that is their voice,
+  over the cutoff with at least half of their other clips, and the first
+  of all where none is (`pk_voice_first`). (`pk_voice_profile` sums
+  several clips' embeddings and makes the sum length 1; the rule is
+  measured with one clip.)
 - **A person**: one profile, the speaker they were saved as, or several,
   their voices: one more each time the user says a speaker the rule did
   not name is them, up to the five the rule was measured with. A name the
@@ -172,6 +174,29 @@ other profile to be the margin against): the first clip names 15 (7 by
 two tracks whose first clip is another speaker's, 0.04 to 0.25 with the
 rest of its own track; 7 a host as a guest whose clip is near his; 1 a
 guest as another), and the sum 7, six of them one guest as another.
+
+**The first clip that is theirs.** The 20 wrong names came of one saved
+clip, and a first clip is not always the speaker's: of 274 tracks of known
+people with two clips or more, the first clip is over the cutoff with at
+least half of the track's other clips in 266, the second is the first that
+is in 7, and none is in 1. Saving a person, and adding a voice, by the
+first clip that is (`pk_voice_first`) changes one of the 65 profiles in
+the test's own order, the guest's above, and none of its names at 0.46,
+nor its counts at 0.50 and 0.55. Over the 30 orders:
+
+| Voices a person, at most | The profile              | Returning speakers named, of 5,597 | Ad reads named, of 505 | Named as someone else | Times the user named someone |
+| ------------------------ | ------------------------ | ---------------------------------- | ---------------------- | --------------------- | ---------------------------- |
+| 1                        | the first clip           | 5,178                              | 374                    | 20                    | 550                          |
+| 1                        | the first that is theirs | 5,309                              | 389                    | 0                     | 404                          |
+| 5                        | the first clip           | 5,490                              | 471                    | 1                     | 141                          |
+| 5                        | the first that is theirs | 5,530                              | 473                    | 0                     | 99                           |
+
+Alone on the 64,215 trials it names 8, the 15 less the 7 of the two
+tracks; and with every known track a voice, none of the 4 heard as someone
+else, as the first clip. The worst order named 125 of its known speakers
+with one voice by the first clip and 169 by this, and with five voices
+204 and 207. core/voices.c takes the clip the test's Python does on all
+504 speakers: not the first for 23 of them.
 
 **The cutoff and the margin stay.** At 0.50, five voices name 5,473
 returning speakers and 464 ad reads, and with a margin of 0.10 they name

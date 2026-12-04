@@ -1,4 +1,4 @@
-/* voicecheck: pk_voice_clips, pk_voice_profile and pk_voice_name
+/* voicecheck: pk_voice_clips, pk_voice_first, pk_voice_profile and pk_voice_name
  * (core/voices.c) on stretches and embeddings made up to sit on each side
  * of the rule's edges, with a profile a person and with several. No model,
  * no audio.
@@ -169,6 +169,39 @@ static void several(void) {
     }
 }
 
+/* The clip a speaker is saved by: the first over the cutoff with at least
+ * half of the others. */
+static void first(void) {
+    float x[5 * DIM];
+    /* five clips of one voice: the first */
+    for (int i = 0; i < 5; i++)
+        at(x + i * DIM, 0.9, 1 + i % 3);
+    CHECK(pk_voice_first(x, 5, DIM) == 0, "one voice: its first clip");
+    /* the first is someone else's line, the rest the speaker's: the second */
+    at(x, 0, 3);
+    for (int i = 1; i < 5; i++)
+        at(x + i * DIM, 1, 1);
+    CHECK(pk_voice_first(x, 5, DIM) == 1, "a stray first clip: the second");
+    /* two strays and three of the speaker's: three is over the cutoff with two of four, which is half */
+    at(x + DIM, 0, 2);
+    CHECK(pk_voice_first(x, 5, DIM) == 2, "two strays of five: the third");
+    /* half of the others exactly: clip 0 with clips 1 and 2 of four others */
+    at(x, 1, 1), at(x + DIM, 1, 1), at(x + 2 * DIM, 1, 1), at(x + 3 * DIM, 0, 2), at(x + 4 * DIM, 0, 3);
+    CHECK(pk_voice_first(x, 5, DIM) == 0, "over the cutoff with two of four others");
+    at(x + 2 * DIM, 0, 1);
+    CHECK(pk_voice_first(x, 5, DIM) == 0, "with one of four, no clip has half: the first");
+    /* each side of the cutoff: the first clip with two others alike, just over it and just under */
+    at(x, 1, 1), at(x + DIM, PK_VOICE_CUTOFF + 0.001, 1), at(x + 2 * DIM, PK_VOICE_CUTOFF + 0.001, 1);
+    CHECK(pk_voice_first(x, 3, DIM) == 0, "over the cutoff with the others: the first");
+    at(x + DIM, PK_VOICE_CUTOFF - 0.001, 1), at(x + 2 * DIM, PK_VOICE_CUTOFF - 0.001, 1);
+    CHECK(pk_voice_first(x, 3, DIM) == 1, "under the cutoff with the others: the second");
+    CHECK(pk_voice_first(x, 2, DIM) == 0, "two clips under the cutoff of each other: the first");
+    CHECK(pk_voice_first(x, 1, DIM) == 0 && pk_voice_first(x, 0, DIM) == 0, "one clip, or none: 0");
+    /* three clips: the first far from both, the second near the third */
+    at(x, 0, 3), at(x + DIM, 1, 1), at(x + 2 * DIM, 0.9, 1);
+    CHECK(pk_voice_first(x, 3, DIM) == 1, "three clips, a stray first: the second");
+}
+
 static void profile(void) {
     float c[2 * DIM], p[DIM];
     at(c, 1, 1), at(c + DIM, 0, 1);
@@ -184,6 +217,7 @@ int main(void) {
     clips();
     name();
     several();
+    first();
     profile();
     if (fails)
         return 1;

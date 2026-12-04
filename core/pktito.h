@@ -921,10 +921,17 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * spread evenly over the recording when there are more. starts has room
  * for max; returns how many. 8 is what the rule was measured with.
  *
+ * pk_voice_first: which of a speaker's clips[n][dim] to save them by, as
+ * a person's first profile or one more voice: the first whose cosine is
+ * over PK_VOICE_CUTOFF with at least half of the others, or 0 if none is
+ * or there is one clip. It is clip 0 but where the speaker's stretches
+ * open on someone else's line, and a person saved by such a clip is named
+ * where that someone speaks (docs/VOICES.md, 2026-12-04).
+ *
  * pk_voice_profile: a profile from n clips' embeddings, clips[n][dim]:
  * their sum made length 1. The rule is measured with one clip a profile,
- * the first the speaker had: a sum draws strangers nearer too, and named a
- * speaker heard as someone else at cutoffs up to 0.55 (docs/VOICES.md).
+ * pk_voice_first's: a sum draws strangers nearer too, and named a speaker
+ * heard as someone else at cutoffs up to 0.55 (docs/VOICES.md).
  *
  * pk_voice_name: the saved person a speaker with clips[n][dim] is, or -1
  * for no one. profiles[n_profiles][dim] are the saved people's and
@@ -940,6 +947,7 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
 #define PK_VOICE_CUTOFF 0.46
 #define PK_VOICE_MARGIN 0.05
 size_t  pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts);
+size_t  pk_voice_first(const float *clips, size_t n, int dim);
 void    pk_voice_profile(const float *clips, size_t n, int dim, float *out);
 int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const int32_t *person,
                       size_t n_profiles, int dim);

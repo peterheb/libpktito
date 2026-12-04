@@ -86,6 +86,26 @@ static double cosine(const float *a, const float *b, int dim) {
     return s;
 }
 
+/* The clip to save a speaker by: the first that is their voice, which is
+ * the first unless a stretch the diarizer gave them opens on someone
+ * else's line. Their voice: over the cutoff with at least half of their
+ * other clips, the vote a clip must win to count for a name. Of 274 tracks
+ * of known people in the test it is the first clip in 266, the second in
+ * 7 and none in 1 (the first, then); saved by their first clip whatever it
+ * was, one guest's was the host introducing him, and hosts were named as
+ * that guest 20 times in 30 orders of the episodes, and never with this
+ * (docs/VOICES.md, 2026-12-04, the first clip that is theirs). */
+size_t pk_voice_first(const float *clips, size_t n, int dim) {
+    for (size_t i = 0; i < n; i++) {
+        size_t near = 0;
+        for (size_t j = 0; j < n; j++)
+            near += j != i && cosine(clips + i * (size_t)dim, clips + j * (size_t)dim, dim) > PK_VOICE_CUTOFF;
+        if (near * 2 + 1 >= n)
+            return i;
+    }
+    return 0;
+}
+
 /* Whom clip x votes for: the person of the nearest profile, if it is over
  * the cutoff and the margin ahead of the nearest profile of anyone else
  * (or no one else is saved); -1 for no vote. A person's other profiles are
