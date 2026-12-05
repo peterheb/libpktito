@@ -12,7 +12,9 @@
  * nearer than anyone else's; the speaker takes a name that at least two
  * clips and more than half of them voted for. One loud clip or an even
  * split names no one, and naming no one is always the safe answer: the
- * person is asked.
+ * person is asked. A speaker heard in one clip has one vote, and it
+ * counts only when nearer still (PK_VOICE_ALONE) or well clear of
+ * everyone else (PK_VOICE_NEAR_CLEAR, PK_VOICE_CLEAR).
  *
  * The clip length, the margin and the votes come from the research that
  * chose the model; the cutoff from a test with many saved people
@@ -23,7 +25,17 @@
  * the 27 he heard as the same person 0.49-0.76. The cutoff is the middle
  * of that gap; with it, 185 of the 187 returning speakers were named, and
  * none wrongly. Several profiles a person are from the same test gone
- * through as the app is used (docs/VOICES.md, 2026-12-04). */
+ * through as the app is used (docs/VOICES.md, 2026-12-04).
+ *
+ * A speaker with little speech has few such clips or none: one stretch,
+ * however long, is one clip, and a stretch under 4.5 s is none. One with
+ * fewer than three is heard in more of what they said (pk_voice_pieces):
+ * 4 s windows back to back through each clean piece of their speech, and
+ * the shorter pieces put end to end. Of the same test's 200 speakers with
+ * fewer than three clips, 62 had two and 143 have two or more with these;
+ * of the 22 known to be a saved person 15 were named and now 20, none
+ * wrongly either way, and all 18 the rule had named kept their names
+ * (docs/VOICES.md, "Speakers with little speech"). */
 #include "pktito.h"
 
 #include <math.h>
@@ -33,8 +45,14 @@
 #define CLIP   (4 * 16000)
 #define INTO   (16000 / 4)
 #define LEAST  (CLIP + 2 * INTO)
+/* The clips under which a speaker is heard in windows and pooled pieces,
+ * and the shortest clean piece pooled: 1.5 s, 1 s of it used. */
+#define FEW    3
+#define POOL   (3 * 16000 / 2)
 
-size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts) {
+/* The rule's clips, as starts or, where starts is NULL, as pieces. */
+static size_t rule_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts,
+                         pk_voice_piece *out) {
     /* The candidates first, in order; then, if there are more than max,
      * max of them spread evenly over the recording. Two passes keep this
      * from needing memory of its own. */
@@ -51,19 +69,98 @@ size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max
                     clean = 0;
             if (!clean)
                 continue;
-            if (pass == 0) {
-                c++;
-            } else if (c <= max) {
-                starts[taken++] = a;
-            } else if (taken < max && k == taken * c / max) {
-                starts[taken++] = a;
+            if (pass == 1 && (c <= max || (taken < max && k == taken * c / max))) {
+                if (starts)
+                    starts[taken] = a;
+                else
+                    out[taken] = (pk_voice_piece){a, CLIP, (int32_t)taken};
+                taken++;
             }
+            c += pass == 0;
             k++;
         }
         if (pass == 1)
             return taken;
     }
     return 0;
+}
+
+size_t pk_voice_clips(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, int64_t *starts) {
+    return rule_clips(s, n, speaker, max, starts, NULL);
+}
+
+/* The speaker's next clean piece, a stretch of theirs less every other
+ * speaker's stretches, in order: [*a, *b), from the place (*i, *at) keeps
+ * (stretch *i, read from *at; start with *i = 0 and *at = -1). 0 when
+ * there are no more. No memory: each piece looks through the stretches
+ * for the next of anyone else's over what is left of this one. */
+static int next_piece(const pk_spk_seg *s, size_t n, int32_t speaker, size_t *i, int64_t *at, int64_t *a,
+                      int64_t *b) {
+    for (; *i < n; ++*i, *at = -1) {
+        if (s[*i].speaker != speaker)
+            continue;
+        if (*at < 0)
+            *at = s[*i].start;
+        while (*at < s[*i].end) {
+            int64_t c = -1, d = 0;
+            for (size_t j = 0; j < n; j++)
+                if (s[j].speaker != speaker && s[j].start < s[*i].end && s[j].end > *at &&
+                    (c < 0 || s[j].start < c))
+                    c = s[j].start, d = s[j].end;
+            *a = *at;
+            if (c < 0) {
+                *b = s[*i].end;
+                ++*i, *at = -1;
+                return 1;
+            }
+            *at = d > *at ? d : *at;
+            if (c > *a) {
+                *b = c;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+size_t pk_voice_pieces(const pk_spk_seg *s, size_t n, int32_t speaker, size_t max, pk_voice_piece *out,
+                       size_t *pieces) {
+    size_t  clips = 0, np = 0, i;
+    int64_t at, a, b, few[FEW];
+    /* The rule's clips where there are FEW or more: every speaker the
+     * rule was measured on but those it rarely named. */
+    if (rule_clips(s, n, speaker, FEW, few, NULL) >= FEW)
+        return *pieces = rule_clips(s, n, speaker, max, NULL, out);
+    /* Windows: how many there are, then max of them, spread as the
+     * rule's clips are. */
+    size_t c = 0, k = 0;
+    for (i = 0, at = -1; next_piece(s, n, speaker, &i, &at, &a, &b);)
+        if (b - a >= LEAST)
+            c += (size_t)((b - a - 2 * INTO) / CLIP);
+    for (i = 0, at = -1; next_piece(s, n, speaker, &i, &at, &a, &b);) {
+        if (b - a < LEAST)
+            continue;
+        for (int64_t w = a + INTO; w + CLIP <= b - INTO; w += CLIP, k++)
+            if (c <= max || (clips < max && k == clips * c / max))
+                out[np++] = (pk_voice_piece){w, CLIP, (int32_t)clips}, clips++;
+    }
+    /* Pooled: the short pieces end to end, a clip each 4 s of them; the
+     * pieces of a clip not filled are let go. */
+    size_t  whole = np;
+    int64_t have = 0;
+    for (i = 0, at = -1; clips < max && next_piece(s, n, speaker, &i, &at, &a, &b);) {
+        if (b - a < POOL || b - a >= LEAST)
+            continue;
+        for (int64_t p = a + INTO, q = b - INTO; p < q && clips < max;) {
+            int64_t take = q - p < CLIP - have ? q - p : CLIP - have;
+            out[np++] = (pk_voice_piece){p, (int32_t)take, (int32_t)clips};
+            have += take, p += take;
+            if (have == CLIP)
+                clips++, whole = np, have = 0;
+        }
+    }
+    *pieces = whole;
+    return clips;
 }
 
 void pk_voice_profile(const float *clips, size_t n, int dim, float *out) {
@@ -119,7 +216,8 @@ size_t pk_voice_first(const float *clips, size_t n, int dim) {
  * the nearest so far of anyone but who. When the nearest changes hands,
  * the old best was nearer than all the rest and is not the new person's,
  * so it is the new other. */
-static int32_t vote(const float *x, const float *profiles, const int32_t *person, size_t n, int dim) {
+static int32_t vote(const float *x, const float *profiles, const int32_t *person, size_t n, int dim,
+                    double cutoff, double margin) {
     double  best = -2, other = -1;
     int32_t who = -1;
     for (size_t p = 0; p < n; p++) {
@@ -132,13 +230,48 @@ static int32_t vote(const float *x, const float *profiles, const int32_t *person
             other = c;
         }
     }
-    return best > PK_VOICE_CUTOFF && best - other >= PK_VOICE_MARGIN ? who : -1;
+    return best > cutoff && best - other >= margin ? who : -1;
 }
 
 int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const int32_t *person,
                       size_t n_profiles, int dim) {
-    if (n < 2 || n_profiles == 0)
+    if (n == 0 || n_profiles == 0)
         return -1;
+    /* One clip is all a speaker of a few seconds has, a soundbite of 6 s:
+     * it names them alone at a higher cutoff, or at the rule's when no
+     * one else is near. Each of the test's 1,541 clips of known speakers
+     * taken alone: at the rule's cutoff and margin 15 name a stranger; at
+     * PK_VOICE_ALONE one does, a host's stretch that is another person's
+     * voice, and 82.0% name their person; with the clips PK_VOICE_CLEAR
+     * ahead of the next person as well, 4 do, all as one person whose
+     * voice a host's is like, and 85.1% name theirs. A wrong name in 400
+     * for a soundbite named in a recording more (docs/VOICES.md, "One
+     * clip"; a clip of 0.49 with the next person at 0.26 was the case).
+     * With few people saved the next person is far, and the second test
+     * is the rule's cutoff alone: of 14 saved, a stranger's clip is named
+     * 1 time in 1,000, of 30, 1.7 (the same section).
+     *
+     * Between the two, a clip over PK_VOICE_NEAR needs to be less clear,
+     * PK_VOICE_NEAR_CLEAR: 66 clips more name their person (89.4%) and
+     * no stranger more is named, and of 5 to 30 people saved the names
+     * this step adds are a stranger's no more often than those of the
+     * step under it (129 to 204 right for one stranger's, 56 to 206
+     * there). It is the many saved who need it: of 2 it adds 0.3% of
+     * clips, of 30, 3.3%, as the next person comes nearer. The same
+     * margin down to the rule's cutoff is not taken: the names it adds
+     * are a stranger's 5 to 12 times as often (docs/VOICES.md, "The
+     * one-clip rule in three steps"). */
+    if (n == 1) {
+        static const double step[3][2] = { { PK_VOICE_ALONE, PK_VOICE_MARGIN },
+                                           { PK_VOICE_NEAR, PK_VOICE_NEAR_CLEAR },
+                                           { PK_VOICE_CUTOFF, PK_VOICE_CLEAR } };
+        for (int s = 0; s < 3; s++) {
+            int32_t who = vote(clips, profiles, person, n_profiles, dim, step[s][0], step[s][1]);
+            if (who >= 0)
+                return who;
+        }
+        return -1;
+    }
     /* A name needs more than half the clips' votes, so it is the majority
      * vote if there is one (Boyer and Moore's: the one candidate left when
      * each vote cancels a different one), counted again to see that it is.
@@ -146,7 +279,8 @@ int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const
     int32_t cand = -1;
     size_t  lead = 0;
     for (size_t i = 0; i < n; i++) {
-        int32_t v = vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim);
+        int32_t v = vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF,
+                         PK_VOICE_MARGIN);
         if (lead == 0)
             cand = v, lead = 1;
         else
@@ -156,6 +290,7 @@ int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const
         return -1;
     size_t votes = 0;
     for (size_t i = 0; i < n; i++)
-        votes += vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim) == cand;
+        votes += vote(clips + i * (size_t)dim, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF,
+                         PK_VOICE_MARGIN) == cand;
     return votes >= 2 && votes * 2 > n ? cand : -1;
 }
