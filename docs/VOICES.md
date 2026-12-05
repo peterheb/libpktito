@@ -36,9 +36,10 @@ say who it is.
   are not runners-up.
 - **A name**: the person at least two clips and more than half of them
   voted for (`pk_voice_name`). A speaker with one clip is the person it
-  votes for at a cutoff of 0.55 (`PK_VOICE_ALONE`), or at 0.46 when it is
-  0.20 over the nearest profile of anyone else (`PK_VOICE_CLEAR`); with
-  none, no one.
+  votes for at a cutoff of 0.55 (`PK_VOICE_ALONE`), or at 0.50 when it is
+  0.15 over the nearest profile of anyone else (`PK_VOICE_NEAR`,
+  `PK_VOICE_NEAR_CLEAR`), or at 0.46 when it is 0.20 over it
+  (`PK_VOICE_CLEAR`); with none, no one.
 
 The clip length, the margin and the votes come from the research that
 chose the model (two speakers' embeddings, two models, four lengths). The
@@ -478,3 +479,60 @@ counted with the strangers and wait to be listened to.
 
 The rule stays as it is. 0.15 in place of 0.20 names 30 clips more here
 and no stranger, and in the 1,541-clip test one stranger more (5 for 4).
+
+## The one-clip rule in three steps (2026-12-05)
+
+The row not taken on 12-04, a third step between the two, is taken here.
+What decided it is each part of the rule measured by itself: the clips it
+names that no part before it does, on the three tests above.
+
+The 1,541 clips against the 65 saved people, and with the clip's own
+person not saved:
+
+| a clip alone is named when       | names its person | someone else | named with its person not saved |
+| -------------------------------- | ---------------- | ------------ | ------------------------------- |
+| over 0.55                        | 1,263            | 1            | 1                               |
+| 0.46 to 0.55, and 0.20 clear     | 48               | 0            | 3                               |
+| 0.50 to 0.55, 0.15 to 0.20 clear | 66               | 0            | 0                               |
+| 0.46 to 0.50, 0.15 to 0.20 clear | 16               | 0            | 1                               |
+
+The third row is the step: 4.3% of the clips (3.1% to 5.6% with the 214
+speakers resampled), and the fourth what a margin of 0.15 all the way down
+would add to it. With fewer people saved, 300 draws a size, the share of
+the known people's clips each part names, and of the strangers':
+
+| people saved | 0.46 to 0.55, 0.20 clear | 0.50 to 0.55, 0.15 to 0.20 | 0.46 to 0.50, 0.15 to 0.20 |
+| ------------ | ------------------------ | -------------------------- | -------------------------- |
+| 2            | 16.82% and 0.031%        | 0.31% and none             | 0.22% and 0.002%           |
+| 5            | 9.33% and 0.045%         | 0.53% and 0.003%           | 0.32% and 0.012%           |
+| 14           | 8.41% and 0.093%         | 1.89% and 0.015%           | 1.01% and 0.043%           |
+| 30           | 5.93% and 0.105%         | 3.25% and 0.025%           | 1.19% and 0.110%           |
+
+Were a known person's clip and a stranger's as common as each other, then
+of 5 to 30 people saved the step's names would be right 129 to 204 times
+for one that is a stranger's (two clips of the 1,541 are ever the
+stranger, and of 2 saved none is), the second part's 56 to 206 times, and
+the last column's 11 to 27 times. So the step's names are as good as
+those the rule already gave, and the last column's 5 to 12 times worse
+than the step's: the step is taken and the last column is not. What the step
+is for is a store that has grown: the next person comes nearer as people
+are saved, and fewer clips are 0.20 clear of them.
+
+The soundbites, 280 clips of saved people's (the president's 269 and the
+two others' 11) and the strangers' 114: over 0.55 names 134, the second
+part 63, the step 9 and the last column 22, none as someone else, and no
+stranger under any, since no stranger's clip there is over 0.45. They
+cannot tell the margins apart.
+
+The rule whole, on the same tests (the middle columns 40 draws of 14):
+
+| a clip alone is named when                  | 65 saved: right, strangers | 14 saved: right, strangers' clips | soundbites |
+| ------------------------------------------- | -------------------------- | --------------------------------- | ---------- |
+| over 0.55                                   | 82.0%, 1                   | 81.7%, 0.02%                      | 48%        |
+| or over 0.46 and 0.20 clear (12-04)         | 85.1%, 4                   | 90.2%, 0.12%                      | 70%        |
+| **or over 0.50 and 0.15, or 0.46 and 0.20** | 89.4%, 4                   | 92.5%, 0.14%                      | 74%        |
+| or over 0.46 and 0.15 clear                 | 90.4%, 5                   | 93.6%, 0.20%                      | 81%        |
+
+`PK_VOICE_NEAR` and `PK_VOICE_NEAR_CLEAR` are the step. `pk_voice_name`
+itself, given each of the 1,541 clips alone, names 1,377 right, 1 as
+someone else and 4 with its person not saved: the first table's sums.

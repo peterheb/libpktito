@@ -959,13 +959,17 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * else; the speaker is the person at least two clips and more than half of
  * them voted for. A speaker with one clip, all a soundbite of a few
  * seconds has, is the person that clip votes for at the higher cutoff
- * PK_VOICE_ALONE, or at PK_VOICE_CUTOFF when it is PK_VOICE_CLEAR over
- * the nearest profile of anyone else; and with none is no one. Embeddings
- * are one model's (pk_embed_run): the cutoffs are ReDimNet2 B2's. */
-#define PK_VOICE_CUTOFF 0.46
-#define PK_VOICE_MARGIN 0.05
-#define PK_VOICE_ALONE  0.55
-#define PK_VOICE_CLEAR  0.20
+ * PK_VOICE_ALONE; or at PK_VOICE_NEAR when it is PK_VOICE_NEAR_CLEAR over
+ * the nearest profile of anyone else; or at PK_VOICE_CUTOFF when it is
+ * PK_VOICE_CLEAR over it: the less near, the more clear. With no clip a
+ * speaker is no one. Embeddings are one model's (pk_embed_run): the
+ * cutoffs are ReDimNet2 B2's. */
+#define PK_VOICE_CUTOFF     0.46
+#define PK_VOICE_MARGIN     0.05
+#define PK_VOICE_ALONE      0.55
+#define PK_VOICE_NEAR       0.50
+#define PK_VOICE_NEAR_CLEAR 0.15
+#define PK_VOICE_CLEAR      0.20
 /* A piece of a clip: n samples from start, at 16 kHz, of clip `clip`. */
 typedef struct {
     int64_t start;

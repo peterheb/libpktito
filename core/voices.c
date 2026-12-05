@@ -14,7 +14,7 @@
  * split names no one, and naming no one is always the safe answer: the
  * person is asked. A speaker heard in one clip has one vote, and it
  * counts only when nearer still (PK_VOICE_ALONE) or well clear of
- * everyone else (PK_VOICE_CLEAR).
+ * everyone else (PK_VOICE_NEAR_CLEAR, PK_VOICE_CLEAR).
  *
  * The clip length, the margin and the votes come from the research that
  * chose the model; the cutoff from a test with many saved people
@@ -249,10 +249,28 @@ int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const
      * clip"; a clip of 0.49 with the next person at 0.26 was the case).
      * With few people saved the next person is far, and the second test
      * is the rule's cutoff alone: of 14 saved, a stranger's clip is named
-     * 1 time in 1,000, of 30, 1.7 (the same section). */
+     * 1 time in 1,000, of 30, 1.7 (the same section).
+     *
+     * Between the two, a clip over PK_VOICE_NEAR needs to be less clear,
+     * PK_VOICE_NEAR_CLEAR: 66 clips more name their person (89.4%) and
+     * no stranger more is named, and of 5 to 30 people saved the names
+     * this step adds are a stranger's no more often than those of the
+     * step under it (129 to 204 right for one stranger's, 56 to 206
+     * there). It is the many saved who need it: of 2 it adds 0.3% of
+     * clips, of 30, 3.3%, as the next person comes nearer. The same
+     * margin down to the rule's cutoff is not taken: the names it adds
+     * are a stranger's 5 to 12 times as often (docs/VOICES.md, "The
+     * one-clip rule in three steps"). */
     if (n == 1) {
-        int32_t who = vote(clips, profiles, person, n_profiles, dim, PK_VOICE_ALONE, PK_VOICE_MARGIN);
-        return who >= 0 ? who : vote(clips, profiles, person, n_profiles, dim, PK_VOICE_CUTOFF, PK_VOICE_CLEAR);
+        static const double step[3][2] = { { PK_VOICE_ALONE, PK_VOICE_MARGIN },
+                                           { PK_VOICE_NEAR, PK_VOICE_NEAR_CLEAR },
+                                           { PK_VOICE_CUTOFF, PK_VOICE_CLEAR } };
+        for (int s = 0; s < 3; s++) {
+            int32_t who = vote(clips, profiles, person, n_profiles, dim, step[s][0], step[s][1]);
+            if (who >= 0)
+                return who;
+        }
+        return -1;
     }
     /* A name needs more than half the clips' votes, so it is the majority
      * vote if there is one (Boyer and Moore's: the one candidate left when

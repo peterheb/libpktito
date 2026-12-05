@@ -155,6 +155,13 @@ static void name(void) {
     CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == 0, "one clip at 0.49, clear of the next: person 0");
     near(x, 0.49, 0, 0.49 - PK_VOICE_CLEAR + 0.01);
     CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip at 0.49, not clear, names no one");
+    /* between the two cutoffs, less clear will do; under the middle one it will not */
+    near(x, PK_VOICE_NEAR + 0.01, 0, PK_VOICE_NEAR + 0.01 - PK_VOICE_NEAR_CLEAR - 0.01);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == 0, "one clip at 0.51, 0.16 clear: person 0");
+    near(x, PK_VOICE_NEAR + 0.01, 0, PK_VOICE_NEAR + 0.01 - PK_VOICE_NEAR_CLEAR + 0.01);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip at 0.51, 0.14 clear, names no one");
+    near(x, PK_VOICE_NEAR - 0.01, 0, PK_VOICE_NEAR - 0.01 - PK_VOICE_NEAR_CLEAR - 0.01);
+    CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip at 0.49, 0.16 clear, names no one");
     near(x, PK_VOICE_CUTOFF - 0.001, 0, 0);
     CHECK(pk_voice_name(x, 1, people, own, 2, DIM) == -1, "one clip under the rule's cutoff names no one");
     CHECK(pk_voice_name(x, 0, people, own, 2, DIM) == -1, "no clip names no one");
