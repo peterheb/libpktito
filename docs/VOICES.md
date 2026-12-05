@@ -428,3 +428,53 @@ brings.)
 tables, sample for sample, on all 575 speakers of the 106 episodes' turns
 (208 of them with fewer than three clips; 126 pooled clips, four pieces
 in a clip at most).
+
+## Soundbites found by their words (2026-12-05)
+
+The one-clip rule's second test (0.46 and 0.20 clear) was taken on one
+soundbite. To see it on more, every speaker with under three minutes of
+speech in the 106 episodes, and in two episodes that came after, was read
+in the transcript, and the soundbites of public figures picked out by
+what they say: not by voice, and not listened to. One president is in
+nine of them (eight recordings; one speech is played in two shows and is
+not compared with itself), and three of the nine are speakers the test's
+labels name; the rest were not part of any number above. Each of the nine
+saved as his one voice in turn, among the test's 64 other people, and
+every clip of each other soundbite heard alone, 269 clips:
+
+| a clip alone is named when   | his clips named | named as someone else |
+| ---------------------------- | --------------- | --------------------- |
+| over 0.55                    | 124 (46%)       | 0                     |
+| or over 0.50 and 0.20 clear  | 166 (62%)       | 0                     |
+| or over 0.46 and 0.25 clear  | 156 (58%)       | 0                     |
+| **or over 0.46, 0.20 clear** | 187 (70%)       | 0                     |
+| or over 0.46 and 0.15 clear  | 217 (81%)       | 0                     |
+| or over 0.40 and 0.20 clear  | 195 (72%)       | 0                     |
+
+A clip's cosine with the saved soundbite: least 0.31, a quarter under
+0.48, median 0.54, a quarter over 0.60. So across recordings half of a
+soundbite's clips are under 0.55 with the same man's other soundbite, and
+the second test is what names them: of the 100 clips from 0.46 to 0.55,
+63 are 0.20 clear of the next person. Heard whole, as the rule hears a
+speaker (the votes, or the one clip), 56 of the 70 pairs are named, none
+as someone else. One of the nine saves poorly: saved, it names one of
+the eight others, and heard, it is named from five of them.
+
+Soundbites of people who are not saved, against all 65: 24 speakers (a
+House speaker, a prime minister, cabinet secretaries, candidates, a
+senator, reporters), 114 clips. None is named under any row above. The
+nearest are at 0.45 (0.01 and 0.09 clear), and the clearest 0.18 at 0.42:
+the cutoff the first test's listening put between 0.45 and 0.49 is what
+holds them, and no stranger here is both near and clear. Two other saved
+people's soundbites from recordings they were not saved in: a former
+secretary of state, 7 clips at 0.56 to 0.71, each 0.30 or more clear,
+and a chief executive, 4 clips in two recordings at 0.52 to 0.64, 3 named
+(the fourth is 0.15 clear).
+
+Three more soundbites are the president's by their words and nothing like
+the other nine by voice (0.1 and under with each; 0.43 at most with
+anyone): an impression, another speaker, or the model failing. They are
+counted with the strangers and wait to be listened to.
+
+The rule stays as it is. 0.15 in place of 0.20 names 30 clips more here
+and no stranger, and in the 1,541-clip test one stranger more (5 for 4).
