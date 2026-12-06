@@ -889,7 +889,9 @@ void     pk_hold_free(pk_hold *h);
  * alike the two voices are - near 1 the same speaker, near 0 strangers.
  * The numbers are the official PyTorch model's on the same weights, to
  * float rounding (tests/embedcheck.py), and a different model's
- * embeddings, B2's and B3's, are not comparable with each other.
+ * embeddings, B2's and B4's, are not comparable with each other: what
+ * keeps embeddings keeps pk_model_name beside them, which says whose they
+ * are.
  *
  * pk_embed_dim is 192 for ReDimNet2, or 0 for a model that is not an
  * embedder's. */
@@ -897,7 +899,8 @@ typedef struct pk_embed pk_embed;
 
 int pk_embed_dim(const pk_model *m);
 
-/* An embedder on `threads` threads (0: one a fast core, eight at most).
+/* An embedder on `threads` threads (0: one a core of every kind but the
+ * slowest, eight at most).
  * NULL if m is not an embedder's, or memory or a thread cannot be had. */
 pk_embed *pk_embed_new(const pk_model *m, int threads);
 void      pk_embed_free(pk_embed *e);
@@ -906,9 +909,9 @@ int       pk_embed_threads(const pk_embed *e);
 /* The embedding of n samples of 16 kHz mono audio into out, room for
  * pk_embed_dim. A sample that is not finite is heard as 0. The embedder's
  * workspace is carved for the longest clip it has been given and kept
- * until pk_embed_free: about 8 MB a second of clip for B2 (31 MB at 4 s,
- * the clips the model was chosen on). Returns 0, or -1 for a clip too
- * short for the network (B2's least is 1360 samples, 85 ms) or longer
+ * until pk_embed_free: about 19 MB a second of clip for B4 (75 MB at 4 s,
+ * the clips the model was chosen on) and 8 for B2. Returns 0, or -1 for a
+ * clip too short for the network (B4's least is 1360 samples, 85 ms) or longer
  * than ten minutes, or for want of memory. */
 int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
 
@@ -963,7 +966,8 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * the nearest profile of anyone else; or at PK_VOICE_CUTOFF when it is
  * PK_VOICE_CLEAR over it: the less near, the more clear. With no clip a
  * speaker is no one. Embeddings are one model's (pk_embed_run): the
- * cutoffs are ReDimNet2 B2's. */
+ * cutoffs were chosen on ReDimNet2 B2's and are B4's unchanged
+ * (docs/VOICES.md, "The network's size"). */
 #define PK_VOICE_CUTOFF     0.46
 #define PK_VOICE_MARGIN     0.05
 #define PK_VOICE_ALONE      0.55

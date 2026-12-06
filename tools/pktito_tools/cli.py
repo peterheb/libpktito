@@ -55,7 +55,7 @@ def main(argv=None):
         "convert",
         help="model.nemo silero_vad.onnx -> .pkf (a recognizer), "
         "Nemotron-3-Diarization.nemo -> .pkf (the diarizer), or a ReDimNet2 "
-        "b2-vox2-lm.pt -> .pkf (the speaker embedder)",
+        "b4-vox2-lm.pt -> .pkf (the speaker embedder)",
     )
     c.add_argument("files", nargs="+", metavar="FILE")
     c.add_argument(
@@ -122,7 +122,7 @@ def main(argv=None):
         else:
             sys.exit(
                 "pktito-tools convert: model.nemo silero_vad.onnx out.pkf, "
-                "Nemotron-3-Diarization.nemo out.pkf, or b2-vox2-lm.pt out.pkf"
+                "Nemotron-3-Diarization.nemo out.pkf, or b4-vox2-lm.pt out.pkf"
             )
     elif a.cmd == "tiny":
         from . import tiny

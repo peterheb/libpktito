@@ -65,7 +65,7 @@
 #include <string.h>
 
 /* The longest clip: ten minutes. An embedding is of an excerpt, and the
- * workspace grows with the clip (pk_embed_run), 8 MB a second for B2. */
+ * workspace grows with the clip (pk_embed_run), 19 MB a second for B4. */
 #define EMB_MAX_SECONDS 600
 #define LIN_P 64                 /* positions a product takes at once through scratch */
 #define ATT_Q 16                 /* queries an attention item takes */
@@ -560,15 +560,20 @@ pk_embed *pk_embed_new(const pk_model *m, int threads) {
         return NULL;
     e->m = m;
     e->w = &m->ew;
-    /* A thread a fast core, eight at most: a 4 s clip (core/voices.c's) has
-     * no work for a ninth on any machine measured, and two of six lose with
-     * more - a 9950X's sixteen cross its two L3s (10.2 ms against 6.0 at
-     * eight), an N1X's ten under Windows take 17.1 to 18.3 ms against 13.9
-     * to 14.6. An i9-12900HK's fourteen are level with eight at 4 s and 4%
-     * ahead at 16 s (backend/neon/CLIMB.md, 2026-12-03, the embedder's
-     * default threads). */
-    int fast = pk_os_fast_cores();
-    e->pool = pk_pool_new(threads > 0 ? threads : fast < EMB_THREADS ? fast : EMB_THREADS);
+    /* A thread a core of every kind but the slowest (pk_os_cores_but_slowest),
+     * eight at most. Of two kinds that is the fast one. Of a phone's three it
+     * is the prime and the big, where the fastest kind can be one core: a
+     * Galaxy S24's B4 clip of 4 s took 310.5 ms on its X4 alone, 106.3 on the
+     * six and 122.2 on all eight (backend/neon/CLIMB.md, 2026-12-06, the
+     * embedder's threads on a phone). Eight at most: a 4 s clip
+     * (core/voices.c's) has no work for a ninth on any machine measured, and
+     * two of six lose with more - a 9950X's sixteen cross its two L3s
+     * (10.2 ms against 6.0 at eight), an N1X's ten under Windows take 17.1
+     * to 18.3 ms against 13.9 to 14.6. An i9-12900HK's fourteen are level
+     * with eight at 4 s and 4% ahead at 16 s (the same file, 2026-12-03, the
+     * embedder's default threads). */
+    int most = pk_os_cores_but_slowest();
+    e->pool = pk_pool_new(threads > 0 ? threads : most < EMB_THREADS ? most : EMB_THREADS);
     if (!e->pool) {
         free(e);
         return NULL;

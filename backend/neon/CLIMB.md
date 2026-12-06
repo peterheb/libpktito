@@ -2132,3 +2132,44 @@ and pi5a keep their counts. KEPT.
 Not done: keeping a thread's rows its own from stage to stage, which
 would go at the crossing itself and let a second L3's cores add
 something; that is a change to the pool and to core/embed.c's items.
+
+## 2026-12-06 - the embedder's threads on a phone: every kind's cores but the slowest's
+
+Hypothesis: the default is a thread a core of the fastest kind
+(pk_os_fast_cores), which on a phone of three kinds is its prime core
+alone: a Galaxy S24 (one X4, five A720s, two A520s) embeds on one thread.
+The diarizer's narrow side on that phone is its six without the A520s
+(pk_os_cores_but_slowest; backend/neon-dp/CLIMB.md, 2026-11-24), and the
+embedder's stages divide as the table of 2026-12-03 shows, so the six
+should be near three times the one, and the default should be theirs:
+the same count as before wherever the cores are of one kind or two.
+
+Measured at 2606cd1 on the S24 (neon-i8mm, pktito-c under adb, the phone
+idle, one 4 s clip, best of 20 in ms), B2 and B4 as `pktito-tools
+convert` writes them:
+
+| threads               | B2   | B4    |
+| --------------------- | ---- | ----- |
+| 1, the default before | 72.3 | 310.5 |
+| 2                     | 49.4 | 193.8 |
+| 3                     | 37.9 | 148.7 |
+| 4                     | 31.9 | 131.5 |
+| 6, the default after  | 26.3 | 106.3 |
+| 8                     | 40.7 | 122.2 |
+
+Six are 2.7 and 2.9 times the one, and the A520s cost what they cost
+the diarizer. Clips at once do no better than threads: six processes of
+one thread each took 492 to 707 ms a B4 clip (mean of 20 each), which is
+9.2 clips a second against 9.4 on six threads, so the six cores are the
+limit and not how a clip is divided.
+
+The count is unchanged on every board measured before: the M4 Pro 8,
+GB10 8 of its ten X925s, pi5a 4, the 9950X 8. KEPT.
+
+Not done: a race where the fast kind is few. A base M4 (four P, six E)
+keeps four threads, where a B4 clip took 35.0 ms on four, 29.7 on eight
+and 29.0 on ten (best of 20, 2026-12-06); the M4 Pro's eight took 18.8
+and its twelve 22.9, so the slow kind helps one and not the other, as it
+does the diarizer, whose race decides it there (core/diar.c). A phone of
+two kinds with two prime cores, and a Snapdragon 7c's two A76s, are not
+measured.

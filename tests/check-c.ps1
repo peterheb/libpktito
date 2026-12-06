@@ -23,7 +23,7 @@
 param([string]$V2 = 'models\parakeet-tdt-0.6b-v2.pkf',
       [string]$V3 = 'models\parakeet-tdt-0.6b-v3.pkf',
       [string]$Diar = 'models\nemotron-3-diarization.pkf',
-      [string]$Embed = 'models\redimnet2-b2-vox2-lm.pkf',
+      [string]$Embed = 'models\redimnet2-b4-vox2-lm.pkf',
       [string]$Model = $V2,
       [switch]$ForcedGpu)
 $ErrorActionPreference = 'Stop'
@@ -115,7 +115,7 @@ if (-not $ok) { 'pktito-c: FAIL on a model and a WAV named past ASCII'; exit 1 }
 'pktito-c: a model and a WAV named past ASCII, from its command line and $PKTITO_MODEL'
 Remove-Item tests\pkfcheck.wav, tests\pkfcheck.json
 
-# a voice's embedding: the tiny embedder's and B2's, ref's numbers on one
+# a voice's embedding: the tiny embedder's and B4's, ref's numbers on one
 # thread and on every core
 foreach ($t in '', '-t 1 ') {
     cmd /c "pktito-c.exe embed $t-m $tinyembed --at 10 --seconds 2 tests\data\test.wav > tests\e.out"
@@ -127,11 +127,11 @@ foreach ($t in '', '-t 1 ') {
 if (-not $Embed -or -not (Test-Path $Embed)) { "test.wav: no $Embed - skipped" } else {
     foreach ($t in '', '-t 1 ') {
         cmd /c "pktito-c.exe embed $t-m `"$Embed`" --at 20 --seconds 4 tests\data\test.wav > tests\e.out"
-        if (-not (same tests\e.out tests\data\test.b2.txt)) {
-            "test.wav: FAIL - B2's embedding differs from tests\data\test.b2.txt"; exit 1
+        if (-not (same tests\e.out tests\data\test.b4.txt)) {
+            "test.wav: FAIL - B4's embedding differs from tests\data\test.b4.txt"; exit 1
         }
     }
-    "test.wav: B2's embedding of 4 s is ref's"
+    "test.wav: B4's embedding of 4 s is ref's"
 }
 Remove-Item tests\e.out
 

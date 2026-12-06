@@ -74,7 +74,7 @@ rm -f tests/pkfcheck.wav tests/pkfcheck.json
 ./pktito-c probs -m "$MODEL" tests/data/test.wav | cmp -s - tests/data/test.probs.txt \
   && echo "test.wav: VAD probabilities are vadito's, bit for bit" \
   || { echo "test.wav: FAIL - VAD probabilities differ from tests/data/test.probs.txt"; exit 1; }
-# a voice's embedding: the tiny embedder's (its odd shapes) and B2's, each
+# a voice's embedding: the tiny embedder's (its odd shapes) and B4's, each
 # 2 s and 4 s of test.wav, ref's numbers on one thread and on every core, and
 # the cosine between two excerpts printed
 ./pktito-c embed -m $TINY_EMBED --at 10 --seconds 2 tests/data/test.wav | cmp -s - tests/data/test.tiny-embed.txt \
@@ -82,13 +82,13 @@ rm -f tests/pkfcheck.wav tests/pkfcheck.json
   && ./pktito-c embed --cosine -m $TINY_EMBED --seconds 2 tests/data/test.wav tests/data/test.wav | grep -q '	1.000000$' \
   && echo "pktito-c embed: the tiny embedder's numbers are ref's" \
   || { echo "pktito-c embed: FAIL - the tiny embedder's differ from tests/data/test.tiny-embed.txt"; exit 1; }
-f=models/redimnet2-b2-vox2-lm.pkf
+f=models/redimnet2-b4-vox2-lm.pkf
 if [ ! -f $f ]; then echo "test.wav: no $f - skipped"
 else
-  ./pktito-c embed -m $f --at 20 --seconds 4 tests/data/test.wav | cmp -s - tests/data/test.b2.txt \
-    && ./pktito-c embed -t 1 -m $f --at 20 --seconds 4 tests/data/test.wav | cmp -s - tests/data/test.b2.txt \
-    && echo "test.wav: B2's embedding of 4 s is ref's" \
-    || { echo "test.wav: FAIL - B2's embedding differs from tests/data/test.b2.txt"; exit 1; }
+  ./pktito-c embed -m $f --at 20 --seconds 4 tests/data/test.wav | cmp -s - tests/data/test.b4.txt \
+    && ./pktito-c embed -t 1 -m $f --at 20 --seconds 4 tests/data/test.wav | cmp -s - tests/data/test.b4.txt \
+    && echo "test.wav: B4's embedding of 4 s is ref's" \
+    || { echo "test.wav: FAIL - B4's embedding differs from tests/data/test.b4.txt"; exit 1; }
 fi
 for v in v2 v3; do f=models/parakeet-tdt-0.6b-$v.pkf
   if [ ! -f $f ]; then echo "test.wav: no $f - skipped"; continue; fi

@@ -1,6 +1,6 @@
 """PalabraAI's ReDimNet2 speaker embedder, a v1.0.0 checkpoint to a .pkf.
 
-    pktito-tools convert b2-vox2-lm.pt out.pkf [--precision q8|f32]
+    pktito-tools convert b4-vox2-lm.pt out.pkf [--precision q8|f32]
 
 A ReDimNet2 hears a clip and gives a speaker embedding, 192 floats, whose
 cosine with another clip's says how alike the two voices are
@@ -10,7 +10,7 @@ seven sizes, and a checkpoint carries its constructor's arguments
 (model_config) beside its state dict. This reads both with numpy alone
 (torchzip.py) and writes core/pkf.h's "redimnet2" architecture: the
 architecture as params, which is all the engine reads of it, so that B2
-and B3 are a file swap, and every tensor under a name of its place in the
+and B4 are a file swap, and every tensor under a name of its place in the
 network (core/pkf.h lists them).
 
 Nothing is folded or reordered: each tensor is the checkpoint's own, a

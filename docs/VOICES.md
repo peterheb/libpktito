@@ -3,7 +3,7 @@
 The diarizer numbers a recording's speakers in the order they first speak;
 the numbers mean nothing in the next recording. To name a speaker in a new
 recording as someone already named, the app saves people's voices as
-speaker embeddings (core/embed.c, ReDimNet2 B2) and asks core/voices.c
+speaker embeddings (core/embed.c, ReDimNet2 B4) and asks core/voices.c
 whether a new speaker is one of them. This is speaker grouping with
 embeddings: a saved person's clip is compared with the new speaker's clips,
 and an answer of no one is the safe answer, since it leaves the person to
@@ -536,3 +536,76 @@ The rule whole, on the same tests (the middle columns 40 draws of 14):
 `PK_VOICE_NEAR` and `PK_VOICE_NEAR_CLEAR` are the step. `pk_voice_name`
 itself, given each of the 1,541 clips alone, names 1,377 right, 1 as
 someone else and 4 with its person not saved: the first table's sums.
+
+## The network's size (2026-12-06)
+
+The rule above was chosen on ReDimNet2 B2. PalabraAI's release has seven
+sizes, B0 to B6, trained alike, and the tests above were run again with
+each: all seven in upstream PyTorch at float32, and B1 to B4 as
+`pktito-tools convert` writes them at int8, embedded by pktito-c (the
+converter refuses B0, B5 and B6, whose layouts the engine does not run).
+The clips, who each is and which clip is saved for a person are the same
+for every size, and so is the rule: its cutoffs are not moved.
+
+`pk_voice_name` given each of the 1,541 clips alone against the 65 saved
+people, the same clips with the speakers in halves 200 ways (the single
+cutoff and margin that name the most of one half with at most 2 of its
+clips named falsely, used on the other), and the 280 clips of saved
+people's soundbites:
+
+| int8, in pktito | names its person | someone else | named with its person not saved | the other half | soundbites |
+| --------------- | ---------------- | ------------ | ------------------------------- | -------------- | ---------- |
+| B1              | 1,422 (92.3%)    | 1            | 17                              | 87.4% ± 7      | 198        |
+| B2              | 1,377 (89.4%)    | 1            | 4                               | 88.2% ± 8      | 206        |
+| B3              | 1,427 (92.6%)    | 1            | 6                               | 91.2% ± 6      | 224        |
+| **B4**          | 1,450 (94.1%)    | 1            | 4                               | 96.2% ± 3      | 231        |
+
+B4 names 73 clips more than B2 and no one falsely that B2 does not. B3's
+50 are inside the spread between halves and it names two strangers more.
+B1 names 17 strangers. At float32 B4 names 1,449, 1 and 4: int8 costs it
+nothing here, as it cost B2 nothing.
+
+What a larger network changes is a person's own clips. A clip's cosine
+with its own person's saved clip, and with the nearest saved person when
+its own is not saved:
+
+|     | its own person: lowest 5%, median | a stranger: 99%, the most |
+| --- | --------------------------------- | ------------------------- |
+| B2  | 0.47, 0.66                        | 0.46, 0.67                |
+| B4  | 0.52, 0.68                        | 0.47, 0.72                |
+
+Strangers stay where they were, so the cutoffs stay: B4's best single
+cutoff is 0.51 where B2's is 0.50. With the three steps each 0.04 lower
+B2 names 1,426 right and 9 strangers, fewer than B4 as it is and more
+strangers; with them 0.04 higher B4 names 1,396 right, 1 as someone else
+and 1 stranger, which is what a store that wants fewer false names could
+take instead. The one stranger nearest of all is nearer in B4 (0.72 for
+0.67), and a rule that may name no one falsely names fewer with it.
+
+A speaker with two clips or more, named by the vote: 183 to 186 of the
+187 returning speakers at every size from B0 to B6, none as someone else.
+Size changes nothing there.
+
+At float32 the larger two: B5 names 1,458 clips alone, 1 and 4, and B6
+1,469, 1 and 2; on the other half B5 has 96.3% and B6 94.1%; of the
+soundbites B5 names 175, fewer than B2, and B6 245. Neither is ahead of
+B4 on all three, and the engine runs neither.
+
+What B4 costs, one clip of 4 s, best of 20 (`pktito-c bench`), and the
+most memory of `pktito-c embed` on the M4 Pro:
+
+|     | file   | memory | M4 Pro, 8 threads | Galaxy S24, 6 | Pi 5, 4  |
+| --- | ------ | ------ | ----------------- | ------------- | -------- |
+| B2  | 5.7 MB | 71 MB  | 9.3 ms            | 26.3 ms       | 176.7 ms |
+| B4  | 8.5 MB | 137 MB | 18.7 ms           | 106.3 ms      | 458.0 ms |
+
+A recording's speakers are at most eight clips each (the app's), so its
+most is 64 clips: 1.2 s on the M4 Pro, 6.8 s on the S24 and 29 s on the
+Pi 5. B4 is the embedder. Its embeddings are not B2's, and what saves
+embeddings saves the model's name beside them (`pk_model_name`).
+
+Not in the tests: two shows supply almost every speaker; a telephone, a
+language other than English and a far room are not there. The first
+comparison of the sizes, two saved hosts over 215 tracks with each size
+at a cutoff of its own, named the same hosts at every size, and B4 one
+stranger where B2 named none.

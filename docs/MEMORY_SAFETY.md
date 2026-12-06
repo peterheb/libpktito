@@ -117,7 +117,7 @@ Byte-valid is not model-valid. The binder then:
   BatchNorm into a scale and a shift, refusing a variance whose
   1/sqrt(var + eps) is not a finite number; and `pk_embed_run` refuses a
   clip past 600 s before it reads a sample, which bounds the workspace it
-  grows to (about 8 MB a second for B2);
+  grows to (about 19 MB a second for B4);
 - in a build with ANE=1 or QNN=1, takes the param
   encoder_coreml, u32 1 and nothing else, as a slim file's (`pktito-tools
 slim`), whose encoder is a Core ML model's or the NPU's compiled graph:

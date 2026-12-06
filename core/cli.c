@@ -2889,7 +2889,9 @@ static int info(pk_model *m) {
     if (emb) {
         /* the embedder: the CPU's path alone, on its default threads (pk_embed_new) */
         printf("embedder  a speaker embedding of %d from %u mel bands at %u Hz\n", emb, mi.n_mels, mi.sample_rate);
-        printf("backend   %s, %d threads by default\n", pk_backend(), pk_os_fast_cores());
+        pk_embed *e = pk_embed_new(m, 0);
+        printf("backend   %s, %d threads by default\n", pk_backend(), e ? pk_embed_threads(e) : 0);
+        pk_embed_free(e);
     } else {
         printf("encoder   %u layers of %u, %u heads, feed-forward %u; %u mel bands at %u Hz\n",
                mi.n_layers, mi.d_model, mi.n_heads, mi.ff_dim, mi.n_mels, mi.sample_rate);
@@ -2971,7 +2973,7 @@ int main(int argc, char **argv) {
          * not searched for it */
         const char *p = o.model ? o.model : utf8_getenv("PKTITO_MODEL");
         if (!p)
-            die("pktito-c embed needs a speaker embedder's model: -m FILE.pkf, such as redimnet2-b2-vox2-lm.pkf "
+            die("pktito-c embed needs a speaker embedder's model: -m FILE.pkf, such as redimnet2-b4-vox2-lm.pkf "
                 "(pktito-c models --all says where to get it)");
         m = open_model(p);
         if (!pk_embed_dim(m))
