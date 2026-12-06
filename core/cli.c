@@ -1226,6 +1226,26 @@ static void json_run(sbuf *b, const pk_asr *a, int top, double audio_s, double a
     sb_printf(b, "}");
 }
 
+/* What the held voices that took no number are called (pk_held_others;
+ * docs/SHORT_SPEAKERS.md): one name for several voices, at their turns as
+ * a speaker's is, "Other: ", in the text, the cues and WebVTT's <v>. */
+#define OTHER "Other"
+
+/* --json's "speakers": the heard speakers, numbered from 1, and after them
+ * Other where a word was a held voice's that took no number: id 0, which
+ * its sentences and cues carry as "speaker", and "other": true, so that a
+ * reader tells it from a speaker by neither its name nor its place in the
+ * list. [] where no one said a word. */
+static void json_speakers(sbuf *b, int heard, int others) {
+    sb_printf(b, ",\n  \"speakers\": [%s", heard || others ? "\n" : "]");
+    for (int k = 1; k <= heard; k++)
+        sb_printf(b, "%s    {\"id\": %d, \"name\": \"Speaker %d\"}", k > 1 ? ",\n" : "", k, k);
+    if (others)
+        sb_printf(b, "%s    {\"id\": 0, \"name\": \"" OTHER "\", \"other\": true}", heard ? ",\n" : "");
+    if (heard || others)
+        sb_printf(b, "\n  ]");
+}
+
 /* Subtitles: every word of the file with its time, gathered chunk by
  * chunk, then pk_captions' cues of them all at once (core/captions.c), as
  * SRT or WebVTT. The English rules apply when the model's languages are
@@ -1281,18 +1301,21 @@ static const char *file_language(const pk_model *m, const capwords *c) {
 
 /* The cues of c's words (pk_captions), their texts pointers (cap_texts)
  * and lang the words' own. With speakers, a change of speaker ends a cue,
- * and the first word of each turn carries "Speaker N: ", so that the line
- * counts the name. cap_free frees what this leaves. */
+ * and the first word of each turn carries "Speaker N: ", or "Other: " for
+ * the held voices that took no number, so that the line counts the name. cap_free frees what this leaves. */
 static long cues_of(capwords *c, const char *lang, int64_t media_end, int speakers, pk_cue **cue, char ***named) {
     *named = speakers ? calloc(c->n ? c->n : 1, sizeof **named) : NULL;
     if (speakers && !*named)
         die("out of memory");
     for (size_t i = 0; speakers && i < c->n; i++)
-        if ((!i || c->spk[i] != c->spk[i - 1]) && c->spk[i] > 0) {    /* 0: a held voice, no one's */
+        if (!i || c->spk[i] != c->spk[i - 1]) {
             const size_t l = strlen(c->w[i].text) + 24;
             if (!((*named)[i] = malloc(l)))
                 die("out of memory");
-            snprintf((*named)[i], l, "Speaker %d: %s", (int)c->spk[i], c->w[i].text);
+            if (c->spk[i] > 0)
+                snprintf((*named)[i], l, "Speaker %d: %s", (int)c->spk[i], c->w[i].text);
+            else                         /* 0: the held voices that took no number */
+                snprintf((*named)[i], l, OTHER ": %s", c->w[i].text);
             c->w[i].text = (*named)[i];
         }
     if (!(*cue = malloc((c->n ? c->n : 1) * sizeof **cue)))
@@ -1333,6 +1356,8 @@ static void cap_print(capwords *c, int vtt, const char *lang, int64_t media_end,
         putchar('\n');
         if (vtt && speakers && c->spk[cue[k].first] > 0)
             printf("<v Speaker %d>", (int)c->spk[cue[k].first]);
+        else if (vtt && speakers)
+            printf("<v " OTHER ">");
         for (int32_t i = cue[k].first; i < cue[k].first + cue[k].n; i++) {
             if (i > cue[k].first)
                 putchar(i == cue[k].line2 ? '\n' : ' ');
@@ -1358,7 +1383,7 @@ static void json_captions(sbuf *b, capwords *c, const char *lang, int64_t media_
         sb_time(b, (double)cue[k].start / 1000);
         sb_printf(b, ", \"end\": ");
         sb_time(b, (double)cue[k].end / 1000);
-        if (speakers && c->spk[cue[k].first] > 0)
+        if (speakers)                    /* 0: Other's (json_speakers) */
             sb_printf(b, ", \"speaker\": %d", (int)c->spk[cue[k].first]);
         sb_printf(b, ", \"lines\": [");
         line.n = 0;
@@ -1427,6 +1452,7 @@ typedef struct {
     uint32_t frame;                  /* the recognizer's encoder frame, in samples */
     int32_t num[PK_MAX_SPK];         /* each diarizer column's speaker, 0 until it says a word */
     int heard;                       /* speakers numbered so far */
+    int others;                      /* a word was Other's (0): a held voice's that took no number */
     int32_t *tailspk;                /* each tail token's speaker, its word's */
     int32_t said;                    /* the speaker of the last sentence printed, 0 before the first */
     int lines;                       /* sentences printed */
@@ -1481,7 +1507,7 @@ static void json_segment(chunk_out *p, size_t first, size_t n, int32_t who) {
     sb_time(b, start);
     sb_printf(b, ", \"end\": ");
     sb_time(b, end);
-    if (p->dm && who > 0)              /* 0: a held voice that took no number, no one's */
+    if (p->dm)                         /* 0: Other's (json_speakers) */
         sb_printf(b, ", \"speaker\": %d", (int)who);
     sb_printf(b, ", \"text\": ");
     sb_str(b, p->text);
@@ -1506,7 +1532,8 @@ static void json_segment(chunk_out *p, size_t first, size_t n, int32_t who) {
  * as pk_sentences takes them. A sentence that runs on into the next chunk
  * waits for it, and the last chunk ends the last one. With --speakers (spk,
  * each of the chunk's words' speakers), a change of speaker ends a
- * sentence too, and each turn starts "Speaker N: " after a blank line; with
+ * sentence too, and each turn starts "Speaker N: " (or "Other: ", a held
+ * voice's that took no number) after a blank line; with
  * several files, the sentences on the file's line; with --json, each the
  * document's segment. */
 static void print_sentences(chunk_out *p, const pk_chunk_out *ch, const pk_word *wd, size_t nw,
@@ -1571,8 +1598,8 @@ static void print_sentences(chunk_out *p, const pk_chunk_out *ch, const pk_word 
             const int32_t who = p->tailspk[s[k].first];
             if (who != p->said && who > 0)
                 printf("%sSpeaker %d: ", p->lines ? p->many ? " " : "\n" : "", (int)who);
-            else if (who != p->said)        /* a held voice that took no number: a turn of its own, unnamed */
-                fputs(p->lines ? p->many ? " " : "\n" : "", stdout);
+            else if (who != p->said)        /* the held voices that took no number: a turn of their own */
+                printf("%s" OTHER ": ", p->lines ? p->many ? " " : "\n" : "");
             else if (p->many)
                 putchar(' ');
             p->said = who;
@@ -1610,8 +1637,9 @@ static size_t chunk_words(chunk_out *p, const pk_chunk_out *ch, pk_word *wd, int
     pk_held_others(&p->dheld, at, nw, spk);
     free(at);
     for (size_t k = 0; k < nw; k++) {
-        if (spk[k] < 0) {                /* a held voice that took no number: 0, no one's */
+        if (spk[k] < 0) {                /* a held voice that took no number: 0, Other's */
             spk[k] = 0;
+            p->others = 1;
             continue;
         }
         if (!p->num[spk[k]])
@@ -1890,11 +1918,7 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
     if (p->dm) {                     /* a diarizer ran: its speakers, none where no one said a word */
         sb_printf(&b, ",\n  \"diarizer\": ");
         sb_str(&b, pk_model_name(p->dm));
-        sb_printf(&b, ",\n  \"speakers\": [%s", p->heard ? "\n" : "]");
-        for (int k = 1; k <= p->heard; k++)
-            sb_printf(&b, "%s    {\"id\": %d, \"name\": \"Speaker %d\"}", k > 1 ? ",\n" : "", k, k);
-        if (p->heard)
-            sb_printf(&b, "\n  ]");
+        json_speakers(&b, p->heard, p->others);
     }
     /* a list of nothing is [] */
     sbuf caps = { 0 };
@@ -2544,11 +2568,7 @@ static int speakers(const opts *o, const pk_model *dm) {
         sb_time(&b, (double)n / rate);
         sb_printf(&b, ",\n  \"diarizer\": ");
         sb_str(&b, pk_model_name(dm));
-        sb_printf(&b, ",\n  \"speakers\": [%s", heard ? "\n" : "]");
-        for (int k = 1; k <= heard; k++)
-            sb_printf(&b, "%s    {\"id\": %d, \"name\": \"Speaker %d\"}", k > 1 ? ",\n" : "", k, k);
-        if (heard)
-            sb_printf(&b, "\n  ]");
+        json_speakers(&b, heard, 0);     /* a held voice with no number has no stretch here */
         sb_printf(&b, ",\n  \"speech\": [");
         if (sp.n) {
             sb_put(&b, "\n", 1);

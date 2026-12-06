@@ -166,5 +166,10 @@ splits for twice the cost.
   `pk_speakers`, NeMo's rule, gives a word to the first of equals, column
   0, the first speaker heard. `pk_held_others` takes those words back: a
   word whose middle is in a held stretch with no number is no one's.
+  pktito-c names their turns `Other: ` and writes them `"speaker": 0` in
+  its JSON, with `{"id": 0, "name": "Other", "other": true}` last in
+  `speakers` (2026-12-06; before, a turn with no name and no `speaker`,
+  which read as a fault in the apps and could not be told from a
+  transcript made without speakers).
 - The constants are core/hold.c's, chosen by hand on four podcasts before
   the 100 were run; none was tuned on the 100.

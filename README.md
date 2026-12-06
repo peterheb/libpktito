@@ -1320,6 +1320,11 @@ With `--srt` or `--vtt`, a change of speaker ends a cue too, and each
 turn's first cue starts with its name, which counts toward the line's 42
 characters; WebVTT names every cue's voice as well, `<v Speaker 1>`.
 
+A voice heard for under a minute takes no number where the numbers are
+needed for others (docs/SHORT_SPEAKERS.md), and the turns of such voices
+are named `Other: `, in the text and the cues, and `<v Other>` in WebVTT:
+one name for what may be several voices, an advertisement's and a clip's.
+
 With `--json`, the document names the `diarizer` and lists the
 `speakers`, and each sentence and each caption carries its speaker's id
 (below, "JSON"): a turn is a run of sentences with one speaker.
@@ -1435,7 +1440,11 @@ Times are seconds, to the millisecond. `segments` are the sentences
 (above, "Sentences"), each with its words; with `--speakers` each is one
 speaker's, and `speaker` is an id in `speakers`, numbered from 1 in the
 order they first say a word. Where a diarizer ran, `diarizer` names it and
-`speakers` is there, `[]` when no one said a word. A sentence's `text` is
+`speakers` is there, `[]` when no one said a word. The words of held voices
+that took no number (above, "Who said what") have `"speaker": 0`, and
+`speakers` then ends with `{"id": 0, "name": "Other", "other": true}`: a
+reader tells Other by the id or by `other`, not by its name, and counts
+the people as the entries without it. A sentence's `text` is
 the model's own, with NeMo's spacing round punctuation, and is not always
 its `words` joined by spaces. A word starts where the model wrote it and
 ends at its last token's end, but never past the end of the chunk it was
