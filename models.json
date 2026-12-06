@@ -697,7 +697,7 @@
       ]
     },
     {
-      "name": "redimnet2-b2-vox2-lm",
+      "name": "redimnet2-b4-vox2-lm",
       "task": "embed",
       "status": "stable",
       "needs": "0.9.9",
@@ -716,11 +716,11 @@
             "kind": "cpu"
           },
           "model": {
-            "file": "redimnet2-b2-vox2-lm.pkf",
-            "bytes": 5699456,
-            "sha256": "70c2e95bbd5c26214ce4fe5c237ee5ef9dd229243825a55861fea7b86837fd30",
+            "file": "redimnet2-b4-vox2-lm.pkf",
+            "bytes": 8539200,
+            "sha256": "2e4efd1dd9ad222b5d0a247b58b53b8be20506af93d6e1f5d259c06f010229a3",
             "made": {
-              "by": "pktito-tools convert, as pktito b012445 writes it"
+              "by": "pktito-tools convert, as pktito 54c04ad writes it"
             }
           }
         }

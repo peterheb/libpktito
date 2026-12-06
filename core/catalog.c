@@ -246,7 +246,7 @@ static const ed_edition model4[] = {
         .kind = ED_CPU,
         .status = ED_STABLE,
         .needs = "0.9.9",
-        .model = { "redimnet2-b2-vox2-lm.pkf", 5699456u, "70c2e95bbd5c26214ce4fe5c237ee5ef9dd229243825a55861fea7b86837fd30" },
+        .model = { "redimnet2-b4-vox2-lm.pkf", 8539200u, "2e4efd1dd9ad222b5d0a247b58b53b8be20506af93d6e1f5d259c06f010229a3" },
     },
 };
 
@@ -288,7 +288,7 @@ const ed_model ed_catalog[] = {
         .n_editions = 1,
     },
     {
-        .name = "redimnet2-b2-vox2-lm",
+        .name = "redimnet2-b4-vox2-lm",
         .about = "a voice as 192 numbers, to tell speakers apart across recordings",
         .task = ED_EMBED,
         .status = ED_STABLE,
