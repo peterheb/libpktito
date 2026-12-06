@@ -2945,8 +2945,8 @@ int main(int argc, char **argv) {
     }
     int rc;
     if (!strcmp(o.cmd, "embed")) {
-        /* the embedder's model by name, -m's or $PKTITO_MODEL's: a preview,
-         * which models/ is not searched for */
+        /* the embedder's model by name, -m's or $PKTITO_MODEL's: models/ is
+         * not searched for it */
         const char *p = o.model ? o.model : utf8_getenv("PKTITO_MODEL");
         if (!p)
             die("pktito-c embed needs a speaker embedder's model: -m FILE.pkf, such as redimnet2-b2-vox2-lm.pkf "

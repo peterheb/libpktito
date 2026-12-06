@@ -699,7 +699,7 @@
     {
       "name": "redimnet2-b2-vox2-lm",
       "task": "embed",
-      "status": "preview",
+      "status": "stable",
       "needs": "0.9.9",
       "about": "a voice as 192 numbers, to tell speakers apart across recordings",
       "by": "Palabra.ai",
