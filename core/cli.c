@@ -2745,7 +2745,9 @@ static int models(const opts *o, const char *argv0) {
             encoder_name(e, name, sizeof name);
             printf("    mkdir %s && aa extract -i %s -d %s && rm %s\n", name, e->encoder.file, name, e->encoder.file);
         }
-        if (e->kind == ED_CPU)
+        /* make models makes NVIDIA's two recognizers (Makefile, models), not
+         * Ultra, the diarizer or the embedder */
+        if (e->kind == ED_CPU && !strncmp(m->name, "parakeet-tdt-", 13))
             printf("  or make models, which converts NVIDIA's checkpoint to the same file (README, \"Try it\")\n");
         char dir[4096];
         int state = 0, at = 0;
