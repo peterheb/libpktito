@@ -61,7 +61,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PKTITO_VERSION "0.9.8"
+#define PKTITO_VERSION "0.9.9"
 
 /* ---------------------------------------------------------------- model --- */
 
