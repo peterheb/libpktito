@@ -4222,3 +4222,91 @@ or a decoder that fits the caches of the threads reading it (this
 entry's, where there are two L3s), or fewer pool runs a token (q, k and
 v as one run, gate and up as one, the attention of one query on the
 calling thread: 0.1 ms of 1.03 at most, not tried).
+
+## 2026-12-07 - Cohere nano's encoder: the passes between the products (hypotheses)
+
+Not kernels': core/cohere_encoder.c's passes. test.wav's encoder is
+0.174 to 0.175 s at 16 threads and 0.68 to 0.69 at 1 (`pktito-c bench`,
+f365e25). By pass, timers round co_encode's calls, one cold run each
+(not committed), at 16 threads, 8 and 1:
+
+| pass | 16 | 8 | 1 |
+| ---- | -- | - | - |
+| products | 0.122 s | 0.109 | 0.531 |
+| queries and keys normed, rotated, packed (qkv_item) | 0.032 | 0.031 | 0.020 |
+| subsampling | 0.020 | 0.019 | 0.042 |
+| quantize | 0.014 | 0.006 | 0.020 |
+| residual add | 0.010 | 0.005 | 0.004 |
+| attention | 0.009 | 0.009 | 0.062 |
+| RMS norms | 0.008 | 0.004 | 0.008 |
+| gate (silu, multiply) | 0.007 | 0.004 | 0.017 |
+
+At 16 threads the passes that are not products are 0.10 s of 0.22, and
+two of them are slower on 16 threads than on 1.
+
+A. qkv_item is a frame an item, and writes that frame's keys into panels
+where 16 frames share each 64 bytes: sixteen threads write the same
+lines. Hypothesis: 16 frames an item, the 16 of a panel's column group,
+takes the pass at 16 threads from 0.032 s to under 0.005 and the encoder
+from 0.175 to about 0.15. Nothing at 1 thread. Same bits: a frame's
+arithmetic is its own.
+
+B. The residual add is a pass on the calling thread over what sixteen
+threads have just written. pk_k_gemm_q8 takes `add`, the residual stream
+as its output: out + v, which co_add's x + r is, the same bits. Hypothesis:
+the last product of each module added into x by the kernel (an int8 matrix
+of one plane; the others as now) takes the 0.010 s away at 16 threads,
+0.004 at 1.
+
+## 2026-12-07 - Cohere nano's encoder: A and B (results: both kept), and C (hypothesis)
+
+9950X, quiet, `pktito-c bench` on test.wav, two runs each, same subtitles:
+
+| | encoder at 16 threads | run at 16 | encoder at 1 |
+| - | - | - | - |
+| f365e25 | 0.174, 0.175 s | 0.411, 0.408 s | 0.682, 0.685 |
+| A: qkv_item 16 frames an item | 0.148, 0.148 | 0.383, 0.384 | 0.682, 0.680 |
+| A and B: the kernel adds the residual | 0.141, 0.140 | 0.384, 0.378 | 0.679, 0.684 |
+
+A is the 0.027 s the hypothesis named. B is 0.007 of the 0.010, and
+nothing at 1 thread, where the hypothesis had 0.004: inside that
+stage's spread there.
+
+C. Every RMS norm is followed by a quantize of what it wrote, and so is
+the feed-forward's gate: a frame an item for the norm (T items of 768
+floats), then 16 frames an item for the quantize, on whichever threads
+take them. Hypothesis: the norm, or the gate, and the quantize of its 16
+frames as one item, the floats still in that core's L1 when they are
+quantized, takes 0.008 s of the 0.029 that the norms, gates and
+quantizes are at 16 threads, and saves half the pool runs. Same bits.
+
+## 2026-12-07 - Cohere nano's encoder: C (result: kept), and the subsampling's items (a trial, kept)
+
+C, the norm or the gate with its quantize as one item of 16 frames: the
+encoder at 16 threads 0.141, 0.140 -> 0.135, 0.135 s; at 1 thread 0.679,
+0.684 -> 0.673, 0.678. The run at 16 threads 0.369, 0.372 s. 0.006 of the
+0.008 the hypothesis named. Same subtitles.
+
+The passes again after A, B and C (timers, warm, the stage's 0.135 s at
+16 threads shared out by them): products 0.092, subsampling 0.017, gate
+and its quantize 0.009, attention 0.009, norms and their quantizes 0.008,
+qkv 0.007. The products are no faster at 16 threads than at 8 (0.52 s at
+1 thread, 0.093 at 8, 0.092 at 16). Parakeet v3 on the same clip: 1.239 s
+at 1 thread, 0.352 at 4, 0.194 at 8, 0.161 at 16, so 7.7 times is what
+sixteen threads give that model here, and this encoder has 5.
+
+The subsampling was 0.037 s at 1 thread and 0.017 at 16: 16 frames an
+item is 16 items for a 20 s chunk, one a thread. Tried before it was
+written down as a hypothesis, which it would have been: more items than
+threads let a thread that finishes early take another, at the cost of
+the edge rows each item makes again.
+
+| CO_SUB_BLOCK | encoder at 16 threads | at 1 |
+| - | - | - |
+| 16 | 0.135, 0.135 s | 0.673, 0.678 |
+| 8 | 0.126, 0.128 | 0.677, 0.680 |
+| 4 | 0.124, 0.122 | 0.681, 0.693 |
+
+8 kept: most of the gain, and nothing a single thread can see. The run
+at 16 threads is 0.366, 0.365 s, where f365e25 was 0.411, 0.408; at 1
+thread 1.068 where it was 1.091, 1.080.

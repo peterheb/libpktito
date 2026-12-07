@@ -210,8 +210,7 @@ static int layer(pk_cohere *c, uint32_t l, uint32_t T, size_t pos) {
     const uint32_t blocks = w->QH * ((T + CO_ATT_BLOCK - 1) / CO_ATT_BLOCK);
     pk_act a;
 
-    co_rms_rows(c, c->dn, c->h, T, H, L->self.norm, w->dec_rms_eps);
-    if (co_quantize(c, &a, c->dn, H, T, H))
+    if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->self.norm, w->dec_rms_eps))
         return -1;
     co_product(c, c->dq, Q, &L->self.q, NULL, &a, c->dn, H, T);
     co_product(c, c->dk, K, &L->self.k, NULL, &a, c->dn, H, T);
@@ -221,11 +220,9 @@ static int layer(pk_cohere *c, uint32_t l, uint32_t T, size_t pos) {
     pk_pool_run(c->pool, att_item, &aj, (int)blocks);
     if (co_quantize(c, &a, c->da, Q, T, Q))
         return -1;
-    co_product(c, c->dr, H, &L->self.o, NULL, &a, c->da, Q, T);
-    co_add(c->h, c->dr, (size_t)T * H);
+    co_product_add(c, c->h, c->dr, H, &L->self.o, NULL, &a, c->da, Q, T);
 
-    co_rms_rows(c, c->dn, c->h, T, H, L->cross.norm, w->dec_rms_eps);
-    if (co_quantize(c, &a, c->dn, H, T, H))
+    if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->cross.norm, w->dec_rms_eps))
         return -1;
     co_product(c, c->dq, Q, &L->cross.q, NULL, &a, c->dn, H, T);
     qnorm_job qj = { c, L->cross.qn };
@@ -234,11 +231,9 @@ static int layer(pk_cohere *c, uint32_t l, uint32_t T, size_t pos) {
     pk_pool_run(c->pool, att_item, &aj, (int)blocks);
     if (co_quantize(c, &a, c->da, Q, T, Q))
         return -1;
-    co_product(c, c->dr, H, &L->cross.o, NULL, &a, c->da, Q, T);
-    co_add(c->h, c->dr, (size_t)T * H);
+    co_product_add(c, c->h, c->dr, H, &L->cross.o, NULL, &a, c->da, Q, T);
 
-    co_rms_rows(c, c->dn, c->h, T, H, L->mlp_n, w->dec_rms_eps);
-    if (co_quantize(c, &a, c->dn, H, T, H))
+    if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->mlp_n, w->dec_rms_eps))
         return -1;
     co_product(c, c->dg, P, &L->gate, NULL, &a, c->dn, H, T);
     co_product(c, c->du, P, &L->up, NULL, &a, c->dn, H, T);
@@ -247,8 +242,7 @@ static int layer(pk_cohere *c, uint32_t l, uint32_t T, size_t pos) {
         c->dg[i] = c->dg[i] * c->du[i];
     if (co_quantize(c, &a, c->dg, P, T, P))
         return -1;
-    co_product(c, c->dr, H, &L->down, NULL, &a, c->dg, P, T);
-    co_add(c->h, c->dr, (size_t)T * H);
+    co_product_add(c, c->h, c->dr, H, &L->down, NULL, &a, c->dg, P, T);
     return 0;
 }
 
@@ -325,8 +319,7 @@ static int head(pk_cohere *c, const float *rows, uint32_t T) {
     pk_act a;
     if (co_grow((void **)&c->logits, &c->logits_cap, (size_t)T * w->V * sizeof(float)))
         return -1;
-    co_rms_rows(c, c->dn, rows, T, w->H, w->dec_norm, w->dec_rms_eps);
-    if (co_quantize(c, &a, c->dn, w->H, T, w->H))
+    if (co_rms_quantize(c, &a, c->dn, rows, T, w->H, w->dec_norm, w->dec_rms_eps))
         return -1;
     co_product(c, c->logits, w->V, &w->head, NULL, &a, c->dn, w->H, T);
     return 0;

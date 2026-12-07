@@ -147,33 +147,34 @@ static void sub_item(void *arg, int item, int th) {
 
 /* -------------------------------------------------------- feed-forward --- */
 
-typedef struct { float *g; const float *u; uint32_t n; } gate_job;
+typedef struct { float *g; const float *u; uint32_t n; const pk_act *act; } gate_job;
 
-/* g = silu(g) * u, 16 frames an item */
+/* g = silu(g) * u, and g as int8 for the product after it: 16 frames an
+ * item */
 static void gate_item(void *arg, int i, int th) {
     (void)th;
     gate_job *j = arg;
-    float *g = j->g + (size_t)i * j->n;
-    const float *u = j->u + (size_t)i * j->n;
-    pk_k_silu(g, j->n);
-    for (uint32_t k = 0; k < j->n; k++)
+    const uint32_t t0 = (uint32_t)i * 16, nt = min32(16, j->act->T - t0);
+    float *g = j->g + (size_t)t0 * j->n;
+    const float *u = j->u + (size_t)t0 * j->n;
+    pk_k_silu(g, (size_t)nt * j->n);
+    for (size_t k = 0; k < (size_t)nt * j->n; k++)
         g[k] = g[k] * u[k];
+    co_quantize_rows(j->act, j->g, j->n, t0, nt);
 }
 
 static int ff(pk_cohere *c, const pk_co_ff *f, uint32_t T) {
     const uint32_t D = c->m->d_model, F = c->m->ff_dim;
     pk_act a;
-    co_rms_rows(c, c->n, c->x, T, D, f->norm, c->w->rms_eps);
-    if (co_quantize(c, &a, c->n, D, T, D))
+    if (co_rms_quantize(c, &a, c->n, c->x, T, D, f->norm, c->w->rms_eps))
         return -1;
     co_product(c, c->g, F, &f->gate, f->gate_b, &a, c->n, D, T);
     co_product(c, c->u, F, &f->up, f->up_b, &a, c->n, D, T);
-    gate_job gj = { c->g, c->u, F };
-    pk_pool_run(c->pool, gate_item, &gj, (int)T);
-    if (co_quantize(c, &a, c->g, F, T, F))
+    if (co_act(c, &a, T, F))                /* after the products: it is their input's room too */
         return -1;
-    co_product(c, c->r, D, &f->down, f->down_b, &a, c->g, F, T);    /* the 0.5 is in down */
-    co_add(c->x, c->r, (size_t)T * D);
+    gate_job gj = { c->g, c->u, F, &a };
+    pk_pool_run(c->pool, gate_item, &gj, (int)((T + 15) / 16));
+    co_product_add(c, c->x, c->r, D, &f->down, f->down_b, &a, c->g, F, T);    /* the 0.5 is in down */
     return 0;
 }
 
@@ -188,11 +189,9 @@ typedef struct { pk_cohere *c; const pk_co_enc *L; uint32_t T, Tp; } att_job;
  *   key (frame j, dim d)    kp + h Tp dk + ((j / 16) dk + d) 16 + j % 16
  *   value (frame j, dim d)  vp + h T dk  + ((d / 16) T + j) 16 + d % 16
  */
-static void qkv_item(void *arg, int it, int th) {
-    (void)th;
-    att_job *j = arg;
+static void qkv_frame(att_job *j, uint32_t t) {
     pk_cohere *c = j->c;
-    const uint32_t D = c->m->d_model, H = c->m->n_heads, dk = D / H, t = (uint32_t)it, T = j->T;
+    const uint32_t D = c->m->d_model, H = c->m->n_heads, dk = D / H, T = j->T;
     const float *rc = c->rc + (size_t)t * (dk / 2), *rs = c->rs + (size_t)t * (dk / 2);
     const float eps = c->w->rms_eps;
     for (uint32_t h = 0; h < H; h++) {
@@ -208,6 +207,16 @@ static void qkv_item(void *arg, int it, int th) {
             vp[((size_t)(d / 16) * T + t) * 16 + d % 16] = v[d];
         }
     }
+}
+
+/* 16 frames an item: the 16 whose keys share a panel's lines, which a
+ * frame an item had sixteen threads writing at once (the pass 0.032 s of
+ * test.wav at 16 threads, 0.020 at 1: backend/avx2/CLIMB.md, 2026-12-07) */
+static void qkv_item(void *arg, int it, int th) {
+    (void)th;
+    att_job *j = arg;
+    for (uint32_t t = (uint32_t)it * 16; t < min32(((uint32_t)it + 1) * 16, j->T); t++)
+        qkv_frame(j, t);
 }
 
 /* One head over CO_ATT_BLOCK queries: score(i, j) = q_i . k_j / sqrt(dk),
@@ -232,19 +241,17 @@ static void att_item(void *arg, int item, int th) {
 static int attention(pk_cohere *c, const pk_co_enc *L, uint32_t T) {
     const uint32_t D = c->m->d_model, H = c->m->n_heads;
     pk_act a;
-    co_rms_rows(c, c->n, c->x, T, D, L->att_n, c->w->rms_eps);
-    if (co_quantize(c, &a, c->n, D, T, D))
+    if (co_rms_quantize(c, &a, c->n, c->x, T, D, L->att_n, c->w->rms_eps))
         return -1;
     co_product(c, c->q, D, &L->q, NULL, &a, c->n, D, T);
     co_product(c, c->k, D, &L->k, NULL, &a, c->n, D, T);
     co_product(c, c->v, D, &L->v, NULL, &a, c->n, D, T);
     att_job aj = { c, L, T, up16(T) };
-    pk_pool_run(c->pool, qkv_item, &aj, (int)T);
+    pk_pool_run(c->pool, qkv_item, &aj, (int)((T + 15) / 16));
     pk_pool_run(c->pool, att_item, &aj, (int)(H * ((T + CO_ATT_BLOCK - 1) / CO_ATT_BLOCK)));
     if (co_quantize(c, &a, c->o, D, T, D))
         return -1;
-    co_product(c, c->r, D, &L->o, L->o_b, &a, c->o, D, T);
-    co_add(c->x, c->r, (size_t)T * D);
+    co_product_add(c, c->x, c->r, D, &L->o, L->o_b, &a, c->o, D, T);
     return 0;
 }
 
@@ -274,8 +281,7 @@ static void dw_item(void *arg, int i, int th) {
 static int convolution(pk_cohere *c, const pk_co_enc *L, uint32_t T) {
     const uint32_t D = c->m->d_model;
     pk_act a;
-    co_rms_rows(c, c->n, c->x, T, D, L->conv_n, c->w->rms_eps);
-    if (co_quantize(c, &a, c->n, D, T, D))
+    if (co_rms_quantize(c, &a, c->n, c->x, T, D, L->conv_n, c->w->rms_eps))
         return -1;
     co_product(c, c->u, 2 * D, &L->pw1, L->pw1_b, &a, c->n, D, T);
     glu_job gj = { c->n, c->u, T, D };
@@ -284,8 +290,7 @@ static int convolution(pk_cohere *c, const pk_co_enc *L, uint32_t T) {
     pk_pool_run(c->pool, dw_item, &dj, (int)((D + 63) / 64));
     if (co_quantize(c, &a, c->o, D, T, D))
         return -1;
-    co_product(c, c->r, D, &L->pw2, L->pw2_b, &a, c->o, D, T);
-    co_add(c->x, c->r, (size_t)T * D);
+    co_product_add(c, c->x, c->r, D, &L->pw2, L->pw2_b, &a, c->o, D, T);
     return 0;
 }
 

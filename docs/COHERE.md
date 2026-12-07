@@ -195,19 +195,25 @@ reference's own times are).
 
 ## Speed
 
-tests/data/test.wav, 60 s in three chunks, 180 tokens, the 9950X with
-other work on it (load 4 to 7), so within a few percent:
+tests/data/test.wav, 60 s in three chunks, 180 tokens, a quiet 9950X,
+2026-12-07, with the words' times:
 
-| | 16 threads | 1 thread | peak memory |
-|---|---|---|---|
-| Cohere nano | 0.40 s (150x) | 1.00 s (60x) | 619 MB |
-| Parakeet v3 | 0.165 s (363x) | 1.24 s (48x) | 810 MB |
+| | 16 threads | 1 thread |
+|---|---|---|
+| Cohere nano | 0.365 s (164x) | 1.068 s (56x) |
+| Parakeet v3 | 0.161 s (374x) | 1.239 s (48x) |
+
+Nano's peak is 634 MB, of which the file is 502. At 16 threads: encoder 0.127 s, tokens 0.191 (1.06 ms each), word times
+0.018. At 1: encoder 0.678, tokens 0.264 (1.47 ms), word times 0.076.
 
 Nano's encoder is the smaller, and on one thread the whole run is faster
-than Parakeet's. On sixteen it is 2.4 times slower, and half of it is the
-tokens: encoder 0.178 s, tokens 0.196 s at 1.09 ms each, against 1.48 ms on
-one thread. A token is one column through 75 M weights, which sixteen
-threads make a quarter faster and no more.
+than Parakeet's. On sixteen it is 2.3 times slower, and half of it is the
+tokens. A token is one column through 73 MB of int8 weights, each read
+once, and that is the memory's work, not the kernels': two threads read
+them as fast as sixteen (1.21 ms a token at 2 threads, 1.09 at 16), and
+one core multiplies a column at 164 GB/s of weights from its cache and 55
+to 60 from memory (backend/avx2/CLIMB.md, 2026-12-07, which also has the
+encoder's climb, from 0.175 s to 0.127 at 16 threads).
 
 ## The larger model
 
@@ -234,27 +240,30 @@ test.wav: 1.23 s on 16 threads (49x; encoder 0.697 s, tokens 0.488 s at
 variants were not measured: int8 everywhere is nano's choice carried over,
 and held.
 
-## What a climb would start from
+## What a climb has, and would start from
 
-This encoder is written to be checked, not yet to be fast: its passes are
-whole and one after another where core/encoder.c fuses a norm into the
-quantize after it and an activation into its product's tiles. None of the
-following is measured:
+Done, on the 9950X (backend/avx2/CLIMB.md, 2026-12-07): the CTC head for
+the transcript's rows alone; the queries' and keys' pass 16 frames an
+item; the residual added by the last product's kernel; a norm, or the
+feed-forward's gate, and its quantize as one item; the subsampling 8
+frames an item. Tried and rejected: a token's products with each thread
+its own rows of every matrix, faster on the 9950X's two caches and slower
+on a 12900HK.
 
+Not measured on Arm, where every one of those is still to be confirmed.
+Not tried:
+
+- the products are no faster at 16 threads than at 8 (0.092 s of the
+  encoder's 0.127), where Parakeet's gain a fifth;
 - the RMS norm and the head norm of queries and keys are C in core, in
-  PK_LANES order; they want a kernel in backend/kernels.h, and the norm
-  fused into the quantize as Parakeet's layer norm is;
+  PK_LANES order; they want a kernel in backend/kernels.h;
 - the feed-forward's gate and up products read the same int8 input and
   could be one product of 2F rows with the SiLU and the multiply in its
   tiles;
-- a token: twelve products of one column a layer through the pool, where
-  the kernels' tiles are shaped for many columns. A one-column int8
-  product, the layers' passes on the calling thread, and the head's 16384
-  rows split over the pool are the candidates;
-- the subsampling recomputes a block's edge rows, and holds 4.4 MB a
-  thread where core/encoder.c's three rows stay in L2;
-- attention has no position product any more, and its rotation is scalar
-  C.
+- a token's pool runs: q, k and v as one, gate and up as one, the
+  attention of one query on the calling thread, about 0.1 ms of 1.06;
+- the subsampling recomputes an item's edge rows, and holds 4.4 MB a
+  thread where core/encoder.c's three rows stay in L2.
 
 ## What a merge still needs
 

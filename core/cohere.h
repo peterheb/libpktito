@@ -20,9 +20,14 @@
 /* Activations are int8 in blocks of this many inputs, as Parakeet's
  * encoder's are (README, "Why int8") */
 #define CO_QB 32
-/* Encoder frames an item of the subsampling makes, and queries an item of
- * an attention takes */
-#define CO_SUB_BLOCK 16
+/* Encoder frames an item of the subsampling makes: 8, so that a 20 s chunk
+ * is 32 items and not 16, one a thread on a 9950X with nothing for the
+ * thread that finishes early (the encoder of test.wav 0.135 s at 16
+ * frames, 0.127 at 8 and 0.123 at 4 on 16 threads; 0.675, 0.678 and
+ * 0.687 on 1, an item's edge rows being made again by its neighbour:
+ * backend/avx2/CLIMB.md, 2026-12-07). And the queries an item of an
+ * attention takes. */
+#define CO_SUB_BLOCK 8
 #define CO_ATT_BLOCK 16
 /* The longest chunk, in seconds: the checkpoint's own (max_audio_clip_s) */
 #define CO_MAX_CHUNK_S 35
@@ -127,11 +132,30 @@ int co_grow(void **p, size_t *cap, size_t bytes);
  * -1 out of memory. */
 int co_quantize(pk_cohere *c, pk_act *act, const float *x, size_t xs, uint32_t T, uint32_t n);
 
+/* The RMS norm of T rows of n (co_rms) into out, and out as int8 in act:
+ * co_rms_rows and co_quantize in one pass, 16 rows an item, each quantized
+ * by the thread that normed it. 0, or -1 out of memory. */
+int co_rms_quantize(pk_cohere *c, pk_act *act, float *out, const float *x, uint32_t T, uint32_t n,
+                    const float *w, float eps);
+
+/* act's room for T columns of n (0, or -1), and its columns [t0, t0 + nt)
+ * from x's rows: what co_quantize does, for a pass that quantizes its own
+ * rows as it makes them */
+int co_act(pk_cohere *c, pk_act *act, uint32_t T, uint32_t n);
+void co_quantize_rows(const pk_act *act, const float *x, size_t xs, uint32_t t0, uint32_t nt);
+
 /* out[t os + r] = m x(t) + bias, over the pool. act is x as int8
  * (co_quantize), read where m is int8; x the floats, read where it is
  * float32. */
 void co_product(pk_cohere *c, float *out, size_t os, const pk_mat *m, const float *bias,
                 const pk_act *act, const float *x, size_t xs, uint32_t T);
+
+/* x[t os + r] += m in(t) + bias: a module's last product, onto the
+ * residual stream. An int8 matrix of one plane is added by the kernel as
+ * it is made; any other is made in tmp, [T][os], and added from there:
+ * the same bits, x + (m in + bias). */
+void co_product_add(pk_cohere *c, float *x, float *tmp, size_t os, const pk_mat *m, const float *bias,
+                    const pk_act *act, const float *in, size_t xs, uint32_t T);
 
 /* The same on the calling thread, for T columns of its own (an item of the
  * subsampling's): aq and ad its room for them as int8 */

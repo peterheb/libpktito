@@ -42,6 +42,26 @@ int co_quantize(pk_cohere *c, pk_act *act, const float *x, size_t xs, uint32_t T
     return 0;
 }
 
+int co_act(pk_cohere *c, pk_act *act, uint32_t T, uint32_t n) {
+    if (co_grow((void **)&c->aq, &c->aq_cap, (size_t)T * n)
+        || co_grow((void **)&c->ad, &c->ad_cap, (size_t)T * (n / CO_QB) * sizeof(float)))
+        return -1;
+    act->q = c->aq;
+    act->d = c->ad;
+    act->n = n;
+    act->qb = CO_QB;
+    act->T = T;
+    return 0;
+}
+
+void co_quantize_rows(const pk_act *act, const float *x, size_t xs, uint32_t t0, uint32_t nt) {
+    pk_act sub = *act;
+    sub.q += (size_t)t0 * sub.n;
+    sub.d += (size_t)t0 * (sub.n / sub.qb);
+    sub.T = nt;
+    pk_k_quantize(&sub, x + t0 * xs, xs);
+}
+
 /* A float32 matrix's product: 64 of its rows over every column an item */
 typedef struct {
     float *out;
@@ -69,6 +89,17 @@ void co_product(pk_cohere *c, float *out, size_t os, const pk_mat *m, const floa
     pk_gemm_on(c->pool, NULL, out, os, &m->q, bias, act, 0, NULL, NULL);
     if (m->lo.q)                        /* the second plane, added to the first's */
         pk_gemm_on(c->pool, NULL, out, os, &m->lo, NULL, act, 1, NULL, NULL);
+}
+
+void co_product_add(pk_cohere *c, float *x, float *tmp, size_t os, const pk_mat *m, const float *bias,
+                    const pk_act *act, const float *in, size_t xs, uint32_t T) {
+    if (!m->f && !m->lo.q) {
+        pk_gemm_on(c->pool, NULL, x, os, &m->q, bias, act, 1, NULL, NULL);
+        return;
+    }
+    co_product(c, tmp, os, m, bias, act, in, xs, T);
+    for (uint32_t t = 0; t < T; t++)
+        co_add(x + (size_t)t * os, tmp + (size_t)t * os, m->rows);
 }
 
 void co_product_here(float *out, size_t os, const pk_mat *m, const float *bias, const float *x,
@@ -105,6 +136,31 @@ static void rms_item(void *arg, int i, int th) {
     (void)th;
     rms_job *j = arg;
     co_rms(j->out + (size_t)i * j->n, j->x + (size_t)i * j->n, j->n, j->w, j->eps);
+}
+
+typedef struct { rms_job r; const pk_act *act; } rmsq_job;
+
+static void rmsq_item(void *arg, int i, int th) {
+    rmsq_job *j = arg;
+    const uint32_t t0 = (uint32_t)i * 16, nt = j->act->T - t0 < 16 ? j->act->T - t0 : 16;
+    for (uint32_t t = t0; t < t0 + nt; t++)
+        rms_item(&j->r, (int)t, th);
+    co_quantize_rows(j->act, j->r.out, j->r.n, t0, nt);
+}
+
+/* A norm's floats are quantized while they are in the cache of the core
+ * that wrote them, and a module's norm and quantize are one pool run:
+ * backend/avx2/CLIMB.md, 2026-12-07, C */
+int co_rms_quantize(pk_cohere *c, pk_act *act, float *out, const float *x, uint32_t T, uint32_t n,
+                    const float *w, float eps) {
+    if (co_act(c, act, T, n))
+        return -1;
+    rmsq_job j = { { x, out, n, w, eps }, act };
+    if (T <= 16)
+        rmsq_item(&j, 0, 0);
+    else
+        pk_pool_run(c->pool, rmsq_item, &j, (int)((T + 15) / 16));
+    return 0;
 }
 
 void co_rms_rows(pk_cohere *c, float *out, const float *x, uint32_t T, uint32_t n, const float *w,
