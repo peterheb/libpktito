@@ -4149,3 +4149,76 @@ measures them): the float32 file 10667 of 10678 words on the reference's
 frames, as before, the same 11 off; the int8 file 10443 where it was
 10441. test.wav's subtitles are the same bytes. What is left of word
 times at 1 thread is the boundary head, 3.5 G float32 MACs.
+
+## 2026-12-07 - Cohere nano: a token's products, each thread its own rows (hypothesis)
+
+Not a kernel's change: how core/cohere_decoder.c hands a token's products
+to the pool. The tokens are 0.19 s of test.wav's 0.41 s at 16 threads
+(1.03 to 1.06 ms each, 180 of them) and 1.50 ms each at 1.
+
+A token is one column through the decoder's matrices: 14 MB a layer in
+int8 and the head's 16.8 MB, 73 MB in all, each byte one MAC. One column
+through an int8 matrix on one core of the 9950X (a loop of pk_k_gemm_q8,
+1024 inputs, blocks of 32, best of 7, not committed): 164 GMAC/s over
+0.5 MB that stays in L2, 55 to 60 over 134 MB. 73 MB at 55 GB/s is
+1.3 ms: at 1 thread a token is the memory's speed, not the kernel's. At
+16 threads it is 71 GB/s, and the larger model's token (129 MB, 2.71 ms)
+48 GB/s.
+
+The pool deals items from a counter, so which thread takes which rows of
+a matrix differs token to token, and each core's cache sees all 73 MB go
+by. The 9950X has 1 MB of L2 a core and 32 MB of L3 for each eight: 80 MB
+in all, 5 MB a core, where a sixteenth of the decoder is 4.6 MB.
+
+Hypothesis: with a token's products cut into as many runs of rows as
+there are threads, and thread i taking run i of every matrix at every
+token (any other run only when its own is taken or done), the weights
+stay in the caches of the cores that read them, and a token at 16 threads
+goes from 1.03 ms toward the 0.45 ms that 164 GMAC/s a core would allow
+were it one core's work, at least to 0.7 ms. Nothing at 1 thread. The
+outputs are the same bits: an element is still computed whole by one
+call of the kernel, on whole panels. Threads are not pinned; the gain
+needs the system to leave them where they are, which is to be seen.
+
+## 2026-12-07 - Cohere nano: a token's products, each thread its own rows (result: rejected)
+
+co_product for fewer than 16 columns cut each int8 matrix into one run of
+panels a thread, an item taking its thread's run if free and the next free
+one otherwise (a run went to another thread 589 times in 108,000). Same
+subtitles. `pktito-c bench` on test.wav, default threads:
+
+| board | run before | after | a token before | after |
+| ----- | ---------- | ----- | -------------- | ----- |
+| 9950X, 16 threads, avx512-vnni | 0.411, 0.408 s | 0.387, 0.378 | 1.06, 1.05 ms | 0.88, 0.85 |
+| 12900HK, 14 threads, avx2-vnni | 1.042, 1.037, 1.042 | 1.064, 1.060, 1.054 | 2.31 | 2.40, 2.40, 2.38 |
+
+7% of the run on the 9950X, where the hypothesis asked for 0.7 ms a token
+and got 0.86; 1.8% slower on the 12900HK, whose 24 MB of L3 holds a third
+of the decoder however it is dealt and whose E-cores are given a P-core's
+share. Rejected: a gain on one board and a loss on the other, and telling
+them apart at run time needs the caches' sizes, which core/os.c does not
+read.
+
+What the measurements say of a token on the 9950X, for whoever comes
+back to it (timers round layer()'s calls, and PK_TOK_ACTIVE to set the
+pool's active threads for the tokens; neither committed):
+
+- it is the memory's work at any thread count: with the items dealt,
+  1.48 ms a token at 1 thread, 1.21 at 2, 1.14 at 4, 1.19 at 8, 1.00 at
+  12, 1.09 at 16. Two threads read the 73 MB as fast as sixteen;
+- with each thread its own rows, 1.21 at 2, 1.15 at 4, 1.14 at 8, 0.91
+  at 12, 0.85 at 16: no gain until the threads are on both halves of the
+  chip, each half's L3 then asked for 36 MB of weights and not 73;
+- of a 0.86 ms token, the layers' 52 products are 0.56 ms (10.8 us
+  each, for 65 KB of weights a thread), the head 0.13, the attention's
+  three pool runs a layer 0.15, the norms and quantizes 0.02;
+- an empty pool run of 16 items at 16 threads is 2.6 us (0.95 at 8,
+  0.45 at 4): 52 products and 12 attention runs are 0.17 ms a token of
+  dispatch alone.
+
+So the kernels are not what a token waits for. What would move it is
+fewer bytes a token (nothing here: the weights are int8 and read once),
+or a decoder that fits the caches of the threads reading it (this
+entry's, where there are two L3s), or fewer pool runs a token (q, k and
+v as one run, gate and up as one, the attention of one query on the
+calling thread: 0.1 ms of 1.03 at most, not tried).
