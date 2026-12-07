@@ -4,7 +4,7 @@ An experiment, on the branch `cohere`: Cohere's Transcribe 2 Nano
 (CohereLabs/cohere-transcribe-2.0-nano, Apache-2.0, 14 languages) converted
 to a `.pkf` and run by `pktito-c`, text only. What is here is the model, a
 quantization chosen by measurement, and the numbers; what a merge still
-needs is at the end.
+needs is at the end. The larger model has a section of its own.
 
     pktito-tools cohere cohere-transcribe-2.0-nano/ silero_vad.onnx nano.pkf
     pktito-c -m nano.pkf talk.wav                  the model tells the language
@@ -107,6 +107,21 @@ tokens: encoder 0.178 s, tokens 0.196 s at 1.09 ms each, against 1.48 ms on
 one thread. A token is one column through 75 M weights, which sixteen
 threads make a quarter faster and no more.
 
+## The larger model
+
+CohereLabs/cohere-transcribe-2.0 goes through the same converter and the
+same code: an encoder of 48 blocks of 1280 and a decoder of 8 layers of
+1024, where nano is 24 of 768 and 4. Int8 everywhere it is 2139.1 MB. The
+same 499 recordings against its own float32 run, the same day and machine:
+10 transcripts changed, WER 2.04% against float32's 2.02%, log p a token
+-0.0136, 11 flips. On the six sets together nano's int8 file is 2.86%,
+this one 2.04%, and Parakeet v3's 3.29% (355 of 10801 words).
+
+test.wav: 1.23 s on 16 threads (49x; encoder 0.697 s, tokens 0.488 s at
+2.71 ms each) and 4.09 s on one (14.7x), 2.3 GB at its peak. Its other
+variants were not measured: int8 everywhere is nano's choice carried over,
+and held.
+
 ## What a climb would start from
 
 This encoder is written to be checked, not yet to be fast: its passes are
@@ -140,7 +155,5 @@ following is measured:
 - The recording's cut: this uses pk_chunks at 30 s, as Parakeet does; the
   checkpoint's processor cuts at the quietest tenth of a second in the last
   5 s of each 35 s. Not compared on long recordings.
-- The larger model (cohere-transcribe-2.0): the converter reads its shapes
-  from the config and has not been run on it.
 - tests: `make check-c` and `make check` know nothing of this model; a
   golden transcript for a Cohere file belongs in them.
