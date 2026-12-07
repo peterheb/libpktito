@@ -1,0 +1,146 @@
+# Cohere Transcribe 2 on pktito's engine
+
+An experiment, on the branch `cohere`: Cohere's Transcribe 2 Nano
+(CohereLabs/cohere-transcribe-2.0-nano, Apache-2.0, 14 languages) converted
+to a `.pkf` and run by `pktito-c`, text only. What is here is the model, a
+quantization chosen by measurement, and the numbers; what a merge still
+needs is at the end.
+
+    pktito-tools cohere cohere-transcribe-2.0-nano/ silero_vad.onnx nano.pkf
+    pktito-c -m nano.pkf talk.wav                  the model tells the language
+    pktito-c -m nano.pkf --language de talk.wav    or is told it
+    pktito-c -m nano.pkf --clean talk.wav          fillers and repeats left out
+    pktito-c bench -m nano.pkf talk.wav
+
+## The model, beside Parakeet
+
+The features are NeMo's, core/mel.c's, with one thing more (below). The
+encoder is a FastConformer like Parakeet's with four parts changed
+(core/cohere_encoder.c): SiLU for ReLU in the subsampling, RMS norms for
+layer norms, a gated feed-forward of three matrices for two, and rotary
+positions on the attention's queries and keys in place of the
+relative-position matrix. Nano's is 24 blocks of 768; Parakeet v3's is 24
+of 1024.
+
+The decoder is the difference. Parakeet's is a transducer: an LSTM and a
+joint that walk the encoder's frames once, with a state of fixed size, and
+give each token the frame it was written at. Cohere's is a 4-layer
+Transformer of 1024 that starts from a prompt of six tokens (the language,
+or "tell it yourself"; verbatim or clean) and writes a token at a time,
+reading every frame through cross-attention at each (core/cohere_decoder.c).
+So it takes a language and a style where Parakeet takes neither; its memory
+grows with the chunk and the tokens written (8.4 MB of self-attention keys
+and values at the file's 512 tokens, 14.4 MB of cross-attention at 35 s);
+a chunk is 35 s at most; and a token has no time of its own: the
+checkpoint's word times come from two more heads on the encoder
+(`aux_ctc.*`, a CTC head at layer 8 and a boundary head at layer 18) and an
+alignment pass, which this branch leaves out of the file.
+
+## What the reference is
+
+transformers' float32 run of the checkpoint (tools/cohere_golden.py), over
+499 recordings: tools/corpus.py's ls200 and its FLEURS sets for de, es, fr,
+it and pl (one Italian recording is over 35 s and left out), the language
+told. tools/cohere_quantcheck.py runs a `.pkf` over the same recordings
+through tests/cocheck and reports the transcripts whose tokens differ, WER,
+and with the decoder made to follow the reference's tokens, the log
+probability it gives them and the tokens it would have written otherwise.
+
+## The dither
+
+Cohere's feature extractor adds 1e-5 of Gaussian noise to the samples, from
+torch's generator seeded with the chunk's length. pktito does not make it.
+With it turned off in transformers, 2 of the 499 transcripts change (a
+comma and a semicolon) and WER does not move (2.83%); and against that run
+this engine with every matrix in float32 writes the same tokens on all 499.
+So the engine computes the model, and the noise is worth two punctuation
+marks in 499 recordings.
+
+## The quantization: int8 everywhere
+
+Measured 2026-12-07 on a Ryzen 9950X (avx512-vnni), against the float32
+reference with its dither, 499 recordings and 20309 tokens:
+
+| file | size | transcripts changed | WER | WER against float32 | log p a token | flips |
+|---|---|---|---|---|---|---|
+| float32 (transformers) | 912 MB bf16 | | 2.83% | | | |
+| every matrix float32 | 1838 MB | 2 | 2.83% | 0.00% | -0.0208 | 2 |
+| **every matrix int8** | **448 MB** | 14 | 2.86% | 0.05% | -0.0209 | 14 |
+| encoder int8, decoder float32 | 768 MB | 11 | 2.86% | 0.04% | -0.0209 | 12 |
+| encoder float32, decoder int8 | 1518 MB | 11 | 2.84% | 0.06% | -0.0208 | 11 |
+| int8, decoder feed-forward two planes | 485 MB | 10 | 2.85% | 0.05% | -0.0209 | 10 |
+| int8, decoder two planes | 549 MB | 13 | 2.84% | 0.07% | -0.0209 | 14 |
+
+Int8 is Parakeet's: a scale a row for the weights, activations in blocks of
+32. It changes 12 transcripts more than float32 does in 499, by a comma, a
+capital or a digit group in the ones read, moves WER by 0.03 of a point,
+and leaves the model as sure of the reference's tokens as float32 is. A
+second int8 plane on the decoder buys nothing that 499 recordings can see. The file is every
+matrix int8, 447.6 MB.
+
+By set, the int8 file, and Parakeet v3's int8 file on the same recordings
+(tests/wercheck.py; 60 of Italian where Cohere has 59). The sets are 1100
+to 4200 words, so a set's difference is a handful of words:
+
+| set | Cohere nano | Parakeet v3 |
+|---|---|---|
+| ls200 | 1.66% | 1.89% |
+| fleurs de | 3.97% | 5.14% |
+| fleurs es | 2.31% | 2.53% |
+| fleurs fr | 4.01% | 5.06% |
+| fleurs it | 2.84% | 3.47% |
+| fleurs pl | 5.31% | 4.87% |
+
+## Speed
+
+tests/data/test.wav, 60 s in three chunks, 180 tokens, the 9950X with
+other work on it (load 4 to 7), so within a few percent:
+
+| | 16 threads | 1 thread | peak memory |
+|---|---|---|---|
+| Cohere nano | 0.40 s (150x) | 1.00 s (60x) | 619 MB |
+| Parakeet v3 | 0.165 s (363x) | 1.24 s (48x) | 810 MB |
+
+Nano's encoder is the smaller, and on one thread the whole run is faster
+than Parakeet's. On sixteen it is 2.4 times slower, and half of it is the
+tokens: encoder 0.178 s, tokens 0.196 s at 1.09 ms each, against 1.48 ms on
+one thread. A token is one column through 75 M weights, which sixteen
+threads make a quarter faster and no more.
+
+## What a climb would start from
+
+This encoder is written to be checked, not yet to be fast: its passes are
+whole and one after another where core/encoder.c fuses a norm into the
+quantize after it and an activation into its product's tiles. None of the
+following is measured:
+
+- the RMS norm and the head norm of queries and keys are C in core, in
+  PK_LANES order; they want a kernel in backend/kernels.h, and the norm
+  fused into the quantize as Parakeet's layer norm is;
+- the feed-forward's gate and up products read the same int8 input and
+  could be one product of 2F rows with the SiLU and the multiply in its
+  tiles;
+- a token: twelve products of one column a layer through the pool, where
+  the kernels' tiles are shaped for many columns. A one-column int8
+  product, the layers' passes on the calling thread, and the head's 16384
+  rows split over the pool are the candidates;
+- the subsampling recomputes a block's edge rows, and holds 4.4 MB a
+  thread where core/encoder.c's three rows stay in L2;
+- attention has no position product any more, and its rotation is scalar
+  C.
+
+## What a merge still needs
+
+- docs/MEMORY_SAFETY.md's part: a tiny "cohere-asr" file and its cases in
+  tests/pkfcheck, and the fuzz corpus. The loader's checks are written
+  (core/model.c, bind_cohere) and `make check-sanitize` passes, but no
+  malformed Cohere file has been thrown at them.
+- Word times: the `aux_ctc.*` heads in the file, and the alignment, before
+  --json, --srt, --vtt, captions, or speakers can take this model.
+- The recording's cut: this uses pk_chunks at 30 s, as Parakeet does; the
+  checkpoint's processor cuts at the quietest tenth of a second in the last
+  5 s of each 35 s. Not compared on long recordings.
+- The larger model (cohere-transcribe-2.0): the converter reads its shapes
+  from the config and has not been run on it.
+- tests: `make check-c` and `make check` know nothing of this model; a
+  golden transcript for a Cohere file belongs in them.

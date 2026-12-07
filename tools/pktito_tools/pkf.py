@@ -24,7 +24,14 @@ PARAM = struct.Struct("<32sI4s")
 TENSOR = struct.Struct("<48sII2IQQ2Q")
 assert HEADER.size == 256 and PARAM.size == 40 and TENSOR.size == 96
 
-PIECE_TYPES = {1: "normal", 2: "unknown", 3: "control", 4: "user", 5: "unused"}
+PIECE_TYPES = {
+    1: "normal",
+    2: "unknown",
+    3: "control",
+    4: "user",
+    5: "unused",
+    6: "byte",
+}
 
 
 def _align(n):

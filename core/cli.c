@@ -172,6 +172,10 @@ static const char *usage_options =
     "                      name: a Core ML model (.mlmodelc) or a QNN graph (.qnn)\n"
     "      --max-chunk S   longest chunk, in seconds (30.72); longer audio is cut\n"
     "                      at pauses\n"
+    "      --language CODE with a Cohere Transcribe model: the language spoken,\n"
+    "                      such as en; without it the model tells\n"
+    "      --clean         with a Cohere Transcribe model: leave out fillers and\n"
+    "                      repeats\n"
     "      --no-retry      don't retranscribe speech that gave no words\n"
     "      --no-context    don't extend a cut made mid-sentence\n"
     "                      (with --no-retry: each chunk exactly as NeMo has it)\n"
@@ -213,6 +217,8 @@ typedef struct {
     int nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, all;   /* subs: SUBS_SRT or SUBS_VTT */
     int speakers, dev;               /* dev: 0, pktito-c's choice, or DEV_CPU, DEV_GPU, DEV_NPU */
     int cosine;
+    const char *language;            /* --language's code, for a Cohere model */
+    int clean;                       /* --clean */
     double max_chunk, pause_ms, at, seconds;
 } opts;
 
@@ -321,6 +327,8 @@ static void parse(int argc, char **argv, opts *o) {
         }
         else if (!strcmp(a, "--speakers")) o->speakers = 1;
         else if (!strcmp(a, "--cosine")) o->cosine = 1;
+        else if (!strcmp(a, "--language")) { if (!v) bad("%s wants a code, such as en", a); o->language = v; i++; }
+        else if (!strcmp(a, "--clean")) o->clean = 1;
         else if (!strcmp(a, "--at")) { o->at = num(a, v, 0, 1e6); if (!o->cut) o->cut = a; i++; }
         else if (!strcmp(a, "--seconds")) { o->seconds = num(a, v, 0.01, 600); if (!o->cut) o->cut = a; i++; }
         else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o->threads = (int)num(a, v, 1, 256); i++; }
@@ -2898,6 +2906,12 @@ static int info(pk_model *m) {
         if (pk_model_speakers(m)) {
             printf("speakers  %d, a row of probabilities every %g ms\n", pk_model_speakers(m),
                    pk_model_frame_seconds(m) * 1e3);
+        } else if (pk_model_cohere(m)) {
+            pk_cohere_info ci;
+            pk_cohere_describe(m, &ci);
+            printf("decoder   %u Transformer layers of %u, %u heads reading %u of keys, feed-forward %u; "
+                   "%u tokens, %u a chunk at most\n", ci.layers, ci.hidden, ci.heads, ci.kv_heads, ci.mlp,
+                   mi.vocab, ci.max_tokens);
         } else {
             printf("decoder   %u-unit LSTM x %u, joint %u; %u tokens and blank; durations",
                    mi.pred_hidden, mi.pred_layers, mi.joint_hidden, mi.vocab);
@@ -2935,6 +2949,100 @@ static int info(pk_model *m) {
             printf("  %-16s %s\n", k, v);
     }
     return 0;
+}
+
+/* ------------------------------------------------- Cohere Transcribe 2 --- */
+
+typedef struct { const opts *o; int quiet; size_t tokens, chunks; double audio; } cohere_out;
+
+/* A chunk's text on a line of its own; with -v, its place and tokens too */
+static int cohere_chunk(void *arg, const pk_cohere_chunk *c) {
+    cohere_out *out = arg;
+    out->tokens += c->n_ids;
+    out->chunks++;
+    out->audio += (double)(c->at.end - c->at.start) / 16000;
+    if (out->quiet)
+        return 0;
+    if (out->o->verbose) {
+        fprintf(stderr, "pktito-c: chunk %zu of %zu, %.2f to %.2f s, %zu tokens:", c->i + 1, c->n,
+                (double)c->at.start / 16000, (double)c->at.end / 16000, c->n_ids);
+        for (size_t i = 0; i < c->n_ids; i++)
+            fprintf(stderr, " %u", (unsigned)c->ids[i]);
+        fputc('\n', stderr);
+    }
+    if (c->text[0])
+        puts(c->text);
+    fflush(stdout);
+    return 0;
+}
+
+/* A Cohere Transcribe 2 model's commands (docs/COHERE.md): a file's text, a
+ * chunk a line, and bench. An experiment's: no words' times, so none of
+ * --json, --srt, --vtt, --speakers and --stream. */
+static int cohere(const opts *o, pk_model *m) {
+    const int bench = !strcmp(o->cmd, "bench");
+    if (strcmp(o->cmd, "text") && !bench)
+        bad("pktito-c %s does not take a Cohere model yet", o->cmd);
+    if (o->json || o->subs || o->stream || o->speakers || o->dev || o->npu)
+        bad("a Cohere model gives text alone so far: none of --json, --srt, --vtt, --stream, --speakers, "
+            "--gpu and --npu");
+    if (o->language && !pk_cohere_language(m, o->language))
+        bad("--language %s: this model takes one of %s, or none for it to tell", o->language,
+            pk_model_meta(m, "languages"));
+    pk_cohere_opts co;
+    pk_cohere_defaults(&co);
+    co.language = o->language;
+    co.clean = o->clean;
+    if (o->max_chunk > 0)
+        co.max_chunk_s = o->max_chunk > 35 ? 35 : o->max_chunk;
+    pk_cohere *c = pk_cohere_new(m, o->threads);
+    if (!c)
+        die("out of memory");
+    int rc = 0;
+    if (bench) {
+        size_t n;
+        float *all = whole_audio(o->in, pk_model_rate(m), o, &n);
+        const pk_audio x = pk_audio_floats(all, n);
+        cohere_out out = { o, 1, 0, 0, 0 };
+        double best = 1e30;
+        pk_cohere_times t0, t1, bt = { 0 };
+        for (int rep = 0; rep < 3; rep++) {
+            out.tokens = out.chunks = 0;
+            out.audio = 0;
+            pk_cohere_times_get(c, &t0);
+            const double s = pk_os_now();
+            if (pk_cohere_transcribe(c, &x, &co, cohere_chunk, &out))
+                die("the transcription failed");
+            const double dt = pk_os_now() - s;
+            pk_cohere_times_get(c, &t1);
+            if (dt < best) {
+                best = dt;
+                bt = (pk_cohere_times){ t1.mel - t0.mel, t1.encoder - t0.encoder, t1.cross - t0.cross,
+                                        t1.prefill - t0.prefill, t1.generate - t0.generate, 0 };
+            }
+        }
+        const double audio = (double)n / pk_model_rate(m);
+        printf("model     %s\n", pk_model_name(m));
+        printf("backend   %s, %d threads\n", pk_backend(), pk_cohere_threads(c));
+        printf("audio     %.2f s, %zu chunks of %.2f s in all, %zu tokens\n", audio, out.chunks, out.audio,
+               out.tokens);
+        printf("time      %.3f s, best of 3: %.1fx real time\n", best, audio / best);
+        printf("stages    mel %.3f, encoder %.3f, cross keys %.3f, prompt %.3f, tokens %.3f s (%.2f ms a token)\n",
+               bt.mel, bt.encoder, bt.cross, bt.prefill, bt.generate,
+               out.tokens ? 1e3 * bt.generate / (double)out.tokens : 0.0);
+        free(all);
+    } else {
+        for (int i = 0; i < o->nin && !rc; i++) {
+            file_audio f;
+            const pk_audio x = open_audio(o->ins[i], pk_model_rate(m), o, &f, 0);
+            cohere_out out = { o, 0, 0, 0, 0 };
+            if (pk_cohere_transcribe(c, &x, &co, cohere_chunk, &out))
+                die("%s: the transcription failed", o->ins[i]);
+            close_audio(&f);
+        }
+    }
+    pk_cohere_free(c);
+    return rc;
 }
 
 int main(int argc, char **argv) {
@@ -2996,7 +3104,9 @@ int main(int argc, char **argv) {
         rc = bench_diar(&o, dm);
     } else {
         m = load_model(o.model, argv[0]);
-        if (pk_embed_dim(m)) {
+        if (pk_model_cohere(m)) {
+            rc = cohere(&o, m);
+        } else if (pk_embed_dim(m)) {
             /* an embedder's model is told from a recognizer's once it is
              * open: bench times it, and nothing else here hears one */
             if (strcmp(o.cmd, "bench"))

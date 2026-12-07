@@ -19,6 +19,7 @@
 #include "pkf.h"
 #include "vmath.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -97,7 +98,8 @@ static uint32_t rd32(const unsigned char *p) {
 
 /* ------------------------------------------------------------ validate --- */
 
-static int validate_vocab(const unsigned char *v, uint64_t size, char *err, size_t errlen) {
+/* bytes: the file may have byte pieces (PK_PIECE_BYTE), each "<0xNN>" */
+static int validate_vocab(const unsigned char *v, uint64_t size, int bytes, char *err, size_t errlen) {
     if (size < 4)
         return fail(err, errlen, "the vocabulary is shorter than its count");
     uint32_t n = rd32(v);
@@ -117,9 +119,13 @@ static int validate_vocab(const unsigned char *v, uint64_t size, char *err, size
         return fail(err, errlen, "the vocabulary's text runs past its end");
     const unsigned char *types = v + 4 + 4 * ((uint64_t)n + 1), *t0 = types + n;
     for (uint32_t i = 0; i < n; i++) {
-        if (types[i] < PK_PIECE_NORMAL || types[i] > PK_PIECE_UNUSED)
+        if (types[i] < PK_PIECE_NORMAL || types[i] > (bytes ? PK_PIECE_BYTE : PK_PIECE_UNUSED))
             return fail(err, errlen, "piece %u has type %u", (unsigned)i, types[i]);
         uint32_t a = rd32(v + 4 + 4 * (uint64_t)i), b = rd32(v + 4 + 4 * ((uint64_t)i + 1));
+        if (types[i] == PK_PIECE_BYTE
+            && (b - a != 6 || memcmp(t0 + a, "<0x", 3) || t0[a + 5] != '>' || !isxdigit(t0[a + 3])
+                || !isxdigit(t0[a + 4])))
+            return fail(err, errlen, "byte piece %u is not <0xNN>", (unsigned)i);
         if (!utf8_ok(t0 + a, b - a) || memchr(t0 + a, 0, b - a))
             return fail(err, errlen, "piece %u is not UTF-8 text", (unsigned)i);
     }
@@ -150,8 +156,9 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
         return fail(err, errlen, "the header says %llu bytes and there are %zu",
                     (unsigned long long)h.file_bytes, n);
     if (!name_ok(h.arch, sizeof h.arch)
-        || (strcmp(h.arch, "parakeet-tdt") && strcmp(h.arch, "sortformer") && strcmp(h.arch, "redimnet2")))
-        return fail(err, errlen, "the architecture is none of parakeet-tdt, sortformer and redimnet2");
+        || (strcmp(h.arch, "parakeet-tdt") && strcmp(h.arch, "sortformer") && strcmp(h.arch, "redimnet2")
+            && strcmp(h.arch, "cohere-asr")))
+        return fail(err, errlen, "the architecture is none of parakeet-tdt, sortformer, redimnet2 and cohere-asr");
     /* a diarizer's file and an embedder's have no vocabulary */
     const int diar = !strcmp(h.arch, "sortformer") || !strcmp(h.arch, "redimnet2");
     if (!name_ok(h.name, sizeof h.name))
@@ -202,7 +209,8 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
     }
 
     /* a recognizer's vocabulary; a diarizer has none */
-    if (diar ? h.vocab_size != 0 : validate_vocab(p + h.vocab_off, h.vocab_size, err, errlen))
+    if (diar ? h.vocab_size != 0
+             : validate_vocab(p + h.vocab_off, h.vocab_size, !strcmp(h.arch, "cohere-asr"), err, errlen))
         return diar ? fail(err, errlen, "a %s file with a vocabulary", h.arch) : -1;
 
     /* key\0value\0 ...: whole strings, in pairs, no empty key */
@@ -1090,7 +1098,202 @@ static int bind_redimnet2(pk_file *f, pk_model *m) {
     return all_used(f);
 }
 
+/* ------------------------------------------------- Cohere Transcribe 2 --- */
+
+/* The type of the file's tensor `name`, leaving it unbound, or -1: none */
+static int type_of(pk_file *f, const char *name) {
+    pk_tensor t;
+    for (uint32_t i = 0; i < f->h.n_tensors; i++) {
+        memcpy(&t, f->buf + f->h.tensors_off + (size_t)i * sizeof t, sizeof t);
+        if (!strcmp(t.name, name))
+            return (int)t.type;
+    }
+    return -1;
+}
+
+/* The matrix `name`, rows x cols, as the file holds it: q8, q8 with its
+ * second plane "<name>.lo", or float32 panels (core/pkf.h, "cohere-asr") */
+static int matt(pk_file *f, const char *name, uint32_t rows, uint32_t cols, pk_mat *out) {
+    char lo[PK_NAME + 8];
+    memset(out, 0, sizeof *out);
+    out->rows = rows;
+    out->cols = cols;
+    snprintf(lo, sizeof lo, "%s.lo", name);
+    if (type_of(f, name) == PK_F32) {
+        if (rows % 16 || type_of(f, lo) >= 0)
+            return fail(f->err, f->errlen, "tensor %s: float32 panels are 16 rows at a time, with no second plane",
+                        name);
+        return f32t(f, name, rows, cols, &out->f);
+    }
+    if (q8t(f, name, rows, cols, &out->q))
+        return -1;
+    return type_of(f, lo) >= 0 ? q8t(f, lo, rows, cols, &out->lo) : 0;
+}
+
+static int bind_co_ff(pk_file *f, const char *pre, uint32_t D, uint32_t F, pk_co_ff *ff) {
+    char n[PK_NAME + 16];
+#define NM(s) (snprintf(n, sizeof n, "%s." s, pre), n)
+    return f32t(f, NM("norm"), D, 1, &ff->norm)
+        || matt(f, NM("gate"), F, D, &ff->gate) || f32t(f, NM("gate.b"), F, 1, &ff->gate_b)
+        || matt(f, NM("up"), F, D, &ff->up) || f32t(f, NM("up.b"), F, 1, &ff->up_b)
+        || matt(f, NM("down"), D, F, &ff->down) || f32t(f, NM("down.b"), D, 1, &ff->down_b);
+#undef NM
+}
+
+static int bind_co_att(pk_file *f, const char *pre, uint32_t H, uint32_t Q, uint32_t KV, uint32_t kin,
+                       uint32_t HD, pk_co_att *a) {
+    char n[PK_NAME + 16];
+#define NM(s) (snprintf(n, sizeof n, "%s." s, pre), n)
+    return f32t(f, NM("norm"), H, 1, &a->norm)
+        || matt(f, NM("q"), Q, H, &a->q) || matt(f, NM("k"), KV, kin, &a->k)
+        || matt(f, NM("v"), KV, kin, &a->v) || matt(f, NM("o"), H, Q, &a->o)
+        || f32t(f, NM("qn"), HD, 1, &a->qn) || f32t(f, NM("kn"), HD, 1, &a->kn);
+#undef NM
+}
+
+/* The id of the prompt's token `key` names: a control piece */
+static int tokp(pk_file *f, const pk_model *m, const char *key, uint32_t *v) {
+    if (u32p(f, key, 0, m->vocab - 1, v))
+        return -1;
+    if (strcmp(key, "tok_start") && m->piece_type[*v] != PK_PIECE_CONTROL)
+        return fail(f->err, f->errlen, "param %s names a piece that is not a prompt's", key);
+    return 0;
+}
+
+/* A Cohere Transcribe 2 file, "cohere-asr" (core/pkf.h; core/cohere.h runs
+ * it). The shapes are the engine's own from the params; max_tokens bounds
+ * the decoder's cache, and with the 35 s a chunk may be (core/cohere.c)
+ * its working memory. */
+static int bind_cohere(pk_file *f, pk_model *m) {
+    pk_coherew *w = calloc(1, sizeof *w);
+    if (!w)
+        return fail(f->err, f->errlen, "out of memory");
+    m->co = w;
+    if (u32p(f, "sample_rate", 16000, 16000, &m->sample_rate)
+        || u32p(f, "n_fft", 64, 4096, &m->n_fft)
+        || u32p(f, "win_length", 1, m->n_fft, &m->win_length)
+        || u32p(f, "hop_length", 1, 4096, &m->hop)
+        || u32p(f, "n_mels", 8, 1024, &m->n_mels)
+        || f32p(f, "preemph", 0, 1, &m->preemph)
+        || f32p(f, "log_guard", PK_EPS_MIN, 1, &m->log_guard)
+        || f32p(f, "norm_eps", PK_EPS_MIN, 1, &m->norm_eps)
+        || u32p(f, "n_layers", 1, 256, &m->n_layers)
+        || u32p(f, "d_model", 32, 16384, &m->d_model)
+        || u32p(f, "n_heads", 1, 256, &m->n_heads)
+        || u32p(f, "ff_dim", 32, 16384, &m->ff_dim)
+        || u32p(f, "conv_kernel", 1, 63, &m->conv_kernel)
+        || u32p(f, "sub_channels", 32, 4096, &m->sub_channels)
+        || f32p(f, "rms_eps", PK_EPS_MIN, 1, &w->rms_eps)
+        || f32p(f, "rope_theta", 2, 1e9f, &w->rope_theta)
+        || u32p(f, "vocab", 16, PK_MAX_PIECES, &m->vocab)
+        || u32p(f, "dec_layers", 1, 64, &w->dec_layers)
+        || u32p(f, "dec_hidden", 32, 16384, &w->H)
+        || u32p(f, "dec_mlp", 32, 16384, &w->P)
+        || u32p(f, "dec_heads", 1, 256, &w->QH)
+        || u32p(f, "dec_kv_heads", 1, 256, &w->KH)
+        || u32p(f, "dec_head_dim", 16, 1024, &w->HD)
+        || f32p(f, "dec_rms_eps", PK_EPS_MIN, 1, &w->dec_rms_eps)
+        || f32p(f, "dec_rope_theta", 2, 1e9f, &w->dec_rope_theta)
+        || u32p(f, "max_tokens", 16, 4096, &w->max_tokens))
+        return -1;
+    const uint32_t D = m->d_model, F = m->ff_dim, C = m->sub_channels, K = m->conv_kernel;
+    const uint32_t dk = D % m->n_heads ? 0 : D / m->n_heads;
+    const uint32_t H = w->H, P = w->P, HD = w->HD, V = m->vocab;
+    w->V = V;
+    /* the shapes the kernels take: 16-row panels and 32-input blocks, a
+     * head's dimensions whole panels and in pairs for the rotation, and
+     * each key head read by a whole number of query heads */
+    if ((m->n_fft & (m->n_fft - 1)) || m->n_mels % 8 || D % 32 || F % 32 || C % 32 || !dk || dk % 16
+        || K % 2 == 0 || H % 32 || P % 32 || HD % 16 || V % 16 || w->QH % w->KH
+        || (uint64_t)w->QH * HD > 16384 || (C * (m->n_mels / 8)) % 32 || C * (m->n_mels / 8) > 16384)
+        return fail(f->err, f->errlen, "the model's shapes are not ones pktito's kernels take");
+    const uint32_t Q = w->QH * HD, KV = w->KH * HD;
+
+    /* the vocabulary, as a recognizer's (bind_tdt), with no punctuation */
+    {
+        const unsigned char *v = f->buf + f->h.vocab_off;
+        m->n_pieces = rd32(v);
+        if (m->n_pieces != V)
+            return fail(f->err, f->errlen, "%u pieces for a vocabulary of %u", (unsigned)m->n_pieces, (unsigned)V);
+        m->piece_off = (const uint32_t *)(v + 4);
+        m->piece_type = v + 4 + 4 * ((size_t)V + 1);
+        m->piece_text = (const char *)m->piece_type + V;
+        m->punct_len = 0;
+        m->punct = m->piece_text + m->piece_off[V] + 4;
+    }
+    if (tokp(f, m, "tok_start", &w->tok_start) || tokp(f, m, "tok_eos", &w->tok_eos)
+        || tokp(f, m, "tok_context", &w->tok_context) || tokp(f, m, "tok_transcript", &w->tok_transcript)
+        || tokp(f, m, "tok_pnc", &w->tok_pnc) || tokp(f, m, "tok_verbatim", &w->tok_verbatim)
+        || tokp(f, m, "tok_clean", &w->tok_clean) || tokp(f, m, "tok_unklang", &w->tok_unklang))
+        return -1;
+
+    if (bind_mel(f, m) || bind_vad(f, &m->vad)
+        || f32t(f, "sub.conv0.w", C, 9, &w->conv0_w) || f32t(f, "sub.conv0.b", C, 1, &w->conv0_b)
+        || f32t(f, "sub.dw1.w", C, 9, &w->dw1_w) || f32t(f, "sub.dw1.b", C, 1, &w->dw1_b)
+        || matt(f, "sub.pw1.w", C, C, &w->sub_pw1) || f32t(f, "sub.pw1.b", C, 1, &w->pw1_b)
+        || f32t(f, "sub.dw2.w", C, 9, &w->dw2_w) || f32t(f, "sub.dw2.b", C, 1, &w->dw2_b)
+        || matt(f, "sub.pw2.w", C, C, &w->sub_pw2) || f32t(f, "sub.pw2.b", C, 1, &w->pw2_b)
+        || matt(f, "sub.out.w", D, C * (m->n_mels / 8), &w->sub_out) || f32t(f, "sub.out.b", D, 1, &w->out_b)
+        || f32t(f, "enc.rope", dk / 2, 1, &w->rope) || check_rope(f, w->rope, dk / 2, w->rope_theta))
+        return -1;
+    if (!(w->el = calloc(m->n_layers, sizeof *w->el)) || !(w->dl = calloc(w->dec_layers, sizeof *w->dl)))
+        return fail(f->err, f->errlen, "out of memory");
+    char n[PK_NAME], pre[PK_NAME];
+    for (uint32_t i = 0; i < m->n_layers; i++) {
+        pk_co_enc *L = &w->el[i];
+#define NM(s) (snprintf(n, sizeof n, "l%u." s, (unsigned)i), n)
+        if ((snprintf(pre, sizeof pre, "l%u.ff1", (unsigned)i), bind_co_ff(f, pre, D, F, &L->ff1))
+            || (snprintf(pre, sizeof pre, "l%u.ff2", (unsigned)i), bind_co_ff(f, pre, D, F, &L->ff2))
+            || f32t(f, NM("att.norm"), D, 1, &L->att_n)
+            || matt(f, NM("att.q"), D, D, &L->q) || matt(f, NM("att.k"), D, D, &L->k)
+            || matt(f, NM("att.v"), D, D, &L->v)
+            || f32t(f, NM("att.qn"), dk, 1, &L->qn) || f32t(f, NM("att.kn"), dk, 1, &L->kn)
+            || matt(f, NM("att.o"), D, D, &L->o) || f32t(f, NM("att.o.b"), D, 1, &L->o_b)
+            || f32t(f, NM("conv.norm"), D, 1, &L->conv_n)
+            || matt(f, NM("conv.pw1"), 2 * D, D, &L->pw1) || f32t(f, NM("conv.pw1.b"), 2 * D, 1, &L->pw1_b)
+            || f32t(f, NM("conv.dw"), D, K, &L->dw) || f32t(f, NM("conv.dw.b"), D, 1, &L->dw_b)
+            || matt(f, NM("conv.pw2"), D, D, &L->pw2) || f32t(f, NM("conv.pw2.b"), D, 1, &L->pw2_b))
+            return -1;
+#undef NM
+    }
+    if (f32t(f, "enc.norm", D, 1, &w->enc_norm) || matt(f, "bridge", H, D, &w->bridge)
+        || f32t(f, "dec.rope", HD / 2, 1, &w->dec_rope) || check_rope(f, w->dec_rope, HD / 2, w->dec_rope_theta)
+        || f32t(f, "dec.norm", H, 1, &w->dec_norm))
+        return -1;
+    /* the embedding: int8, which is the head too unless the file has a
+     * dec.head, or float32 rows with the head a matrix of its own */
+    if (type_of(f, "dec.embed") == PK_F32) {
+        if (f32t(f, "dec.embed", V, H, &w->embedf) || matt(f, "dec.head", V, H, &w->head))
+            return -1;
+    } else {
+        if (q8t(f, "dec.embed", V, H, &w->embed))
+            return -1;
+        w->head.q = w->embed;
+        w->head.rows = V;
+        w->head.cols = H;
+        if (type_of(f, "dec.head") >= 0 && matt(f, "dec.head", V, H, &w->head))
+            return -1;
+    }
+    for (uint32_t i = 0; i < w->dec_layers; i++) {
+        pk_co_dec *L = &w->dl[i];
+#define NM(s) (snprintf(n, sizeof n, "dec.l%u." s, (unsigned)i), n)
+        if ((snprintf(pre, sizeof pre, "dec.l%u.self", (unsigned)i), bind_co_att(f, pre, H, Q, KV, H, HD, &L->self))
+            || (snprintf(pre, sizeof pre, "dec.l%u.cross", (unsigned)i), bind_co_att(f, pre, H, Q, Q, H, HD, &L->cross))
+            || f32t(f, NM("mlp.norm"), H, 1, &L->mlp_n)
+            || matt(f, NM("mlp.gate"), P, H, &L->gate) || matt(f, NM("mlp.up"), P, H, &L->up)
+            || matt(f, NM("mlp.down"), H, P, &L->down))
+            return -1;
+#undef NM
+    }
+    memcpy(m->name, f->h.name, sizeof m->name);
+    m->meta = (const char *)f->buf + f->h.meta_off;
+    m->meta_size = (size_t)f->h.meta_size;
+    return all_used(f);
+}
+
 static int bind(pk_file *f, pk_model *m) {
+    if (!strcmp(f->h.arch, "cohere-asr"))
+        return bind_cohere(f, m);
     if (!strcmp(f->h.arch, "sortformer"))
         return bind_sortformer(f, m);
     if (!strcmp(f->h.arch, "redimnet2"))
@@ -1224,6 +1427,11 @@ void pk_model_free(pk_model *m) {
     free(m->layers);
     free(m->lstm);
     free(m->dw.layers);
+    if (m->co) {
+        free(m->co->el);
+        free(m->co->dl);
+        free(m->co);
+    }
     for (size_t i = 0; i < m->ew.n_mem; i++) free(m->ew.mem[i]);
     free(m->ew.mem);
     if (m->raw)

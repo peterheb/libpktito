@@ -1,8 +1,8 @@
 /* pktito's model file (.pkf): a Parakeet TDT model, its vocabulary, and the
  * Silero VAD that cuts long recordings into its input, in one file, with a
  * table saying where every number in it came from; or a diarizer's, the
- * "sortformer" architecture, or a speaker embedder's, "redimnet2", at the
- * end. Plain C11;
+ * "sortformer" architecture, or a speaker embedder's, "redimnet2", or a
+ * Cohere Transcribe 2 model's, "cohere-asr", each at the end. Plain C11;
  * tools/pktito_tools/pkf.py mirrors these structs and writes the file.
  *
  *   [pk_header]                      256 bytes
@@ -179,6 +179,58 @@
  *   head.bn.* [2 CF]; head.w [E][2 CF], .b
  *
  * and each q8 tensor's .scale beside it.
+ *
+ * ----------------------------------------------------------- cohere-asr --
+ *
+ * Cohere Transcribe 2 and Transcribe 2 Nano (core/cohere.h, docs/COHERE.md;
+ * tools/pktito_tools/cohere.py writes it): a Conformer encoder with rotary
+ * positions, and a Transformer decoder that reads it through
+ * cross-attention and writes the transcript a token at a time. The same
+ * header, types and tables. Its vocabulary is the tokenizer's pieces by
+ * id, with no punctuation: a prompt's token is a control piece, and a byte
+ * of a character no piece spells is PK_PIECE_BYTE, its text "<0xNN>". Its
+ * params:
+ *
+ *   sample_rate n_fft win_length hop_length n_mels         the features,
+ *   preemph log_guard norm_eps                              Parakeet's
+ *   n_layers d_model n_heads ff_dim conv_kernel sub_channels   the encoder
+ *   rms_eps rope_theta                                      (f32)
+ *   vocab dec_layers dec_hidden dec_mlp                     the decoder
+ *   dec_heads dec_kv_heads dec_head_dim
+ *   dec_rms_eps dec_rope_theta                              (f32)
+ *   max_tokens                                              a chunk's, its prompt's included
+ *   tok_start tok_eos tok_context tok_transcript tok_pnc    the prompt's tokens
+ *   tok_verbatim tok_clean tok_unklang
+ *
+ * A matrix ("mat" below) is PK_Q8, or PK_F32 in pk_k_gemm_f32's panels,
+ * W(k, r) at ((r / 16) cols + k) 16 + r % 16, or PK_Q8 with a second
+ * PK_Q8 "<name>.lo" beside it, the first's rounding error: the matrix is
+ * their sum. D = d_model, F = ff_dim, C = sub_channels, M = n_mels, K =
+ * conv_kernel, dk = D / n_heads; H = dec_hidden, P = dec_mlp, HD =
+ * dec_head_dim, Q = dec_heads HD, KV = dec_kv_heads HD, V = vocab:
+ *
+ *   mel.fb, mel.window, mel.fft.cos, mel.fft.sin    as Parakeet's
+ *   sub.conv0.w [C][9], .b; sub.dw1.w, .b; sub.dw2.w, .b   f32, as Parakeet's
+ *   sub.pw1.w, sub.pw2.w [C][C] mat, .b [C]
+ *   sub.out.w [D][C*M/8] mat, .b [D]          frequency-major, as Parakeet's
+ *   enc.rope [dk/2] f32                       the rotary frequencies
+ *   l<i>.ff1.norm [D]                         an RMS norm's weight; and ff2's
+ *   l<i>.ff1.gate, .up [F][D] mat, .b [F]     SwiGLU: down (silu(gate x) * up x)
+ *   l<i>.ff1.down [D][F] mat, .b [D]          holding 0.5 x the checkpoint's
+ *   l<i>.att.norm [D]; .q, .k, .v [D][D] mat; .qn, .kn [dk]   the heads' RMS norms
+ *   l<i>.att.o [D][D] mat, .b [D]
+ *   l<i>.conv.norm [D]; .pw1 [2D][D] mat, .b; .pw2 [D][D] mat, .b
+ *   l<i>.conv.dw [D][K], .dw.b [D]            the BatchNorm folded in
+ *   enc.norm [D]                              after the last block
+ *   bridge [H][D] mat                         the encoder's output at the decoder's width
+ *   dec.embed [V][H] q8, or f32 row-major     the tokens' rows, and the head
+ *   dec.head [V][H] mat                       the head where it is not dec.embed's int8
+ *   dec.rope [HD/2] f32
+ *   dec.l<i>.self.norm [H]; .q [Q][H], .k, .v [KV][H], .o [H][Q] mat; .qn, .kn [HD]
+ *   dec.l<i>.cross.norm [H]; .q, .k, .v [Q][H], .o [H][Q] mat; .qn, .kn [HD]
+ *   dec.l<i>.mlp.norm [H]; .gate, .up [P][H], .down [H][P] mat
+ *   dec.norm [H]
+ *   vad.*                                     as above
  */
 #ifndef PK_PKF_H
 #define PK_PKF_H
@@ -196,11 +248,12 @@
 enum { PK_F32 = 0, PK_Q8 = 1, PK_NTYPES };
 enum { PK_PARAM_U32 = 0, PK_PARAM_I32 = 1, PK_PARAM_F32 = 2 };
 enum { PK_PIECE_NORMAL = 1, PK_PIECE_UNKNOWN = 2, PK_PIECE_CONTROL = 3,
-       PK_PIECE_USER = 4, PK_PIECE_UNUSED = 5 };
+       PK_PIECE_USER = 4, PK_PIECE_UNUSED = 5,
+       PK_PIECE_BYTE = 6 };       /* "<0xNN>", one byte of UTF-8: a "cohere-asr" file's alone */
 
 typedef struct {
     uint32_t magic, version;
-    char     arch[32];            /* NUL-terminated: "parakeet-tdt", "sortformer" or "redimnet2" */
+    char     arch[32];            /* NUL-terminated: "parakeet-tdt", "sortformer", "redimnet2" or "cohere-asr" */
     char     name[64];            /* NUL-terminated: "parakeet-tdt-0.6b-v2" */
     uint32_t n_params, n_tensors;
     uint64_t params_off, tensors_off;

@@ -1,0 +1,66 @@
+"""What transformers' float32 run of a Cohere Transcribe 2 checkpoint writes
+for a corpus: the reference tools/cohere_quantcheck.py measures a .pkf
+against (docs/COHERE.md).
+
+  cohere_golden.py CHECKPOINT_DIR OUT.jsonl SET_DIR:LANG [SET_DIR:LANG ...]
+                   [--dither 0] [--device cuda]
+
+Each SET_DIR is one of tools/corpus.py's: 16 kHz WAVs with refs.tsv beside
+them. A line of OUT is a recording: its set, file, language, the tokens the
+model wrote (the prompt and the end token left off), their text, and the
+set's own transcript; a recording the processor cuts in two, one over 35 s,
+is left out. --dither 0 turns off the feature extractor's noise,
+which pktito does not make.
+
+Needs torch, transformers (a version with cohere_asr_v2) and soundfile:
+measurement tools may; conversion needs numpy alone.
+"""
+
+import argparse
+import json
+import os
+
+import soundfile as sf
+import torch
+from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("checkpoint")
+    ap.add_argument("out")
+    ap.add_argument("sets", nargs="+")
+    ap.add_argument("--dither", type=float)
+    ap.add_argument("--device", default="cuda")
+    a = ap.parse_args()
+    proc = AutoProcessor.from_pretrained(a.checkpoint)
+    if a.dither is not None:
+        proc.feature_extractor.dither = a.dither
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(a.checkpoint, dtype=torch.float32)
+    model = model.to(a.device).eval()
+    eos = model.generation_config.eos_token_id
+    with open(a.out, "w") as out:
+        for spec in a.sets:
+            d, lang = spec.rsplit(":", 1)
+            for line in open(os.path.join(d, "refs.tsv"), encoding="utf-8"):
+                name, ref = line.rstrip("\n").split("\t", 1)
+                x, sr = sf.read(os.path.join(d, name), dtype="float32")
+                assert sr == 16000 and x.ndim == 1
+                inp = proc.apply_transcription_request(x, language=None if lang == "-" else lang)
+                inp = inp.to(a.device, dtype=model.dtype)
+                if inp["input_features"].shape[0] != 1:     # over 35 s: the processor cut it
+                    print(f"left out, more than one chunk: {name}")
+                    continue
+                with torch.no_grad():
+                    seq = model.generate(**inp)
+                seq = getattr(seq, "sequences", seq)[0].tolist()
+                ids = seq[inp["decoder_input_ids"].shape[1] :]
+                ids = ids[: ids.index(eos)] if eos in ids else ids
+                text = proc.tokenizer.decode(ids, skip_special_tokens=True).strip()
+                rec = dict(set=os.path.basename(d), wav=os.path.abspath(os.path.join(d, name)), lang=lang, ids=ids, text=text, ref=ref)
+                out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                out.flush()
+
+
+if __name__ == "__main__":
+    main()

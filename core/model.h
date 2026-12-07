@@ -159,6 +159,60 @@ typedef struct {
     size_t   n_mem, cap_mem;
 } pk_embw;
 
+/* ------------------------------------------------- Cohere Transcribe 2 --- */
+
+/* A matrix of a "cohere-asr" file (core/pkf.h): int8, or float32 panels
+ * where f is set. With lo.q set, q + lo is the matrix: lo the first's
+ * rounding error in int8 of its own, about 14 bits a weight through the
+ * same kernel. */
+typedef struct {
+    pk_q8 q, lo;
+    const float *f;
+    uint32_t rows, cols;
+} pk_mat;
+
+typedef struct {               /* a feed-forward: down (silu(gate x) * up x) */
+    const float *norm, *gate_b, *up_b, *down_b;
+    pk_mat gate, up, down;
+} pk_co_ff;
+
+typedef struct {               /* an encoder block (core/cohere_encoder.c) */
+    pk_co_ff ff1, ff2;
+    const float *att_n, *qn, *kn, *o_b;
+    pk_mat q, k, v, o;
+    const float *conv_n, *pw1_b, *dw, *dw_b, *pw2_b;
+    pk_mat pw1, pw2;
+} pk_co_enc;
+
+typedef struct {               /* an attention of the decoder's */
+    const float *norm, *qn, *kn;
+    pk_mat q, k, v, o;
+} pk_co_att;
+
+typedef struct {               /* a decoder layer (core/cohere_decoder.c) */
+    pk_co_att self, cross;
+    const float *mlp_n;
+    pk_mat gate, up, down;
+} pk_co_dec;
+
+typedef struct {
+    float    rms_eps, rope_theta, dec_rms_eps, dec_rope_theta;
+    const float *rope;         /* [d_model / n_heads / 2] */
+    const float *conv0_w, *conv0_b, *dw1_w, *dw1_b, *pw1_b, *dw2_w, *dw2_b, *pw2_b, *out_b;
+    pk_mat   sub_pw1, sub_pw2, sub_out;
+    pk_co_enc *el;
+    const float *enc_norm;
+    pk_mat   bridge;           /* [H][d_model] */
+    uint32_t dec_layers, H, P, QH, KH, HD, V, max_tokens;
+    pk_q8    embed;            /* [V][H], or */
+    const float *embedf;       /* its rows in float32 */
+    pk_mat   head;             /* the output head: dec.head, or dec.embed's int8 */
+    const float *dec_rope, *dec_norm;
+    pk_co_dec *dl;
+    uint32_t tok_start, tok_eos, tok_context, tok_transcript, tok_pnc, tok_verbatim, tok_clean,
+             tok_unklang;
+} pk_coherew;
+
 /* ------------------------------------------------------------ a model --- */
 
 #define PK_MAX_DUR 16
@@ -219,6 +273,9 @@ struct pk_model {
     int      embedder;         /* a speaker embedder's ("redimnet2"): sample_rate, n_fft,
                                   hop, n_mels and ew below, nothing else */
     pk_embw  ew;
+    pk_coherew *co;            /* a Cohere Transcribe 2 model's ("cohere-asr"), or NULL: the
+                                  features, the encoder's shapes, the vocabulary and the VAD
+                                  above, and core/cohere.h runs it */
 };
 
 /* Every byte-level rule core/pkf.h states, on a whole file in memory: 0, or
