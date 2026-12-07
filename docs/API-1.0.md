@@ -1,0 +1,225 @@
+# The 1.0 shape: one transcriber, any recognizer
+
+A proposal, on the branch `cohere`, 2026-12-07. pktito's API, its JSON and
+its model file were written round one recognizer, Parakeet TDT. Two more
+families now run on the engine, each behind an API of its own: Cohere
+Transcribe 2 (`pk_cohere_*`, this branch) and Qwen3-ASR (`pk_qwen_*`, the
+branch `qwen`). This is the shape that holds all three and the next one,
+to break things once, before 1.0. What is built is marked at the end.
+
+## What the three families make different
+
+| | Parakeet TDT | Cohere Transcribe 2 | Qwen3-ASR |
+|---|---|---|---|
+| a token's time | its encoder frame and a duration, 80 ms | none; the aligner gives each a 10 ms frame | none |
+| a word's time | its tokens' | two heads on the encoder and an alignment, 10 ms | a second model file (a forced aligner), 80 ms |
+| a word | tokens grouped at U+2581 | the same, but a token in ja and zh | split from the text; a character in CJK |
+| a piece | UTF-8 | UTF-8, or one byte (`<0xNN>`) | raw bytes, part of a character at times |
+| what the caller may say | nothing | language, or none; verbatim or clean | language, words to expect |
+| the language of a chunk | guessed from its words (25 languages) | asked, or the model's | asked, or the model writes it |
+| a chunk | 30.72 s by measurement, no limit | 35 s at most | 30.72 s |
+| streaming | yes | no | no |
+| silence | writes nothing | not measured | writes a word: chunks without speech are skipped |
+
+So nothing downstream may be written against tokens: not their times, not
+their grouping into words, not their text one at a time. What every family
+can give is a chunk's text, its language, and its words, each a span of
+that text with a start and an end.
+
+## The rules
+
+1. One transcriber, `pk_asr`, for every recognizer. What differs between
+   families is data the model declares (`pk_model_caps`), never a second
+   set of functions. No public name carries a family's name except an
+   accelerator's (`pk_asr_use_ane`).
+2. A result is a chunk's text, language and words. Tokens are there for
+   who wants them, with what times the family has, and no promise that one
+   is printable alone.
+3. One unit of time in the API: samples of the recording, at
+   `pk_model_rate`. A frame is a family's own business; NeMo's frame is a
+   token's start / 1280 for who checks against NeMo.
+4. One spelling of a language: a BCP 47 code ("en", "zh"). A converter
+   maps its checkpoint's names; the file's `languages` is codes.
+5. Everything a caller stores carries what made it: each model's name and
+   its file's digest, the options asked, the engine's version.
+6. A caller asks a model what it can do, and an option a model cannot
+   take is refused with a reason, never ignored.
+
+## The API
+
+```c
+/* What a model is and can do, from its file: nothing here is inferred
+ * from the architecture's name by a caller. */
+typedef enum { PK_TASK_ASR = 1, PK_TASK_DIAR, PK_TASK_EMBED, PK_TASK_ALIGN } pk_task;
+typedef struct {
+    pk_task     task;
+    const char *family;         /* "parakeet-tdt", "cohere-asr", "qwen3-asr" */
+    const char *id;             /* the file's SHA-256, 64 hex digits: what a stored result names */
+    const char *languages;      /* "en de fr ...", codes; NULL for a task with none */
+    int    takes_language;      /* 0 no; 1 may be told; 2 must be told */
+    int    tells_language;      /* the model says a chunk's language itself */
+    int    takes_context;       /* words to expect */
+    int    styles;              /* a bit for each pk_style it writes in */
+    int    word_times;          /* 0 none; 1 its own; 2 with an aligner's file (pk_asr_use_aligner) */
+    int    streams;             /* pk_stream takes it */
+    int    fast_mode;           /* pk_asr_set_fast_mode changes something */
+    double time_step_s;         /* what its times are multiples of: 0.08, 0.01 */
+    double chunk_s, max_chunk_s;/* the chunk it is measured at, and the most it takes (0: no limit) */
+    int    retry, context;      /* pk_transcribe_defaults' for it */
+} pk_model_caps;
+void pk_model_caps_get(const pk_model *m, pk_model_caps *out);
+
+/* What a caller may say about a recording. NULL and 0 are "the model's
+ * own": pk_asr_check says why a model cannot take a value. */
+typedef enum { PK_STYLE_DEFAULT = 0, PK_STYLE_VERBATIM, PK_STYLE_CLEAN } pk_style;
+typedef struct {
+    const char *language;       /* a code of the model's languages, or NULL */
+    const char *context;        /* words to expect, or NULL */
+    pk_style    style;
+} pk_ask;
+int pk_asr_check(const pk_model *m, const pk_ask *ask, char *err, size_t errlen);
+
+/* A word: a span of its chunk's text, and when it was said, in samples
+ * from the chunk's first. start -1: the model has no time for it. */
+typedef struct {
+    int32_t text, len;          /* bytes of the chunk's text */
+    int32_t start, end;
+    int32_t tok, ntok;          /* its tokens, where the family's words are made of them; else 0, 0 */
+} pk_word;
+typedef struct { int32_t id, start, end; } pk_tok;      /* -1, -1: no time of its own */
+
+/* What was heard in a stretch: pk_asr_run's, and each chunk's. */
+typedef struct {
+    const char    *text;        /* UTF-8, NUL-terminated */
+    size_t         text_len;
+    const char    *language;    /* asked, or the model's own, or NULL: not known */
+    const pk_word *words;
+    long           n_words;
+    const pk_tok  *toks;
+    long           n_toks;
+} pk_heard;
+
+long pk_asr_run(pk_asr *a, const float *x, size_t n, const pk_ask *ask, pk_heard *out);
+
+typedef struct {
+    pk_ask ask;
+    double max_chunk_s;
+    int    retry, context;
+} pk_transcribe_opts;
+void pk_transcribe_defaults(const pk_model *m, pk_transcribe_opts *o);   /* the model's, not Parakeet's */
+
+typedef struct {
+    size_t   i, n;
+    pk_seg   at;
+    pk_heard heard;             /* times from at.start */
+    int      retried, provisional;
+    int64_t  done, total;
+} pk_chunk_out;
+
+/* A recognizer whose word times are another file's (word_times 2) */
+int pk_asr_use_aligner(pk_asr *a, const pk_model *aligner, char *err, size_t errlen);
+```
+
+`pk_asr_transcribe`, `pk_asr_run_chunks` and `pk_steps_*` keep their
+shapes with these types; `pk_steps_put` takes a `pk_heard`. What works on
+a transcript takes text and words, not a model and tokens:
+
+```c
+long pk_sentences(const char *text, const pk_word *w, size_t n, const int32_t *speaker,
+                  const char *lang, int done, pk_sentence *out);
+long pk_captions(const char *text, const pk_word *w, size_t n, ...);
+const char *pk_language_guess(const char *text, const pk_word *w, size_t n);   /* was pk_language */
+```
+
+Gone: `pk_text` and `pk_words` (a chunk has its text and words),
+`pk_model_frame_seconds` for a recognizer (`time_step_s`),
+`pk_chunk_out.at_frame`, `pk_model_info`'s transducer fields from the
+public header (`pktito-c info` prints from the file), every `pk_cohere_*`
+and `pk_qwen_*` name, `pk_model_cohere`, `pk_model_speakers` and
+`pk_embed_dim` as the way to tell a task (`caps.task`). `pk_piece` stays
+for printing a token, as bytes with a length.
+
+`pk_speakers` takes words' times in samples, not a frame's length in
+samples. `pk_diar_save`'s state and a stored voice begin with the id of
+the model that made them, and are refused by another's by that, not by a
+size that happens to differ.
+
+## The model file
+
+- Tensor types: `PK_F32 0, PK_Q8 1, PK_I32 2, PK_U32 3`. The `qwen` branch
+  has its unsigned tables at 2 and moves them to 3.
+- Piece types: 1 to 5 as SentencePiece's, and `PK_PIECE_BYTE 6`, a piece
+  that is raw bytes and may be part of a character. Cohere's `<0xNN>`
+  pieces become that one byte in the file, and Qwen's byte-level pieces
+  are type 6 too; one decoder (bytes joined, then checked as UTF-8) serves
+  both.
+- Every file says, as metadata the validator requires: `task`, `family`,
+  `languages` (codes; a recognizer's), `source_sha256`, `license`,
+  `pktito_min`. The embedders' `checkpoint_sha256` becomes
+  `source_sha256`.
+- What `pk_model_caps` says is params in the file where a converter
+  knows it (the chunk a model is measured at, its limit, its time step),
+  so a new family is a converter and a binder, not an edit to every `if
+  (arch ==`.
+
+## The JSON document, "pktito/2"
+
+```json
+{
+  "format": "pktito/2",
+  "engine": {"version": "1.0.0"},
+  "file": "talk.wav", "duration": 60.0,
+  "models": {
+    "recognizer": {"name": "...", "id": "sha256...", "family": "cohere-asr"},
+    "aligner":    null,
+    "diarizer":   {"name": "...", "id": "..."},
+    "embedder":   {"name": "...", "id": "..."}
+  },
+  "asked": {"language": null, "style": "verbatim", "context": null,
+            "max_chunk": 30.0, "retry": false, "context_cut": false, "fast": false},
+  "language": "de",
+  "times": {"step": 0.01, "from": "aligner"},
+  "speakers": [...],
+  "segments": [{"start": 0.02, "end": 2.21, "speaker": 1, "language": "de",
+                "text": "...", "words": [{"word": "...", "start": 0.02, "end": 0.31}]}],
+  "captions": [...],
+  "chunks": [{"start": 0.0, "end": 19.4, "gap": 0.3, "language": "de",
+              "first_word": 0, "words": 41, "retried": 0}],
+  "run": {...}
+}
+```
+
+Against pktito/1: `models` with ids where `model` and `diarizer` were
+names; `engine.version` always, not under -v alone; `asked`, every option
+that shaped the transcript; `language` the recording's, and each chunk's
+and segment's where a model tells it; `times`, how fine the times are and
+where they came from, with `"from": null` and no `start`/`end` where a
+model has none; a chunk's `tokens` under -v alone, each `{"id", "start",
+"end"}` with `"bytes"` in hex where a piece is not UTF-8 alone. `--stream
+--json` begins with a line `{"format": "pktito-stream/2", "models": ...,
+"asked": ...}` before its stretches. `pktito-c speakers --json` is
+"pktito-speakers/2", its own name for its own shape.
+
+## Text that is not European
+
+Found by the same look, and not model-swap breakage but the same class:
+`pk_sentences` ends a sentence at `. ? !` and the ellipsis alone (no 。？！),
+`pk_captions` measures a line in graphemes of Latin, Greek and Cyrillic
+and breaks it at spaces, and `pk_language` knows 25 languages. With a
+model that writes Japanese these give one sentence a recording and one
+cue a chunk. The functions' shapes above do not change for it; their
+rules do, each by measurement on that language's text, and until then a
+chunk's language from the model stands in for the guess.
+
+## Order of work
+
+1. `pk_model_caps`, `pk_ask`, `pk_heard`; Cohere inside `pk_asr`;
+   `pk_transcribe_defaults` per model; the CLI one path; pktito/2.
+2. Sentences, captions and the language guess on text and words; CJK
+   sentence ends and caption lines.
+3. The file: metadata required, tensor and piece types as above, caps as
+   params; ids in diarizer state and voices.
+4. `qwen` rebased onto it: its engine behind `pk_asr`, its aligner
+   through `pk_asr_use_aligner`.
+5. pktito-server and the apps on the new shapes (the Mac session's, after
+   0.9.9).
