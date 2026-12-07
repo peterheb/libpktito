@@ -922,7 +922,9 @@ int pk_embed_run(pk_embed *e, const float *x, size_t n, float *out);
  * in samples at 16 kHz: each 0.25 s into a stretch of at least 4.5 s of
  * theirs that no other speaker's stretch overlaps, at most max of them,
  * spread evenly over the recording when there are more. starts has room
- * for max; returns how many. 8 is what the rule was measured with.
+ * for max; returns how many. The rule was measured with 8 and names the
+ * same with 3, which the app takes (docs/VOICES.md, "Three clips a
+ * speaker").
  *
  * pk_voice_pieces: the speaker's clips as the pieces of the recording
  * each is made of, for a caller who would hear a speaker with little

@@ -12,12 +12,13 @@ say who it is.
 ## The rule
 
 - **Clips**: 4 s of the speaker, 0.25 s into a stretch of at least 4.5 s
-  that no other speaker's stretch overlaps; at most eight, spread evenly
-  over the recording (`pk_voice_clips`).
+  that no other speaker's stretch overlaps; at most three, spread evenly
+  over the recording (`pk_voice_clips`; eight until 2026-12-07, "Three
+  clips a speaker").
 - **A speaker with little speech**, fewer than three such clips, is heard
   in more of what they said (`pk_voice_pieces`): 4 s windows back to back
   through each clean piece of their speech of 4.5 s or more, and then the
-  clean pieces of 1.5 s to 4.5 s put end to end and cut into 4 s. Eight
+  clean pieces of 1.5 s to 4.5 s put end to end and cut into 4 s. Three
   at most, as before, and the same votes.
 - **A profile**: one clip of a speaker: the first that is their voice,
   over the cutoff with at least half of their other clips, and the first
@@ -599,9 +600,9 @@ most memory of `pktito-c embed` on the M4 Pro:
 | B2  | 5.7 MB | 71 MB  | 9.3 ms            | 26.3 ms       | 176.7 ms |
 | B4  | 8.5 MB | 137 MB | 18.7 ms           | 106.3 ms      | 458.0 ms |
 
-A recording's speakers are at most eight clips each (the app's), so its
-most is 64 clips: 1.2 s on the M4 Pro, 6.8 s on the S24 and 29 s on the
-Pi 5. B4 is the embedder. Its embeddings are not B2's, and what saves
+A recording's speakers were at most eight clips each (the app's), so its
+most was 64 clips: 1.2 s on the M4 Pro, 6.8 s on the S24 and 29 s on the
+Pi 5; three since 2026-12-07 (below). B4 is the embedder. Its embeddings are not B2's, and what saves
 embeddings saves the model's name beside them (`pk_model_name`).
 
 Not in the tests: two shows supply almost every speaker; a telephone, a
@@ -609,3 +610,32 @@ language other than English and a far room are not there. The first
 comparison of the sizes, two saved hosts over 215 tracks with each size
 at a cutoff of its own, named the same hosts at every size, and B4 one
 stranger where B2 named none.
+
+## Three clips a speaker (2026-12-07)
+
+A speaker was heard in eight clips at most; the test says three do as
+well. With B4 at the shipped cutoffs, each track of the test cut to its
+first k clips (the 187 returning speakers, 65 people saved from one clip
+each):
+
+| clips a speaker | named right | named wrong | not named | others named (of 99) |
+| --------------- | ----------- | ----------- | --------- | -------------------- |
+| 1               | 175         | 1           | 11        | 3                    |
+| 2               | 180         | 0           | 7         | 3                    |
+| 3               | 186         | 0           | 1         | 5                    |
+| 4               | 185         | 0           | 2         | 5                    |
+| 5 to 8          | 186         | 0           | 1         | 5                    |
+
+Three spread as `pk_voice_clips` spreads them (the candidates at
+floor(t c / 3)) name the same: 186, 0 and 1, the 27 speakers Peter heard
+as the same person all named and 1 of the 4 he heard as someone else, at
+3, 4 and 8 alike; three at random (100 draws) 185.7 and 0.0. The 169
+speakers with little speech, filled to three pieces in place of eight:
+20 of the 21 known to be a saved person named, none wrongly, as with
+eight; one speaker no one has said is anyone, named with eight, is not
+with three. 21 of the clips three take have no embedding in the test (a
+window spread differently) and their speakers were scored on fewer.
+
+So the app takes three: a recording of eight speakers is 24 clips, not
+64: 0.45 s on the M4 Pro, 2.6 s on the Galaxy S24 and 11 s on the Pi 5
+(B4, the clip times above).
