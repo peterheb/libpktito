@@ -253,7 +253,7 @@ int main(int argc, char **argv) {
 
     /* without the context and the retry, the low-level path's chunks */
     pk_transcribe_opts o;
-    pk_transcribe_defaults(&o);
+    pk_transcribe_defaults(m, &o);
     o.retry = 0;
     o.context = 0;
     CHECK(pk_asr_transcribe(a, &X, &o, on_out, &hi) == 0, "no retry: runs to the end");
@@ -349,7 +349,7 @@ int main(int argc, char **argv) {
         pk_asr *one = pk_asr_new(m, 4), *two = pk_asr_new(m, 8);
         seen s1 = { 0 }, s2 = { 0 };
         pk_transcribe_opts o4;
-        pk_transcribe_defaults(&o4);
+        pk_transcribe_defaults(m, &o4);
         o4.max_chunk_s = 10;
         CHECK(x4 && one && two, "lanes: two transcribers");
         if (x4 && one && two) {
@@ -391,7 +391,7 @@ int main(int argc, char **argv) {
         pk_asr *two = pk_asr_new(m, 8);
         seen s1 = { 0 }, s2 = { 0 };
         pk_transcribe_opts o4;
-        pk_transcribe_defaults(&o4);
+        pk_transcribe_defaults(m, &o4);
         o4.max_chunk_s = 10;
         probe p;
         CHECK(x4 && two, "reads: made");
@@ -442,7 +442,7 @@ int main(int argc, char **argv) {
         pk_tok *want = malloc(4096 * sizeof *want);
         seen s1 = { 0 }, s2 = { 0 }, s3 = { 0 };
         pk_transcribe_opts o4;
-        pk_transcribe_defaults(&o4);
+        pk_transcribe_defaults(m, &o4);
         o4.max_chunk_s = 10;
         pk_seg got[8];
         long nwant = 0;
@@ -482,7 +482,7 @@ int main(int argc, char **argv) {
      * a refusal refused too */
     {
         pk_transcribe_opts oh;
-        pk_transcribe_defaults(&oh);
+        pk_transcribe_defaults(m, &oh);
         oh.max_chunk_s = 0.5;
         CHECK(pk_steps_new(a, &X, &oh) == NULL, "steps: max_chunk_s under a second, none");
         pk_steps *st = pk_steps_new(a, &X0, NULL);
@@ -771,7 +771,7 @@ int main(int argc, char **argv) {
             const pk_audio AU = pk_audio_floats(au, (size_t)N);
             const double secs[] = { 30.72, 12, 5, 2 };
             pk_transcribe_opts co;
-            pk_transcribe_defaults(&co);
+            pk_transcribe_defaults(m, &co);
             co.max_chunk_s = secs[RND() % 4];
             co.context = RND() % 4 != 0;
             run *c = run_new(a, &AU, &co);

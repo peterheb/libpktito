@@ -1420,6 +1420,9 @@ static int bind_cohere(pk_file *f, pk_model *m) {
 }
 
 static int bind(pk_file *f, pk_model *m) {
+    memcpy(m->arch, f->h.arch, sizeof m->arch);
+    for (size_t i = 0; i < sizeof f->h.digest; i++)
+        snprintf(m->id + 2 * i, 3, "%02x", f->h.digest[i]);
     if (!strcmp(f->h.arch, "cohere-asr"))
         return bind_cohere(f, m);
     if (!strcmp(f->h.arch, "sortformer"))
@@ -1570,6 +1573,80 @@ void pk_model_free(pk_model *m) {
 }
 
 const char *pk_model_name(const pk_model *m) { return m->name; }
+
+/* What a model is and can do. Each family's answers are here, in one
+ * place, until a file says them itself (docs/API-1.0.md, "The model
+ * file"); Cohere's from docs/COHERE.md, Parakeet's from the README. */
+void pk_model_caps_get(const pk_model *m, pk_model_caps *out) {
+    memset(out, 0, sizeof *out);
+    out->family = m->arch;
+    out->id = m->id;
+    if (m->embedder) {
+        out->task = PK_TASK_EMBED;
+        return;
+    }
+    if (m->diar) {
+        out->task = PK_TASK_DIAR;
+        out->time_step_s = pk_model_frame_seconds(m);
+        return;
+    }
+    out->task = PK_TASK_ASR;
+    out->languages = pk_model_meta(m, "languages");
+    out->time_step_s = pk_model_frame_seconds(m);
+    if (m->co) {
+        out->takes_language = 1;
+        out->styles = 1 << PK_STYLE_VERBATIM | 1 << PK_STYLE_CLEAN;
+        out->word_times = m->co->has_align ? 1 : 0;
+        out->streams = 1;
+        out->chunk_s = 30;
+        out->max_chunk_s = 35;          /* the checkpoint's max_audio_clip_s */
+        return;
+    }
+    out->styles = 1 << PK_STYLE_VERBATIM;
+    out->word_times = 1;
+    out->streams = 1;
+    out->fast_mode = 1;
+    out->chunk_s = 30.72;
+    out->retry = 1;
+    out->context = 1;
+}
+
+static int no(char *err, size_t errlen, const pk_model *m, const char *what) {
+    if (err && errlen)
+        snprintf(err, errlen, "%s %s", m->name, what);
+    return -1;
+}
+
+/* A language as the file's `languages` lists them, by commas or spaces */
+static int has_language(const char *list, const char *code) {
+    const size_t n = strlen(code);
+    for (const char *p = list; p && *p;) {
+        const size_t len = strcspn(p, ", ");
+        if (len == n && !memcmp(p, code, n))
+            return 1;
+        p += len;
+        p += strspn(p, ", ");
+    }
+    return 0;
+}
+
+int pk_asr_check(const pk_model *m, const pk_ask *ask, char *err, size_t errlen) {
+    pk_model_caps c;
+    pk_model_caps_get(m, &c);
+    if (c.task != PK_TASK_ASR)
+        return no(err, errlen, m, "is not a recognizer's model");
+    if (!ask)
+        return 0;
+    if (ask->language && !c.takes_language)
+        return no(err, errlen, m, "is not told a language: it writes the one it hears");
+    if (ask->language && (!*ask->language || strlen(ask->language) > 15 || !has_language(c.languages, ask->language)))
+        return no(err, errlen, m, "has no such language (pktito-c info lists them)");
+    if (ask->context && !c.takes_context)
+        return no(err, errlen, m, "takes no words to expect");
+    if (ask->style < 0 || ask->style > PK_STYLE_CLEAN || (ask->style && !(c.styles >> ask->style & 1)))
+        return no(err, errlen, m, "does not write in that style");
+    return 0;
+}
 int pk_model_has_encoder(const pk_model *m) { return !m->encoder_coreml; }
 
 void pk_model_describe(const pk_model *m, pk_model_info *out) {
@@ -1595,6 +1672,8 @@ double pk_model_frame_seconds(const pk_model *m) {
         return (double)m->hop / m->sample_rate;
     if (m->diar)                   /* a row of a diarizer's probabilities */
         return (double)m->dw.stack / m->dw.upsample * m->hop / m->sample_rate;
+    if (m->co)                     /* a feature frame: what the alignment's times are in */
+        return (double)m->hop / m->sample_rate;
     return 8.0 * m->hop / m->sample_rate;
 }
 

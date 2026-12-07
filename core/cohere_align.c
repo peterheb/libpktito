@@ -314,19 +314,22 @@ static size_t piece_bytes(const pk_model *m, uint32_t id, const unsigned char **
 /* Whether the transcript is written without spaces, so that its tokens
  * are timed and not its words: Japanese or Chinese by the prompt, or with
  * no language given, most of its letters Chinese characters or kana. */
-static int no_spaces(const pk_cohere *c, const char *language, const uint32_t *ids, size_t n) {
+static int no_spaces(const pk_model *m, const char *language, const void *ids, size_t stride, size_t n) {
     if (language)
         return !strcmp(language, "ja") || !strcmp(language, "zh");
+    if (!m->co->has_align)                  /* the letters' classes are the alignment's tables */
+        return 0;
     size_t letters = 0, cjk = 0;
     for (size_t i = 0; i < n; i++) {
         const unsigned char *s;
         unsigned char one;
         int mark;
-        const size_t len = piece_bytes(c->m, ids[i], &s, &one, &mark);
+        const uint32_t id = *(const uint32_t *)(const void *)((const char *)ids + i * stride);
+        const size_t len = piece_bytes(m, id, &s, &one, &mark);
         for (size_t j = 0; j < len;) {
             int bad;
             const int32_t cp = utf8_next(s, len, &j, &bad);
-            if (!bad && (class_of(&c->w->al, cp) & CLASS_LETTER)) {
+            if (!bad && (class_of(&m->co->al, cp) & CLASS_LETTER)) {
                 letters++;
                 cjk += (size_t)is_cjk(cp);
             }
@@ -335,13 +338,42 @@ static int no_spaces(const pk_cohere *c, const char *language, const uint32_t *i
     return 2 * cjk > letters;
 }
 
+/* The words co_words makes, from tokens that carry their times
+ * (token_times): a word's first token starts it and its last ends it.
+ * The language is not known here, so text is taken to be without spaces
+ * by its letters alone. */
+size_t co_tok_words(const pk_model *m, const pk_tok *t, size_t n, pk_word *out) {
+    const int each = no_spaces(m, NULL, t, sizeof *t, n);
+    size_t k = 0;
+    int text = 0;                           /* the open word has a byte written */
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char *s;
+        unsigned char one;
+        int mark;
+        const size_t pn = piece_bytes(m, (uint32_t)t[i].id, &s, &one, &mark);
+        /* a word with nothing written yet, a mark alone or tokens that
+         * write nothing, takes what follows it */
+        if (k == 0 || (text && (mark || (each && pn)))) {
+            out[k++] = (pk_word){ (int32_t)i, 0, t[i].frame, t[i].frame };
+            text = 0;
+        }
+        if (pn && !text) {
+            out[k - 1].start = t[i].frame;
+            text = 1;
+        }
+        out[k - 1].ntok++;
+        out[k - 1].end = t[i].frame + t[i].dur;
+    }
+    return k;
+}
+
 /* The chunk's tokens as words, each with its labels: c->words, c->labels.
  * A word is the tokens from one with the word mark up to the next; without
  * spaces, a token.
  * 0, or -1 out of memory. */
 int co_words(pk_cohere *c, const char *language, const uint32_t *ids, size_t n) {
     const pk_model *m = c->m;
-    const int each = no_spaces(c, language, ids, n);
+    const int each = no_spaces(m, language, ids, sizeof *ids, n);
     /* a word has a label for each byte of its text at most, and one for
      * its mark */
     size_t room = 0;
@@ -718,6 +750,24 @@ static int place(pk_cohere *c, size_t npos) {
  * span evenly, and a word with no labels (punctuation alone) stands at
  * the end of the word before it. With no word timed the tokens are spread
  * over the chunk. */
+/* Whether a piece has a letter or a digit in it: something said */
+static int spoken(const pk_model *m, uint32_t id) {
+    const unsigned char *s;
+    unsigned char one;
+    int mark;
+    const size_t len = piece_bytes(m, id, &s, &one, &mark);
+    if (id < m->n_pieces && m->piece_type[id] == PK_PIECE_BYTE)
+        return 1;                           /* a part of a character the vocabulary lacks */
+    for (size_t j = 0; j < len;) {
+        int bad;
+        const int32_t cp = utf8_next(s, len, &j, &bad);
+        const int cl = bad ? 0 : class_of(&m->co->al, cp);
+        if (cl & CLASS_LETTER || (cl & 7) == CLASS_DIGIT)
+            return 1;
+    }
+    return 0;
+}
+
 static void token_times(pk_cohere *c, const uint32_t *ids, size_t n, uint32_t T) {
     size_t timed = 0;
     for (size_t i = 0; i < c->n_words; i++)
@@ -740,10 +790,19 @@ static void token_times(pk_cohere *c, const uint32_t *ids, size_t n, uint32_t T)
                 c->toks[w->first + k].frame = (int32_t)at;
             continue;
         }
+        /* the word's span to its tokens that have a letter or a digit,
+         * each a share; its punctuation at the end of what it follows,
+         * with no time of its own */
         const long span = w->end - w->start;
+        long said = 0, done = 0;
+        for (uint32_t k = 0; k < w->count; k++)
+            said += spoken(c->m, ids[w->first + k]);
         for (uint32_t k = 0; k < w->count; k++) {
-            const long f0 = w->start + span * (long)k / (long)w->count;
-            const long f1 = w->start + span * ((long)k + 1) / (long)w->count;
+            const int sp = said ? spoken(c->m, ids[w->first + k]) : 1;
+            const long of = said ? said : (long)w->count;
+            const long f0 = w->start + span * done / of;
+            done += sp;
+            const long f1 = w->start + span * done / of;
             c->toks[w->first + k].frame = (int32_t)f0;
             c->toks[w->first + k].dur = (int32_t)(f1 - f0);
         }

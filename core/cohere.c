@@ -442,13 +442,14 @@ static int hex(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
  * byte, any other its text with U+2581 a space; and the white space at
  * both ends is left out. Returns the text's length whatever cap is; out
  * holds what fits of it, whole characters, and a NUL. */
-size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *out, size_t cap) {
+size_t co_text(const pk_model *m, const void *ids, size_t stride, size_t n, char *out, size_t cap) {
+#define ID(i) (*(const uint32_t *)(const void *)((const char *)ids + (i) * stride))
     writer w = { out, cap ? cap - 1 : 0, 0, 0 };
     unsigned char run[64];
     size_t nrun = 0;
     for (size_t i = 0; i <= n; i++) {
-        const int type = i < n && ids[i] < m->n_pieces ? m->piece_type[ids[i]] : PK_PIECE_CONTROL;
-        const char *s = i < n && ids[i] < m->n_pieces ? m->piece_text + m->piece_off[ids[i]] : NULL;
+        const int type = i < n && ID(i) < m->n_pieces ? m->piece_type[ID(i)] : PK_PIECE_CONTROL;
+        const char *s = i < n && ID(i) < m->n_pieces ? m->piece_text + m->piece_off[ID(i)] : NULL;
         if (type == PK_PIECE_BYTE) {
             if (nrun == sizeof run) {
                 /* a full run is written up to its last character's start,
@@ -470,7 +471,7 @@ size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *ou
         nrun = 0;
         if (type != PK_PIECE_NORMAL && type != PK_PIECE_USER)
             continue;
-        const size_t len = m->piece_off[ids[i] + 1] - m->piece_off[ids[i]];
+        const size_t len = m->piece_off[ID(i) + 1] - m->piece_off[ID(i)];
         for (size_t k = 0; k < len;) {
             if (len - k >= 3 && !memcmp(s + k, SPACE, 3)) {
                 put(&w, " ", 1);
@@ -490,6 +491,11 @@ size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *ou
         out[end] = 0;
     }
     return w.len;
+#undef ID
+}
+
+size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *out, size_t cap) {
+    return co_text(m, ids, sizeof *ids, n, out, cap);
 }
 
 /* ---------------------------------------------------------- a recording --- */

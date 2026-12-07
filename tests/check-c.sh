@@ -92,21 +92,21 @@ else
     && echo "test.wav: B4's embedding of 4 s is ref's" \
     || { echo "test.wav: FAIL - B4's embedding differs from tests/data/test.b4.txt"; exit 1; }
 fi
-# A Cohere Transcribe 2 model's words and their times, as subtitles: the
+# A Cohere Transcribe 2 model's words and their times, in the JSON document: the
 # tiny model's (its odd shapes), and nano's, each the bytes ref wrote, on
 # every thread and on one
-./pktito-c -m $TINY_COHERE --vtt tests/data/test.wav | cmp -s - tests/data/test.tiny-cohere.vtt \
-  && ./pktito-c -t 1 -m $TINY_COHERE --vtt tests/data/test.wav | cmp -s - tests/data/test.tiny-cohere.vtt \
+./pktito-c -m $TINY_COHERE --json tests/data/test.wav | cmp -s - tests/data/test.tiny-cohere.json \
+  && ./pktito-c -t 1 -m $TINY_COHERE --json tests/data/test.wav | cmp -s - tests/data/test.tiny-cohere.json \
   && ./pktito-c -m $TINY_COHERE tests/data/test.wav tests/data/test.wav > /dev/null \
   && echo "pktito-c: the tiny Cohere model's words and times are ref's" \
-  || { echo "pktito-c: FAIL - the tiny Cohere model's differ from tests/data/test.tiny-cohere.vtt"; exit 1; }
+  || { echo "pktito-c: FAIL - the tiny Cohere model's differ from tests/data/test.tiny-cohere.json"; exit 1; }
 f=models/cohere-transcribe-2.0-nano.pkf
 if [ ! -f $f ]; then echo "test.wav: no $f - skipped"
 else
-  ./pktito-c -m $f --vtt tests/data/test.wav | cmp -s - tests/data/test.cohere-nano.vtt \
-    && ./pktito-c -t 1 -m $f --vtt tests/data/test.wav | cmp -s - tests/data/test.cohere-nano.vtt \
-    && echo "test.wav: Cohere nano's subtitles are ref's, every word and time" \
-    || { echo "test.wav: FAIL - Cohere nano's subtitles differ from tests/data/test.cohere-nano.vtt"; exit 1; }
+  ./pktito-c -m $f --json tests/data/test.wav | cmp -s - tests/data/test.cohere-nano.json \
+    && ./pktito-c -t 1 -m $f --json tests/data/test.wav | cmp -s - tests/data/test.cohere-nano.json \
+    && echo "test.wav: Cohere nano's document is ref's, every word and time" \
+    || { echo "test.wav: FAIL - Cohere nano's subtitles differ from tests/data/test.cohere-nano.json"; exit 1; }
 fi
 for v in v2 v3; do f=models/parakeet-tdt-0.6b-$v.pkf
   if [ ! -f $f ]; then echo "test.wav: no $f - skipped"; continue; fi

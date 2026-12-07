@@ -42,7 +42,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PERIOD   3      /* encoder frames, 0.24 s */
+/* In Parakeet's encoder frames of 0.08 s, which the measurements were made
+ * in: a model whose times are finer has them scaled (sent.k), 8 times for
+ * one that counts in 10 ms. A model that gives a period no time of its own
+ * (Cohere's: core/cohere_align.c gives a word's span to its letters)
+ * leaves the pause to say whether an abbreviation ended a sentence. */
+#define PERIOD   3      /* 0.24 s */
 #define PAUSE    7      /* 0.56 s */
 #define LONG     375    /* 30 s: a sentence longer than this is broken */
 #define PART_MIN 125    /* into a first part of 10 */
@@ -159,6 +164,7 @@ typedef struct {
     const pk_tok   *t;
     size_t          n;
     int             english, ordinals;
+    int32_t         k;      /* the model's times in a frame of 0.08 s */
     char           *text;
     uint32_t       *cp;
     size_t          cap;
@@ -297,7 +303,7 @@ static int ends(const sent *s, const word *w, const word *x) {
     if (x->first < 0 && !x->title)
         return 0;
     if (w->mark == '.' && w->shape != PLAIN && (w->shape != NUMBER || s->ordinals)
-        && w->period < PERIOD && x->start - w->said < PAUSE)
+        && w->period < PERIOD * s->k && x->start - w->said < PAUSE * s->k)
         return 0;
     return 1;
 }
@@ -318,7 +324,7 @@ static int part_end(sent *s, size_t a0, size_t b, int32_t start, size_t *at) {
     for (size_t i = 0; w.b < b; i++, w = x) {
         if (describe(s, w.b, &x))
             return -1;
-        const int span = w.end - start >= PART_MIN && w.end - start <= PART_MAX;
+        const int span = w.end - start >= PART_MIN * s->k && w.end - start <= PART_MAX * s->k;
         const int32_t pause = x.start - w.end;
         if (span && w.part)
             marked = w.b;
@@ -336,6 +342,8 @@ long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *s
                   int done, pk_sentence *out) {
     sent s = { .m = m, .t = t, .n = n, .english = lang && !strcmp(lang, "en"),
                .ordinals = lang && !strcmp(lang, "de"), .cap = 64 };
+    const double per = 0.08 / pk_model_frame_seconds(m);
+    s.k = per > 1 ? (int32_t)(per + 0.5) : 1;
     long k = 0;
     word w, x;
     if (!n)
@@ -345,7 +353,7 @@ long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *s
     size_t s0 = 0;              /* the open sentence's first token */
     int32_t start = w.start;
     for (;;) {
-        if (w.end - start > LONG && s0 < w.a) {
+        if (w.end - start > LONG * s.k && s0 < w.a) {
             size_t at;
             if (part_end(&s, s0, w.b, start, &at))
                 goto oom;

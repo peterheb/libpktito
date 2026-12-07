@@ -211,6 +211,24 @@ cue a chunk. The functions' shapes above do not change for it; their
 rules do, each by measurement on that language's text, and until then a
 chunk's language from the model stands in for the guess.
 
+## What is built (branch `cohere`, 2026-12-07)
+
+Step 1 of the order below, but for `pk_heard`: `pk_model_caps_get`,
+`pk_ask`, `pk_asr_check`, `pk_asr_ask`, `pk_transcribe_defaults(m, o)`
+and `pk_transcribe_opts.ask`; a Cohere model inside `pk_asr`, through
+`pk_asr_run`, `pk_asr_transcribe`, `pk_steps_*`, `pk_text`, `pk_words`,
+`pk_sentences`; the CLI's one path, with what a model cannot take
+refused. The caps are a table in core/model.c by family, not yet params
+of the file. Tokens are still `{id, frame, dur}` with the frame
+`pk_model_frame_seconds` long (0.01 s for Cohere): the move to
+`pk_heard` and samples is the next change, and the document is still
+"pktito/1".
+
+Against the sketch above, as built: `takes_language` is 0 or 1 (no model
+must be told), `word_times` 0 or 1 until an aligner's file exists, and
+`streams` is 1 for Cohere, since pktito-c's stream is pk_asr_run on each
+stretch between pauses and asks nothing more of a model.
+
 ## Order of work
 
 1. `pk_model_caps`, `pk_ask`, `pk_heard`; Cohere inside `pk_asr`;

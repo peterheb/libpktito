@@ -114,6 +114,42 @@ void pk_model_describe(const pk_model *m, pk_model_info *out);
 int    pk_model_rate(const pk_model *m);
 double pk_model_frame_seconds(const pk_model *m);
 
+/* What a model is and can do: a caller asks, and does not tell a family by
+ * its name (docs/API-1.0.md). family and id last as long as the model. */
+typedef enum { PK_TASK_ASR = 1, PK_TASK_DIAR, PK_TASK_EMBED } pk_task;
+typedef enum { PK_STYLE_DEFAULT = 0, PK_STYLE_VERBATIM, PK_STYLE_CLEAN } pk_style;
+typedef struct {
+    pk_task     task;
+    const char *family;         /* "parakeet-tdt", "cohere-asr", ...: the file's architecture */
+    const char *id;             /* the file's digest, 64 hex digits: what a stored result
+                                   names its model by, beside pk_model_name */
+    const char *languages;      /* a recognizer's, as its file lists them; NULL: not said */
+    int    takes_language;      /* a caller may tell it the language spoken */
+    int    tells_language;      /* it says a chunk's language itself */
+    int    takes_context;       /* words to expect */
+    int    styles;              /* bit 1 << s for each pk_style s it writes in */
+    int    word_times;          /* 1: its words have times */
+    int    streams;             /* it hears a recording a stretch at a time as it arrives */
+    int    fast_mode;           /* pk_asr_set_fast_mode changes something */
+    double time_step_s;         /* what its times are multiples of: 0.08, 0.01 */
+    double chunk_s;             /* the chunk it is measured at: pk_transcribe_defaults' */
+    double max_chunk_s;         /* the most it hears at once; 0: no limit of its own */
+    int    retry, context;      /* pk_transcribe_defaults' for it; 0: it has neither */
+} pk_model_caps;
+
+void pk_model_caps_get(const pk_model *m, pk_model_caps *out);
+
+/* What a caller may say of a recording: NULL and PK_STYLE_DEFAULT are the
+ * model's own. A model that cannot take a value refuses it, with why in
+ * err (pk_asr_check: 0, or -1), and never ignores it. */
+typedef struct {
+    const char *language;       /* one of the model's languages ("de"), or NULL */
+    const char *context;        /* words to expect, or NULL */
+    pk_style    style;
+} pk_ask;
+
+int pk_asr_check(const pk_model *m, const pk_ask *ask, char *err, size_t errlen);
+
 /* The speakers a diarizer's model tells apart (8 for Nemotron 3
  * Diarization), or 0 for a recognizer's. */
 int pk_model_speakers(const pk_model *m);
@@ -171,7 +207,14 @@ typedef struct pk_asr pk_asr;
  * threads and the memory for that the first time a recording takes them. */
 pk_asr *pk_asr_new(const pk_model *m, int threads);
 void    pk_asr_free(pk_asr *a);
+
+/* What the caller says of the recordings after this call, until the next:
+ * 0, or -1 where the model cannot take it (pk_asr_check), which leaves
+ * what was said before. NULL is nothing said. pk_asr_transcribe and
+ * pk_steps_new say their options' ask themselves. */
+int     pk_asr_ask(pk_asr *a, const pk_ask *ask);
 int     pk_asr_threads(const pk_asr *a);
+const pk_model *pk_asr_model(const pk_asr *a);      /* the model it was made for */
 
 /* The fast mode, off until asked for: the encoder's activations in blocks
  * of 64 inputs, not 32, wherever an input is whole blocks of 64 (every one
@@ -360,9 +403,14 @@ typedef struct {
     double max_chunk_s;         /* 30.72: the most the encoder hears at once (README, "Long recordings") */
     int    retry;               /* 1: speech the model wrote nothing for heard again */
     int    context;             /* 1: a cut in mid-sentence heard with the speech past it */
+    pk_ask ask;                 /* the language, the style: nothing */
 } pk_transcribe_opts;
 
-void pk_transcribe_defaults(pk_transcribe_opts *o);
+/* m's own: the chunk it was measured at, and the retry and the context
+ * where it has them (pk_model_caps). A run is refused (-1, NULL) with a
+ * chunk longer than the model takes, a retry or a context it has not, or
+ * an ask it cannot take. */
+void pk_transcribe_defaults(const pk_model *m, pk_transcribe_opts *o);
 
 int pk_asr_transcribe(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o, pk_chunk_fn fn,
                       void *arg);

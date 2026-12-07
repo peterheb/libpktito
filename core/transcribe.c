@@ -206,7 +206,16 @@
 #define EDGE_END_S   0.4
 #define EDGE_LETTERS 3
 
-void pk_transcribe_defaults(pk_transcribe_opts *o) {
+void pk_transcribe_defaults(const pk_model *m, pk_transcribe_opts *o) {
+    pk_model_caps c;
+    pk_model_caps_get(m, &c);
+    memset(o, 0, sizeof *o);
+    if (c.family && strcmp(c.family, "parakeet-tdt")) {     /* another family's: its own */
+        o->max_chunk_s = c.chunk_s;
+        o->retry = c.retry;
+        o->context = c.context;
+        return;
+    }
     /* 3072 mel frames, 384 encoder frames: the length the Neural Engine's
      * encoder is built for, which pads a shorter chunk to it - at 30 s,
      * every window was at least 2.3% padding. 30.72 s alone took long40
@@ -1118,10 +1127,15 @@ static int levels(run *r) {
 static run *run_new(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o) {
     pk_transcribe_opts def;
     if (!o) {
-        pk_transcribe_defaults(&def);
+        pk_transcribe_defaults(a->m, &def);
         o = &def;
     }
     const pk_model *m = a->m;
+    pk_model_caps caps;
+    pk_model_caps_get(m, &caps);
+    if ((caps.max_chunk_s > 0 && o->max_chunk_s > caps.max_chunk_s) || (o->retry && !caps.retry)
+        || (o->context && !caps.context) || pk_asr_ask(a, &o->ask))
+        return NULL;
     const int rate = pk_model_rate(m);
     const int64_t max_len = (int64_t)(o->max_chunk_s * rate);
     if (max_len < rate)

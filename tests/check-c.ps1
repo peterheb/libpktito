@@ -137,12 +137,12 @@ if (-not $Embed -or -not (Test-Path $Embed)) { "test.wav: no $Embed - skipped" }
 }
 Remove-Item tests\e.out
 
-# a Cohere Transcribe 2 model's words and their times, as subtitles: the tiny
+# a Cohere Transcribe 2 model's words and their times, in the JSON document: the tiny
 # model's, ref's bytes on one thread and on every core
 foreach ($t in '', '-t 1 ') {
-    cmd /c "pktito-c.exe $t-m $tinycohere --vtt tests\data\test.wav > tests\c.out"
-    if (-not (same tests\c.out tests\data\test.tiny-cohere.vtt)) {
-        "pktito-c: FAIL - the tiny Cohere model's differ from tests\data\test.tiny-cohere.vtt"; exit 1
+    cmd /c "pktito-c.exe $t-m $tinycohere --json tests\data\test.wav > tests\c.out"
+    if (-not (same tests\c.out tests\data\test.tiny-cohere.json)) {
+        "pktito-c: FAIL - the tiny Cohere model's differ from tests\data\test.tiny-cohere.json"; exit 1
     }
 }
 "pktito-c: the tiny Cohere model's words and times are ref's"

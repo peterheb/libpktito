@@ -43,6 +43,14 @@ struct pk_asr {
     const pk_model *m;
     pk_pool *pool;
     int nth;
+    /* A Cohere Transcribe model's engine (core/cohere.h), where m is one:
+     * then pool is its pool, and nothing below but ask, vad and pcm is
+     * used */
+    struct pk_cohere *co;
+    /* What the caller said of the recording (pk_asr_ask); language is a
+     * copy */
+    pk_ask ask;
+    char ask_language[16];
     /* Every core, or the fast kind alone (pk_os_fast_cores, `fast` of them)
      * where the cores are of two kinds and the threads are pktito's choice:
      * `tune` the long recordings until the one that times the encoder's

@@ -238,6 +238,8 @@ struct pk_model {
     size_t size;
     void  *raw;                /* the copy pk_model_from_bytes made, or NULL: mapped */
     char   name[64];
+    char arch[32];                 /* the file's architecture: its family */
+    char id[65];                   /* the file's digest (core/pkf.h) in hex: pk_model_caps' id */
     int    diar;               /* a diarizer's ("sortformer"): the features, the encoder's
                                   shapes and dw below; no decoder, vocabulary or VAD */
 

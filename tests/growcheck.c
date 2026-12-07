@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
                     if (!all && ti != li)       /* every core at 30.72 s, one thread at 12 */
                         continue;
                     pk_transcribe_opts o;
-                    pk_transcribe_defaults(&o);
+                    pk_transcribe_defaults(m, &o);
                     o.max_chunk_s = lens[li];
                     o.retry = !(mode & 1);
                     o.context = !(mode & 2);

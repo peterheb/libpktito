@@ -2410,9 +2410,36 @@ static void cohere_engine_cases(const pk_model *m, int deep) {
         FAIL("pk_cohere_new");
         return;
     }
-    g_cases++;
-    if (pk_asr_new(m, 1))
-        FAIL("a Cohere model made a pk_asr");
+    /* the transcriber hears what the engine does: the same tokens, with
+     * the alignment's times where the file has them; and what the model
+     * cannot take is refused */
+    {
+        pk_asr *a = pk_asr_new(m, deep ? 3 : 1);
+        float *y = audio(4 * 16000);
+        pk_cohere_opts o;
+        pk_cohere_defaults(&o);
+        const uint32_t *ids;
+        const pk_tok *got, *want = NULL;
+        const long n = pk_cohere_run(c, y, 4 * 16000, &o, &ids);
+        if (n > 0)
+            pk_cohere_align(c, &o, ids, (size_t)n, &want, NULL);
+        g_cases++;
+        if (!a || pk_asr_run(a, y, 4 * 16000, &got) != n || (n > 0 && want && memcmp(got, want, (size_t)n * sizeof *got)))
+            FAIL("pk_asr_run and the engine differ");
+        char err[128];
+        const pk_ask xx = { "xx", NULL, PK_STYLE_DEFAULT }, ctx = { NULL, "words", PK_STYLE_DEFAULT },
+                     ja = { "ja", NULL, PK_STYLE_CLEAN };
+        pk_model_caps caps;
+        pk_model_caps_get(m, &caps);
+        g_cases++;
+        if (!a || pk_asr_ask(a, &xx) != -1 || pk_asr_ask(a, &ctx) != -1 || pk_asr_ask(a, &ja) != (pk_cohere_language(m, "ja") ? 0 : -1) || pk_asr_ask(a, NULL)
+            || pk_asr_check(m, &xx, err, sizeof err) != -1 || !err[0] || caps.task != PK_TASK_ASR || !caps.streams
+            || !caps.takes_language || strcmp(caps.family, "cohere-asr") || strlen(caps.id) != 64
+            || pk_asr_set_gpu(a, 1) != -1)
+            FAIL("what a Cohere model's transcriber takes and refuses");
+        free(y);
+        pk_asr_free(a);
+    }
     static const size_t lens[] = { 0, 1, 159, 160, 161, 400, 1279, 1280, 1281, 4000, 16000, 48000, 88000 };
     const size_t nl = deep ? sizeof lens / sizeof lens[0] : 7;
     float *x = audio(36 * 16000);

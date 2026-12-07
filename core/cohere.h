@@ -197,6 +197,12 @@ long co_score(pk_cohere *c, const uint32_t *prompt, size_t P, const uint32_t *id
 
 /* ids[0, n) as the words that are timed, c->words, each with the alignment
  * head's labels for its text, in c->labels: 0, or -1 out of memory. */
+/* pk_cohere_text and pk_text for this family: the ids n fields of
+ * int32 or uint32, stride bytes apart */
+size_t co_text(const pk_model *m, const void *ids, size_t stride, size_t n, char *out, size_t cap);
+/* pk_words for this family: co_words' words of the tokens, a token each
+ * where the text is written without spaces, with their tokens' times */
+size_t co_tok_words(const pk_model *m, const pk_tok *t, size_t n, pk_word *out);
 int co_words(pk_cohere *c, const char *language, const uint32_t *ids, size_t n);
 
 /* The times of the chunk last heard, whose transcript is ids[0, n), in

@@ -267,10 +267,23 @@ Not tried:
 
 ## What a merge still needs
 
-- --json, --speakers and --stream for this model: the words and times are
-  here (pk_cohere_align; pk_cohere_chunk carries them), and the CLI's
-  --srt and --vtt use them, but its JSON document and the diarizer's pass
-  are written round pk_asr's chunks.
+- The transcriber is pk_asr, as any recognizer's (docs/API-1.0.md):
+  pk_asr_new takes this model, pk_asr_ask its language and style, and its
+  tokens carry the alignment's times in frames of 10 ms
+  (pk_model_frame_seconds). So --json, --speakers, --stream, sentences and
+  subtitles are the CLI's one path, and tests/data/test.cohere-nano.json
+  is ref's document, which avx512-vnni (9950X) and neon-sme (M4 Pro) write
+  byte for byte, 2026-12-07. Still this family's alone: pktito-c bench's
+  stage times, and the pk_cohere_* names, which docs/API-1.0.md retires.
+- Text without spaces: a Japanese or Chinese word is a token, so a
+  subtitle's line has a space between its characters, and the sentence
+  rule knows no 。 (docs/API-1.0.md, "Text that is not European").
+- Sentences: the rule's frame counts are scaled to 10 ms, and a period has
+  no time of its own here, so an abbreviation's period is judged by the
+  pause after it alone. Not measured against texts as Parakeet's was
+  (tests/sentcheck --eval).
+- --stream: the stretches are heard as Parakeet's are; the 1000 ms pause
+  was chosen on Parakeet's WER and is not measured for this model.
 - The recording's cut: this uses pk_chunks at 30 s, as Parakeet does; the
   checkpoint's processor cuts at the quietest tenth of a second in the last
   5 s of each 35 s. Not compared on long recordings.

@@ -170,12 +170,12 @@ static const char *usage_options =
     "                               in $PKTITO_QNN_CACHE\n"
     "      --encoder FILE  with --npu (which it implies), the NPU's encoder by\n"
     "                      name: a Core ML model (.mlmodelc) or a QNN graph (.qnn)\n"
-    "      --max-chunk S   longest chunk, in seconds (30.72); longer audio is cut\n"
-    "                      at pauses\n"
-    "      --language CODE with a Cohere Transcribe model: the language spoken,\n"
-    "                      such as en; without it the model tells\n"
-    "      --clean         with a Cohere Transcribe model: leave out fillers and\n"
-    "                      repeats\n"
+    "      --max-chunk S   longest chunk, in seconds (the model's own: 30.72 for\n"
+    "                      Parakeet); longer audio is cut at pauses\n"
+    "      --language CODE the language spoken, such as en, for a model that is\n"
+    "                      told it (pktito-c info); without it the model tells\n"
+    "      --clean         leave out fillers and repeats, for a model that can\n"
+    "                      An option a model cannot take is refused.\n"
     "      --no-retry      don't retranscribe speech that gave no words\n"
     "      --no-context    don't extend a cut made mid-sentence\n"
     "                      (with --no-retry: each chunk exactly as NeMo has it)\n"
@@ -297,9 +297,7 @@ static void embedder_takes(const opts *o, const char *what) {
 static void parse(int argc, char **argv, opts *o) {
     memset(o, 0, sizeof *o);
     o->cmd = "text";
-    pk_transcribe_opts d;
-    pk_transcribe_defaults(&d);
-    o->max_chunk = d.max_chunk_s;
+    o->max_chunk = 0;               /* the model's own (max_chunk_of) */
     o->pause_ms = 1000;
     o->ins = calloc((size_t)argc, sizeof *o->ins);
     if (!o->ins)
@@ -1018,6 +1016,18 @@ static void read_failed(const file_audio *f, const char *path) {
  * speech, else its speech cut at its silences, and what lies between that
  * is neither silent nor too short to hear. The VAD runs on a's threads, as
  * pk_asr_transcribe's does. */
+/* --max-chunk's seconds, or the model's own chunk (pk_transcribe_defaults) */
+static double max_chunk_of(const opts *o, const pk_model *m) {
+    pk_transcribe_opts d;
+    pk_transcribe_defaults(m, &d);
+    return o->max_chunk > 0 ? o->max_chunk : d.max_chunk_s;
+}
+
+/* --language and --clean, as the library is asked them */
+static pk_ask ask_of(const opts *o) {
+    return (pk_ask){ o->language, NULL, o->clean ? PK_STYLE_CLEAN : PK_STYLE_DEFAULT };
+}
+
 static pk_seg *chunks_of(pk_asr *a, const pk_model *m, const pk_audio *x, double max_chunk,
                          size_t *nchunks, double *vad_s) {
     const int rate = pk_model_rate(m);
@@ -2034,10 +2044,11 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
         out.frame = (uint32_t)llround(out.fs * rate);
     }
     pk_transcribe_opts to;
-    pk_transcribe_defaults(&to);
-    to.max_chunk_s = o->max_chunk;
-    to.retry = !o->no_retry;
-    to.context = !o->no_context;
+    pk_transcribe_defaults(m, &to);
+    to.max_chunk_s = max_chunk_of(o, m);
+    to.retry = to.retry && !o->no_retry;
+    to.context = to.context && !o->no_context;
+    to.ask = ask_of(o);
     late_chunks lc = { 0 };
     /* what goes before a file's transcript: at once, or for a pipe, whose
      * chunks are printed at its end, once it is known to hold audio */
@@ -2176,7 +2187,7 @@ static int stream(const opts *o, pk_model *m) {
     sp.min_silence_ms = o->pause_ms;
     pk_vad_iter it;
     pk_vad_iter_init(&it, rate, &sp);
-    const int64_t max_len = (int64_t)(o->max_chunk * rate);
+    const int64_t max_len = (int64_t)(max_chunk_of(o, m) * rate);
     /* buf holds the samples from `base` on; probs the frames' probabilities
      * since then, for the cut */
     size_t cap = (size_t)max_len + 4 * rate, have = 0, pcap = cap / PK_VAD_SAMPLES + 2;
@@ -2398,7 +2409,7 @@ static int bench(const opts *o, pk_model *m) {
     pk_asr *a = asr_new(o, m, 1);
     size_t nc;
     double vad_s;
-    pk_seg *c = chunks_of(a, m, &x, o->max_chunk, &nc, &vad_s);
+    pk_seg *c = chunks_of(a, m, &x, max_chunk_of(o, m), &nc, &vad_s);
     double best = 1e30;
     long ntok = 0;
     for (int rep = 0; rep < 5; rep++) {
@@ -3002,18 +3013,13 @@ static int cohere_chunk(void *arg, const pk_cohere_chunk *c) {
     return 0;
 }
 
-/* A Cohere Transcribe 2 model's commands (docs/COHERE.md): a file's text, a
- * chunk a line, or its subtitles, and bench. An experiment's: none of
- * --json, --speakers and --stream yet. */
+/* pktito-c bench with a Cohere Transcribe 2 model: the run's time and its
+ * stages' (docs/COHERE.md). Everything else such a model does is the
+ * transcriber's, as any recognizer's. */
 static int cohere(const opts *o, pk_model *m) {
-    const int bench = !strcmp(o->cmd, "bench");
-    if (strcmp(o->cmd, "text") && !bench)
-        bad("pktito-c %s does not take a Cohere model yet", o->cmd);
-    if (o->json || o->stream || o->speakers || o->dev || o->npu)
-        bad("a Cohere model gives text and subtitles so far: none of --json, --stream, --speakers, "
-            "--gpu and --npu");
-    if (o->subs && !pk_model_cohere_times(m))
-        bad("this model file has no word times: convert it again for --srt and --vtt");
+    const int bench = 1;
+    if (o->dev > DEV_CPU || o->npu)
+        bad("%s runs on the CPU alone: with --cpu or no device named", pk_model_name(m));
     if (o->language && !pk_cohere_language(m, o->language))
         bad("--language %s: this model takes one of %s, or none for it to tell", o->language,
             pk_model_meta(m, "languages"));
@@ -3059,17 +3065,6 @@ static int cohere(const opts *o, pk_model *m) {
                bt.mel, bt.encoder, bt.cross, bt.prefill, bt.generate,
                out.tokens ? 1e3 * bt.generate / (double)out.tokens : 0.0, bt.align);
         free(all);
-    } else {
-        for (int i = 0; i < o->nin && !rc; i++) {
-            file_audio f;
-            const pk_audio x = open_audio(o->ins[i], pk_model_rate(m), o, &f, 0);
-            cohere_out out = { o, 0, 0, 0, 0, m, { 0 } };
-            if (pk_cohere_transcribe(c, &x, &co, cohere_chunk, &out))
-                die("%s: the transcription failed", o->ins[i]);
-            if (o->subs)
-                cap_print(&out.words, o->subs == SUBS_VTT, o->language, x.n * 1000 / pk_model_rate(m), 0);
-            close_audio(&f);
-        }
     }
     pk_cohere_free(c);
     return rc;
@@ -3134,8 +3129,8 @@ int main(int argc, char **argv) {
         rc = bench_diar(&o, dm);
     } else {
         m = load_model(o.model, argv[0]);
-        if (pk_model_cohere(m)) {
-            rc = cohere(&o, m);
+        if (pk_model_cohere(m) && !strcmp(o.cmd, "bench")) {
+            rc = cohere(&o, m);         /* its own stages' times */
         } else if (pk_embed_dim(m)) {
             /* an embedder's model is told from a recognizer's once it is
              * open: bench times it, and nothing else here hears one */
@@ -3148,6 +3143,21 @@ int main(int argc, char **argv) {
             if (o.cut)
                 bad("%s is for pktito-c embed, and bench with a speaker embedder's model; %s is a recognizer's",
                     o.cut, model_path);
+            /* what the model cannot do is said, not passed over */
+            pk_model_caps caps;
+            pk_model_caps_get(m, &caps);
+            const pk_ask ask = ask_of(&o);
+            char why[256];
+            if (pk_asr_check(m, &ask, why, sizeof why))
+                bad("%s", why);
+            if (o.subs && !caps.word_times)
+                bad("%s has no times for its words: --srt and --vtt need them", pk_model_name(m));
+            if (o.stream && !caps.streams)
+                bad("%s does not hear a recording as it arrives: --stream is not for it", pk_model_name(m));
+            if (pk_model_cohere(m) && (o.dev > DEV_CPU || o.npu))
+                bad("%s runs on the CPU alone: with --cpu or no device named", pk_model_name(m));
+            if (caps.max_chunk_s > 0 && o.max_chunk > caps.max_chunk_s)
+                bad("--max-chunk %g: %s hears %g s at most", o.max_chunk, pk_model_name(m), caps.max_chunk_s);
             rc = !strcmp(o.cmd, "bench") ? bench(&o, m)
                : !strcmp(o.cmd, "segments") || !strcmp(o.cmd, "probs") ? vad(&o, m)
                : o.stream ? stream(&o, m) : transcribe(&o, m, dm);

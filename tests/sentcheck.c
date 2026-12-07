@@ -414,7 +414,7 @@ static double hear(pk_asr *a, const char *path, heard *h) {
     size_t n = x ? pk_wav_read(w, x, (size_t)wi.frames) : 0;
     pk_wav_close(w);
     pk_transcribe_opts o;
-    pk_transcribe_defaults(&o);
+    pk_transcribe_defaults(pk_asr_model(a), &o);
     h->n = 0;
     const pk_audio X = pk_audio_floats(x, n);
     int ok = n && pk_asr_transcribe(a, &X, &o, on_chunk, h) == 0 && h->n;
