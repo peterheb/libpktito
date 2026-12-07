@@ -92,8 +92,26 @@ float32 writes the reference's tokens (no dither) on all 499, and the
 model gives them the log probability the table's row does, with no flip;
 every matrix int8, against the reference with its dither, changes 14
 transcripts as before, with WER 2.81% (0.07% against float32), log p a
-token -0.0209 and 14 flips. With the word times' heads and tables the
-int8 file is 467.6 MB.
+token -0.0209 and 14 flips. With the word times' heads and tables, and
+the CTC head of those float32 ("Word times"), the file is 502.0 MB.
+
+Eight more of the model's languages, 60 FLEURS recordings each, the same
+file against the reference with its dither (2026-12-07). Japanese and
+Chinese are written without spaces, so their WER counts a sentence as a
+word or two and says nothing; the other columns stand:
+
+| set | transcripts changed of 60 | WER float32 | WER int8 | log p a token | flips |
+|---|---|---|---|---|---|
+| ja | 2 | | | -0.0273 | 2 |
+| zh | 2 | | | -0.0280 | 2 |
+| ko | 0 | 12.06% | 12.06% | -0.0184 | 0 |
+| ar | 3 | 11.87% | 11.96% | -0.0192 | 3 |
+| el | 5 | 7.13% | 7.13% | -0.0357 | 5 |
+| vi | 9 | 6.94% | 7.00% | -0.0688 | 10 |
+| nl | 4 | 6.90% | 6.83% | -0.0328 | 4 |
+| pt | 1 | 3.87% | 3.87% | -0.0285 | 1 |
+
+26 of 480 changed, 27 flips in 23933 tokens.
 
 By set, that int8 file, and Parakeet v3's int8 file on the same recordings
 (tests/wercheck.py; 60 of Italian where Cohere has 59). The sets are 1100
@@ -118,9 +136,13 @@ frames (torchaudio's forced_align); a small convolutional head over the
 features and the nineteenth block's output that scores every 10 ms frame as
 a word's start and as a word's end; and a dynamic program that moves each
 word's start and end to the best frames within 0.48 s of the alignment's,
-in order, no word shorter than 60 ms. The file carries the two heads (the
-CTC head's matrix int8, 11.5 MB; the boundary head float32, 7.7 MB) and
-the alignment tokenizer.
+in order, no word shorter than 60 ms. One thing is not the reference's
+arithmetic: the alignment is given the head's logits for the transcript's
+labels where torchaudio is given log probabilities over all of them. What
+that leaves out of a frame is the same for every path through it, so it
+chooses nothing, and the head is computed for a tenth of its rows
+(backend/avx2/CLIMB.md, 2026-12-07). The file carries the two heads, both float32 (the CTC head 46 MB, the
+boundary head 7.7 MB), and the alignment tokenizer.
 
 That tokenizer is the transcript's own with fewer pieces and fewer merges,
 over text that is NFKC, case-folded and stripped of punctuation. The file
@@ -141,17 +163,35 @@ reference's tokens given to both, 2026-12-07 on the 9950X:
 - every matrix float32, 499 recordings, 10678 timed words: 10667 start and
   end on the reference's frames; 11 are off, 10 by one frame of 10 ms and
   one by 5;
-- every matrix int8, the file: 10441 the same; 210 off by one frame, 24 by
-  2 to 9, and 3 by more (0.11, 0.31 and 1.25 s: the last a recording's last
-  word, ending where the speech does and not where the recording does).
+- the file (every matrix int8 but the CTC head): 10491 the same; 166 off
+  by one frame, 19 by 2 to 9, and 2 by more (the larger 1.25 s: a
+  recording's last word, ending where the speech does and not where the
+  recording does).
+
+The eight other languages, 480 recordings and 11515 words, the same way.
+A Japanese or Chinese word is a token and its times are the alignment's
+own 80 ms frames, with no boundary head after, so a word that moves,
+moves by a frame of those:
+
+| | words | float32 the same | file the same | file, CTC head int8 |
+|---|---|---|---|---|
+| ja | 2239 | 2232 | 2217 | 2126 |
+| zh | 1714 | 1714 | 1701 | 1694 |
+| ko | 874 | 873 | 870 | 866 |
+| ar, el, vi, nl, pt | 6688 | 6678 | 6559 | 6521 |
+
+That is why the CTC head is float32, for 34 MB: in int8 it moves 113 of
+the 2239 Japanese words, 109 of them by 80 ms or more; in float32 22, and
+in two int8 planes (11 MB) 48. In the languages with spaces what moves is
+mostly one 10 ms frame, the boundary head's, whatever the CTC head is.
 
 ref and avx512-vnni write the same bytes for tests/data/test.wav's
 subtitles, on 16 threads and on one (tests/data/test.cohere-nano.vtt,
-which `make check-c` holds a build to): the alignment's exponentials and
-logarithms are core/vmath.h's.
+which `make check-c` holds a build to): the boundary head's exponentials
+and logarithms are core/vmath.h's.
 
 Not measured: the times against a hand-made alignment (how good the
-reference's own times are), and Japanese and Chinese on recordings.
+reference's own times are).
 
 ## Speed
 
@@ -173,11 +213,21 @@ threads make a quarter faster and no more.
 
 CohereLabs/cohere-transcribe-2.0 goes through the same converter and the
 same code: an encoder of 48 blocks of 1280 and a decoder of 8 layers of
-1024, where nano is 24 of 768 and 4. Int8 everywhere it is 2139.1 MB. The
+1024, where nano is 24 of 768 and 4. Int8 everywhere it was 2139.1 MB, and
+with the word times' heads and tables (the boundary head on its
+twenty-fifth block) it is 2224.7 MB. Before those, the
 same 499 recordings against its own float32 run, the same day and machine:
 10 transcripts changed, WER 2.04% against float32's 2.02%, log p a token
 -0.0136, 11 flips. On the six sets together nano's int8 file is 2.86%,
 this one 2.04%, and Parakeet v3's 3.29% (355 of 10801 words).
+
+The file with the heads, 2026-12-07: on the eight other languages against
+its own float32 run, 12 of 480 transcripts changed and 14 flips in 24011
+tokens, log p a token -0.0182 (nano's file: 26, 27, -0.0323); WER in the
+six of them with spaces 2.6% (pt) to 10.5% (ko), each within 0.25 of
+float32's. Its word times against transformers' on all fourteen, 979
+recordings: 21545 of 22172 words on the reference's frames, 480 off by one
+frame, 122 by 2 to 9, 25 by more.
 
 test.wav: 1.23 s on 16 threads (49x; encoder 0.697 s, tokens 0.488 s at
 2.71 ms each) and 4.09 s on one (14.7x), 2.3 GB at its peak. Its other

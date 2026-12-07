@@ -70,13 +70,17 @@ class Layout:
 
     def __init__(self, f32=()):
         self.out = []
-        self.mode = {}
+        # Every matrix int8 (docs/COHERE.md, "The quantization") but the
+        # alignment's CTC head: in int8 it moves 109 of 2239 Japanese words
+        # by an 80 ms frame or more where float32 moves 20, for 34 MB
+        # ("Word times", 2026-12-07)
+        self.mode = {"align": "f"}
         for c in f32:
-            two = c.startswith("2:")
-            c = c[2:] if two else c
+            how = c[0] if c[:2] in ("2:", "8:") else "f"
+            c = c[2:] if how != "f" else c
             if c not in CLASSES:
                 raise ValueError("--f32: %r is none of %s" % (c, ", ".join(CLASSES)))
-            self.mode[c] = "2" if two else "f"
+            self.mode[c] = how
 
     def f32(self, name, arr):
         arr = np.asarray(arr, np.float32)
@@ -96,7 +100,7 @@ class Layout:
     def mat(self, name, m, cls):
         """A matrix of class cls as the file holds it"""
         m = np.asarray(m, np.float64)
-        mode = self.mode.get(cls)
+        mode = self.mode.get(cls, "8")
         if mode == "f":
             self.out.append((name, pkf.F32, m.shape, panels_f32(m)))
             return

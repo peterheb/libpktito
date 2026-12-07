@@ -649,7 +649,7 @@ def write_cohere(path):
     # of random scores meet the placement's limits
     pc = {"word_boundary_window_frames": 12, "word_boundary_penalty": 0.05, "word_boundary_min_duration_frames": 2}
     L, params, pcs, types, _ = cohere.pack(
-        cohere_checkpoint(rng, len(pieces), n_labels), cfg, fe, tok, {"max_length": 32}, pc, atok
+        cohere_checkpoint(rng, len(pieces), n_labels), cfg, fe, tok, {"max_length": 32}, pc, atok, ("8:align",)
     )
     ts = L.out + [t for t in tensors(np.random.default_rng(SEED)) if t[0].startswith("vad.")]
     meta = {

@@ -4102,3 +4102,50 @@ most a better tile could give back is the 48 x 40 x 64 calls' 14%, about
 0.4 ms of a 23 ms run, under 2%, in a kernel the recognizer and the VAD
 share. Not attempted. What remains of the embedder at 1 thread is the
 arithmetic itself.
+
+## 2026-12-07 - Cohere Transcribe 2 nano: the word times' CTC head (hypothesis)
+
+Not a kernel's change: core/cohere_align.c's use of pk_k_gemm_q8, measured
+here because this backend is what the 9950X runs. `pktito-c bench` on
+tests/data/test.wav (60 s, three chunks, 180 tokens), cohere-transcribe-
+2.0-nano.pkf at edf4e9c, with a transformers run on the GPU beside it
+(so rough): 1 thread 1.207 s, of it word times 0.180 s; 16 threads 0.703 s,
+word times 0.030 s. A quiet baseline is with the result.
+
+Where the 0.180 s should be, by the shapes: the CTC head is 14976 rows of
+768 over a chunk's 250 frames, 2.9 G int8 MACs a 20 s chunk, and its
+log-softmax 3.7 M pk_expf; the boundary head is 3.5 G float32 MACs.
+
+The alignment is a Viterbi path over the transcript's labels and the
+blank. Every path takes one emission from every frame, so what
+log-softmax subtracts from a frame, the same for every label, moves every
+path's score by the same amount and no comparison between two of them.
+The path needs the logits of the labels in the transcript and the blank
+alone: the panels of 16 rows that hold them, a hundred or so of the 936.
+
+Hypothesis: the CTC head computed for those panels alone, with no
+log-softmax, takes the head's share of word times to a tenth, and word
+times at 1 thread from 0.18 s to about 0.08 s (what is left is the
+boundary head). The times are no longer the reference's arithmetic in the
+last place: a path's score is a sum of logits (tens to a hundred each),
+not of log probabilities, so it is kept in float64. Kept only if the
+float32 file's words stay as near transformers' as they are (10667 of
+10678 on its frames, docs/COHERE.md) and the int8 file's as near (10441).
+
+## 2026-12-07 - Cohere nano: the word times' CTC head (result: kept)
+
+9950X, gcc 15.2, avx512-vnni, quiet, `pktito-c bench` on test.wav, two
+runs each, before (edf4e9c) and after:
+
+| threads | run before | after | word times before | after |
+| ------- | ---------- | ----- | ----------------- | ----- |
+| 1       | 1.193, 1.182 s | 1.091, 1.080 | 0.181, 0.179 s | 0.075, 0.074 |
+| 16      | 0.415, 0.419   | 0.411, 0.408 | 0.028, 0.029   | 0.018, 0.017 |
+
+9% of the run at 1 thread, as the hypothesis had it (0.08 s); at 16 the
+0.010 s is inside the run's spread and seen in the stage alone. Against
+transformers' times on the 499 recordings (times as docs/COHERE.md
+measures them): the float32 file 10667 of 10678 words on the reference's
+frames, as before, the same 11 off; the int8 file 10443 where it was
+10441. test.wav's subtitles are the same bytes. What is left of word
+times at 1 thread is the boundary head, 3.5 G float32 MACs.

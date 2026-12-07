@@ -399,38 +399,55 @@ int co_words(pk_cohere *c, const char *language, const uint32_t *ids, size_t n) 
 
 /* ------------------------------------------------------------ alignment --- */
 
-typedef struct { float *x; uint32_t n; } lsm_job;
+/* The CTC head's rows for the transcript alone. The head is 16 rows a
+ * panel (core/pkf.h), and a panel is the least a product makes, so the
+ * panels that hold one of the transcript's labels or the blank are
+ * computed, a hundred or so of nano's 936 (backend/avx2/CLIMB.md,
+ * 2026-12-07). */
+typedef struct {
+    pk_cohere *c;
+    const pk_act *act;
+    const uint32_t *panel;     /* the panels wanted, in order */
+    uint32_t n;                /* how many: out is [A][16 n] */
+    float *out;
+} ctc_job;
 
-/* A frame's logits over the labels to log probabilities, in place:
- * x - max - log(sum(exp(x - max))), core/vmath.h's exp and log, so that the
- * words' times are the same on every machine */
-static void logsoftmax_item(void *arg, int t, int th) {
+static void ctc_item(void *arg, int i, int th) {
     (void)th;
-    lsm_job *j = arg;
-    float *x = j->x + (size_t)t * j->n;
-    float mx = x[0];
-    for (uint32_t i = 1; i < j->n; i++)
-        mx = x[i] > mx ? x[i] : mx;
-    float sum = 0;
-    for (uint32_t i = 0; i < j->n; i++)
-        sum = sum + pk_expf(x[i] - mx);
-    const float lz = mx + pk_logf(sum);
-    for (uint32_t i = 0; i < j->n; i++)
-        x[i] = x[i] - lz;
+    ctc_job *j = arg;
+    const pk_cohere *c = j->c;
+    const pk_co_align *a = &c->w->al;
+    const pk_mat *m = &a->ctc;
+    const uint32_t p = j->panel[i], D = m->cols;
+    float *out = j->out + (size_t)i * 16;
+    const size_t os = (size_t)j->n * 16;
+    if (m->f) {
+        pk_k_gemm_f32(out, os, m->f + (size_t)p * D * 16, D, 16, D, c->hc, D, c->A, a->ctc_b + p * 16, 0, 0);
+        return;
+    }
+    pk_k_gemm_q8(out, os, m->q.q + (size_t)p * D * 16, m->q.s + p * 16, a->ctc_b + p * 16, 16, j->act, 0);
+    if (m->lo.q)
+        pk_k_gemm_q8(out, os, m->lo.q + (size_t)p * D * 16, m->lo.s + p * 16, NULL, 16, j->act, 1);
 }
 
 /* The labels laid over the frames: torchaudio's forced_align, the Viterbi
  * path of CTC's lattice, whose states are the labels with a blank before
- * each and after the last. em[t][j] is frame t's log probability of label j
- * (the blank's at j = L). On return span[j] is label j's first frame and
- * the one after its last. 0, or -1 out of memory. */
+ * each and after the last. em[t][j] is frame t's logit for label j (the
+ * blank's at j = L). On return span[j] is label j's first frame and the
+ * one after its last. 0, or -1 out of memory.
+ *
+ * torchaudio is given log probabilities, each frame's logits less the log
+ * of the sum of their exponentials. Every path takes one emission from
+ * every frame, so that term is in every path's score alike and chooses
+ * nothing: the logits serve, and the head's other rows are not needed. A
+ * path's score is then a sum of numbers in the tens, kept in float64. */
 static int forced_align(pk_cohere *c, const float *em, size_t T, const int32_t *lab, size_t L, uint32_t *span) {
     const size_t S = 2 * L + 1;
-    if (co_grow((void **)&c->bp, &c->bp_cap, T * S) || co_grow((void **)&c->alpha, &c->alpha_cap, 2 * S * sizeof(float)))
+    if (co_grow((void **)&c->bp, &c->bp_cap, T * S) || co_grow((void **)&c->alpha, &c->alpha_cap, 2 * S * sizeof(double)))
         return -1;
-    float *prev = c->alpha, *cur = c->alpha + S;
+    double *prev = c->alpha, *cur = c->alpha + S;
     unsigned char *bp = c->bp;
-    const float NONE = -INFINITY;
+    const double NONE = -INFINITY;
     for (size_t s = 0; s < S; s++)
         prev[s] = NONE;
     prev[0] = em[L];
@@ -440,11 +457,11 @@ static int forced_align(pk_cohere *c, const float *em, size_t T, const int32_t *
         const float *e = em + t * (L + 1);
         unsigned char *b = bp + t * S;
         for (size_t s = 0; s < S; s++) {
-            const float x0 = prev[s], x1 = s ? prev[s - 1] : NONE;
+            const double x0 = prev[s], x1 = s ? prev[s - 1] : NONE;
             /* a label is reached from the label before it, the blank
              * between them skipped, unless the two are the same */
-            const float x2 = (s & 1) && s != 1 && lab[s / 2] != lab[s / 2 - 1] ? prev[s - 2] : NONE;
-            float best;
+            const double x2 = (s & 1) && s != 1 && lab[s / 2] != lab[s / 2 - 1] ? prev[s - 2] : NONE;
+            double best;
             if (x2 > x1 && x2 > x0) {
                 best = x2;
                 b[s] = 2;
@@ -455,9 +472,9 @@ static int forced_align(pk_cohere *c, const float *em, size_t T, const int32_t *
                 best = x0;
                 b[s] = 0;
             }
-            cur[s] = best + ((s & 1) ? e[s / 2] : e[L]);
+            cur[s] = best + (double)((s & 1) ? e[s / 2] : e[L]);
         }
-        float *sw = prev;
+        double *sw = prev;
         prev = cur;
         cur = sw;
     }
@@ -772,28 +789,44 @@ int co_align(pk_cohere *c, const char *language, const uint32_t *ids, size_t n, 
         token_times(c, ids, n, T);
         return 0;
     }
-    /* the CTC head over the block's output, and each frame's log
-     * probabilities of the labels and the blank */
+    /* the CTC head over the block's output, in the panels that hold the
+     * transcript's labels and the blank: c->panel their numbers in order,
+     * and for each of the head's panels its place among them, or none */
     pk_act act;
-    const size_t Tf = (size_t)A * split;
-    if (co_grow((void **)&c->ctc, &c->ctc_cap, (size_t)A * a->rows * sizeof(float))
+    const size_t Tf = (size_t)A * split, npanels = a->rows / 16;
+    const uint32_t blank = a->labels - 1, NOT = UINT32_MAX;
+    if (co_grow((void **)&c->panel, &c->panel_cap, 2 * npanels * sizeof(uint32_t)))
+        return -1;
+    uint32_t *place_of = c->panel + npanels, np = 0;
+    for (size_t p = 0; p < npanels; p++)
+        place_of[p] = NOT;
+    for (size_t j = 0; j <= L; j++) {
+        const uint32_t p = (j < L ? (uint32_t)c->labels[j] : blank) / 16;
+        if (place_of[p] == NOT) {
+            place_of[p] = 0;
+            np++;
+        }
+    }
+    np = 0;
+    for (size_t p = 0; p < npanels; p++)
+        if (place_of[p] != NOT) {
+            c->panel[np] = (uint32_t)p;
+            place_of[p] = np++;
+        }
+    if (co_grow((void **)&c->ctc, &c->ctc_cap, (size_t)A * np * 16 * sizeof(float))
         || co_grow((void **)&c->em, &c->em_cap, Tf * (L + 1) * sizeof(float))
         || co_grow((void **)&c->span, &c->span_cap, 2 * L * sizeof(uint32_t))
-        || co_quantize(c, &act, c->hc, c->m->d_model, A, c->m->d_model))
+        || (!a->ctc.f && co_quantize(c, &act, c->hc, c->m->d_model, A, c->m->d_model)))
         return -1;
-    co_product(c, c->ctc, a->rows, &a->ctc, a->ctc_b, &act, c->hc, c->m->d_model, A);
-    lsm_job lj = { c->ctc, a->rows };
-    /* the rows past the labels are no class: out of the sum */
-    lj.n = a->labels;
-    for (uint32_t t = 0; t < A; t++)
-        memmove(c->ctc + (size_t)t * a->labels, c->ctc + (size_t)t * a->rows, a->labels * sizeof(float));
-    pk_pool_run(c->pool, logsoftmax_item, &lj, (int)A);
+    ctc_job cj = { c, &act, c->panel, np, c->ctc };
+    pk_pool_run(c->pool, ctc_item, &cj, (int)np);
     for (size_t t = 0; t < Tf; t++) {
-        const float *lp = c->ctc + (t / split) * a->labels;
+        const float *row = c->ctc + (t / split) * np * 16;
         float *e = c->em + t * (L + 1);
-        for (size_t j = 0; j < L; j++)
-            e[j] = lp[c->labels[j]];
-        e[L] = lp[a->labels - 1];
+        for (size_t j = 0; j <= L; j++) {
+            const uint32_t l = j < L ? (uint32_t)c->labels[j] : blank;
+            e[j] = row[(size_t)place_of[l / 16] * 16 + l % 16];
+        }
     }
     if (forced_align(c, c->em, Tf, c->labels, L, c->span))
         return -1;

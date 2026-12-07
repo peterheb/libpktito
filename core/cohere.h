@@ -100,7 +100,10 @@ struct pk_cohere {
     int32_t *labels;
     size_t n_words, n_labels, words_cap, labels_cap;
     int timed;                 /* 0 no word timed, 1 by the alignment alone, 2 placed */
-    float *ctc, *em, *alpha, *bbuf;
+    float *ctc, *em, *bbuf;
+    double *alpha;
+    uint32_t *panel;           /* the CTC head's panels a transcript needs */
+    size_t panel_cap;
     unsigned char *bp;
     uint32_t *span;
     double *score;
