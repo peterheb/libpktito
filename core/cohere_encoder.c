@@ -325,12 +325,12 @@ static int room(pk_cohere *c, uint32_t T) {
     for (int i = 0; i < c->nth; i++) {
         co_thread *t = &c->tws[i];
         if (!t->s1) {
-            t->s1 = aligned_alloc(64, r1 * F1 * C * sizeof(float));
-            t->s2 = aligned_alloc(64, r3 * F2 * C * sizeof(float));
-            t->s3 = aligned_alloc(64, r3 * F2 * C * sizeof(float));
-            t->s4 = aligned_alloc(64, (size_t)CO_SUB_BLOCK * F3 * C * sizeof(float));
-            t->aq = aligned_alloc(64, r3 * F2 * C);
-            t->ad = aligned_alloc(64, r3 * F2 * (C / CO_QB) * sizeof(float));
+            t->s1 = co_alloc(r1 * F1 * C * sizeof(float));
+            t->s2 = co_alloc(r3 * F2 * C * sizeof(float));
+            t->s3 = co_alloc(r3 * F2 * C * sizeof(float));
+            t->s4 = co_alloc((size_t)CO_SUB_BLOCK * F3 * C * sizeof(float));
+            t->aq = co_alloc(r3 * F2 * C);
+            t->ad = co_alloc(r3 * F2 * (C / CO_QB) * sizeof(float));
             if (!t->s1 || !t->s2 || !t->s3 || !t->s4 || !t->aq || !t->ad)
                 return -1;
         }
@@ -349,7 +349,9 @@ int co_encode(pk_cohere *c, uint32_t T0) {
     c->A = 0;
     if (!T0)
         return 0;
-    if (room(c, T3))
+    if (room(c, T3)
+        || (w->has_align && (co_grow((void **)&c->hc, &c->hc_cap, (size_t)T3 * D * sizeof(float))
+                             || co_grow((void **)&c->hb, &c->hb_cap, (size_t)T3 * D * sizeof(float)))))
         return -1;
     sub_job sj = { c, T0, T1, T2, T3 };
     pk_pool_run(c->pool, sub_item, &sj, (int)((T3 + CO_SUB_BLOCK - 1) / CO_SUB_BLOCK));
@@ -368,6 +370,11 @@ int co_encode(pk_cohere *c, uint32_t T0) {
         const pk_co_enc *L = &w->el[i];
         if (ff(c, &L->ff1, T3) || attention(c, L, T3) || convolution(c, L, T3) || ff(c, &L->ff2, T3))
             return -1;
+        /* the alignment heads read two blocks' outputs (core/cohere_align.c) */
+        if (w->has_align && i == w->al.ctc_layer)
+            memcpy(c->hc, c->x, (size_t)T3 * D * sizeof(float));
+        if (w->has_align && i == w->al.boundary_layer)
+            memcpy(c->hb, c->x, (size_t)T3 * D * sizeof(float));
     }
     co_rms_rows(c, c->x, c->x, T3, D, w->enc_norm, w->rms_eps);
     c->A = T3;

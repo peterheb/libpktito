@@ -15,8 +15,8 @@ VERSION = 1
 ALIGN = 64
 NAME, KEY = 48, 32
 QR, QG = 16, 4  # a q8 panel's rows, a group's inputs
-F32, Q8 = 0, 1
-TYPE_NAMES = {F32: "f32", Q8: "q8"}
+F32, Q8, I32 = 0, 1, 2
+TYPE_NAMES = {F32: "f32", Q8: "q8", I32: "i32"}
 PARAM_U32, PARAM_I32, PARAM_F32 = 0, 1, 2
 
 HEADER = struct.Struct("<II32s64sII8Q32s48s")
@@ -133,7 +133,7 @@ def write(path, arch, name, params, tensors, vocab, meta):
             raise ValueError("tensor name %r is too long" % tname)
         ndim = len(dims)
         d = list(dims) + [1] * (2 - ndim)
-        want = d[0] * d[1] * (4 if typ == F32 else 1)
+        want = d[0] * d[1] * (1 if typ == Q8 else 4)
         if len(raw) != want:
             raise ValueError(
                 "%s: %d bytes for %s %s" % (tname, len(raw), TYPE_NAMES[typ], dims)

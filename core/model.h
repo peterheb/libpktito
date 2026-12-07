@@ -195,6 +195,20 @@ typedef struct {               /* a decoder layer (core/cohere_decoder.c) */
     pk_mat gate, up, down;
 } pk_co_dec;
 
+/* The alignment heads and the alignment tokenizer's tables (core/pkf.h;
+ * core/cohere_align.c) */
+#define PK_CO_ALIGN_BLOCKS 8
+typedef struct {
+    uint32_t labels, rows, ctc_layer, boundary_layer, A, K, blocks, window, min_frames;
+    float    gn_eps, penalty;
+    pk_mat   ctc;
+    const float *ctc_b, *enc, *enc_b, *sub, *mel, *mel_b, *out_w, *out_b;
+    struct { const float *nw, *nb, *conv, *conv_b, *pw, *pw_b; uint32_t dil; } b[PK_CO_ALIGN_BLOCKS];
+    const int32_t *piece, *merge, *chr, *fold, *klass, *compose;
+    uint32_t n_merge, n_char, n_fold, n_class, n_compose;
+    int32_t  byte_piece[256];  /* the piece that is byte b, or -1 */
+} pk_co_align;
+
 typedef struct {
     float    rms_eps, rope_theta, dec_rms_eps, dec_rope_theta;
     const float *rope;         /* [d_model / n_heads / 2] */
@@ -211,6 +225,8 @@ typedef struct {
     pk_co_dec *dl;
     uint32_t tok_start, tok_eos, tok_context, tok_transcript, tok_pnc, tok_verbatim, tok_clean,
              tok_unklang;
+    int      has_align;        /* the file has word times' heads and tables */
+    pk_co_align al;
 } pk_coherew;
 
 /* ------------------------------------------------------------ a model --- */

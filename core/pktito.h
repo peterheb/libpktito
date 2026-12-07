@@ -1012,12 +1012,22 @@ int32_t pk_voice_name(const float *clips, size_t n, const float *profiles, const
  * chunk's tokens and text in order; a chunk with no speech in it is not
  * run. 0, fn's own non-zero, or pk_cohere_run's error.
  *
+ * pk_cohere_align, after pk_cohere_run: when each word of the chunk was
+ * said, from two more heads on the encoder (docs/COHERE.md, "Word times").
+ *
  * pk_cohere_score: for measuring a file's numerics against another run of
  * the model. The chunk heard, and the decoder made to follow ids[0, n) and
  * the end token after them: *sum the log probability it gives those n + 1
  * and *flips how many of them it would not have written itself. n + 1, or
  * pk_cohere_run's errors. */
 typedef struct pk_cohere pk_cohere;
+/* A word of a chunk: tokens [first, first + count) of it, from frame start
+ * up to frame end of the chunk, a frame 10 ms; -1 and -1 for one with
+ * nothing said in it (punctuation standing alone). */
+typedef struct {
+    uint32_t first, count;
+    int32_t  start, end;
+} pk_cohere_word;
 typedef struct {
     const char *language;      /* NULL: the model tells it */
     int clean;                 /* fillers, repeats and false starts left out */
@@ -1029,11 +1039,14 @@ typedef struct {
     const uint32_t *ids;
     size_t n_ids;
     const char *text;
+    const pk_tok *toks;        /* the tokens with their times (pk_cohere_align) */
+    const pk_cohere_word *words;
+    size_t n_words;
 } pk_cohere_chunk;
 typedef int (*pk_cohere_fn)(void *arg, const pk_cohere_chunk *c);
 /* Seconds in each stage since the transcriber was made, and the tokens written */
 typedef struct {
-    double mel, encoder, cross, prefill, generate;
+    double mel, encoder, cross, prefill, generate, align;
     size_t tokens;
 } pk_cohere_times;
 
@@ -1052,6 +1065,16 @@ int        pk_cohere_transcribe(pk_cohere *c, const pk_audio *x, const pk_cohere
                                 void *arg);
 long       pk_cohere_score(pk_cohere *c, const float *x, size_t n, const pk_cohere_opts *o,
                            const uint32_t *ids, size_t nids, double *sum, size_t *flips);
+/* When each word of the chunk pk_cohere_run last heard was said
+ * (core/cohere_align.c): ids its transcript, n tokens. *words, and *toks,
+ * every token with a frame of 10 ms from the chunk's start and how many it
+ * lasts (a word's tokens share its time), are the transcriber's until its
+ * next call. The words, or -1 out of memory. In a file without the
+ * alignment heads (pk_model_cohere_times 0) there are no words, and the
+ * tokens are spread over the chunk. */
+int        pk_model_cohere_times(const pk_model *m);
+long       pk_cohere_align(pk_cohere *c, const pk_cohere_opts *o, const uint32_t *ids, size_t n,
+                           const pk_tok **toks, const pk_cohere_word **words);
 void       pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out);
 
 #endif /* PKTITO_H */

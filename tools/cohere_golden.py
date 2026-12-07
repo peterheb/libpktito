@@ -3,14 +3,15 @@ for a corpus: the reference tools/cohere_quantcheck.py measures a .pkf
 against (docs/COHERE.md).
 
   cohere_golden.py CHECKPOINT_DIR OUT.jsonl SET_DIR:LANG [SET_DIR:LANG ...]
-                   [--dither 0] [--device cuda]
+                   [--dither 0] [--times] [--device cuda]
 
 Each SET_DIR is one of tools/corpus.py's: 16 kHz WAVs with refs.tsv beside
 them. A line of OUT is a recording: its set, file, language, the tokens the
 model wrote (the prompt and the end token left off), their text, and the
 set's own transcript; a recording the processor cuts in two, one over 35 s,
 is left out. --dither 0 turns off the feature extractor's noise,
-which pktito does not make.
+which pktito does not make. --times adds each recording's words with their
+times, from the processor's align_word_timestamps (which needs torchaudio).
 
 Needs torch, transformers (a version with cohere_asr_v2) and soundfile:
 measurement tools may; conversion needs numpy alone.
@@ -31,6 +32,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("sets", nargs="+")
     ap.add_argument("--dither", type=float)
+    ap.add_argument("--times", action="store_true")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
     proc = AutoProcessor.from_pretrained(a.checkpoint)
@@ -52,12 +54,19 @@ def main():
                     print(f"left out, more than one chunk: {name}")
                     continue
                 with torch.no_grad():
-                    seq = model.generate(**inp)
-                seq = getattr(seq, "sequences", seq)[0].tolist()
+                    gen = model.generate(**inp, return_alignment_logits=a.times)
+                seq = getattr(gen, "sequences", gen)[0].tolist()
                 ids = seq[inp["decoder_input_ids"].shape[1] :]
                 ids = ids[: ids.index(eos)] if eos in ids else ids
                 text = proc.tokenizer.decode(ids, skip_special_tokens=True).strip()
                 rec = dict(set=os.path.basename(d), wav=os.path.abspath(os.path.join(d, name)), lang=lang, ids=ids, text=text, ref=ref)
+                if a.times:
+                    al = proc.align_word_timestamps(
+                        [text], gen.alignment_logits, inp["attention_mask"], language=None if lang == "-" else lang
+                    )[0]
+                    rec["words"] = [[c["text"], c["timestamp"][0], c["timestamp"][1]] for c in al["chunks"]]
+                    rec["alignment_error"] = al["alignment_error"]
+                    rec["frames"] = [int(inp["attention_mask"].sum()), int(inp["input_features"].shape[1])]
                 out.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 out.flush()
 

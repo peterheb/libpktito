@@ -42,6 +42,9 @@
  *          and AVX2's VPMADDUBSW reach in two. rows is a multiple of 16 and
  *          cols of 32.
  *
+ * PK_I32   int32, little-endian, row-major: a "cohere-asr" file's tables
+ *          (below), each checked value by value when it is bound.
+ *
  * ----------------------------------------------------------- vocabulary --
  *
  *   u32  n                      pieces, the vocabulary without the blank
@@ -231,6 +234,43 @@
  *   dec.l<i>.mlp.norm [H]; .gate, .up [P][H], .down [H][P] mat
  *   dec.norm [H]
  *   vad.*                                     as above
+ *
+ * With word times (docs/COHERE.md, "Word times"; core/cohere_align.c), the
+ * alignment heads and the alignment tokenizer, all there or none. Params:
+ *
+ *   align_labels                      the CTC head's classes, the blank last
+ *   align_ctc_layer align_boundary_layer   the blocks whose output each head reads
+ *   align_hidden align_kernel align_blocks the boundary head's width, taps, blocks
+ *   align_gn_eps (f32)                its group norms'
+ *   align_window align_min_frames     the placement's reach and shortest word, in
+ *   align_penalty (f32)               10 ms frames, and its cost a frame of reach
+ *
+ * and tensors, A = align_hidden, R = align_labels rounded up to 16:
+ *
+ *   align.ctc [R][D] mat, .b [R]      rows past the labels are 0
+ *   align.enc [A][D] f32 panels, .b   the block's output at the head's width
+ *   align.sub [8][A]                  what each of a frame's eight 10 ms adds
+ *   align.mel [A][5 M] f32 panels, .b a convolution over the features, input [tap][band]
+ *   align.b<i>.norm.w, .b [A]         a group norm over every channel and frame
+ *   align.b<i>.conv [A][K A] f32 panels, .b   a dilated convolution, input [tap][channel]
+ *   align.b<i>.pw [A][A] f32 panels, .b
+ *   align.out.w [2][A], .b [2]        a word starts here, a word ends here
+ *   align.dil [align_blocks] i32      each block's dilation
+ *   align.piece [V] i32               a piece's label, or -1: the alignment tokenizer
+ *                                     is the transcript's with fewer pieces
+ *   align.merge [n][4] i32            its merges: left, right and joined piece, and
+ *                                     rank; sorted by left then right
+ *   align.char [n][4] i32             a character's: code point, its own piece or
+ *                                     -1, and where in align.fold its NFKC
+ *                                     case-folded form is and how long (0: itself);
+ *                                     sorted by code point. One not here is itself.
+ *   align.fold [n] i32                code points
+ *   align.class [n][3] i32            code points first to last, and their class: 1
+ *                                     dropped (control, punctuation, symbol), 2 digit,
+ *                                     3 '.', 4 U+066B, 5 space; +8 a letter. Sorted,
+ *                                     apart; one in none is 0, kept
+ *   align.compose [n][3] i32          a character and the mark after it, and the one
+ *                                     character NFC makes of them; sorted; ends 0 0 0
  */
 #ifndef PK_PKF_H
 #define PK_PKF_H
@@ -245,7 +285,7 @@
 #define PK_QR       16            /* rows in a q8 panel */
 #define PK_QG       4             /* inputs in a q8 group */
 
-enum { PK_F32 = 0, PK_Q8 = 1, PK_NTYPES };
+enum { PK_F32 = 0, PK_Q8 = 1, PK_I32 = 2, PK_NTYPES };
 enum { PK_PARAM_U32 = 0, PK_PARAM_I32 = 1, PK_PARAM_F32 = 2 };
 enum { PK_PIECE_NORMAL = 1, PK_PIECE_UNKNOWN = 2, PK_PIECE_CONTROL = 3,
        PK_PIECE_USER = 4, PK_PIECE_UNUSED = 5,
@@ -273,7 +313,7 @@ typedef struct {
 
 typedef struct {
     char     name[PK_NAME];       /* NUL-terminated, NUL-padded */
-    uint32_t type;                /* PK_F32 or PK_Q8 */
+    uint32_t type;                /* PK_F32, PK_Q8, or in a "cohere-asr" file PK_I32 */
     uint32_t ndim;                /* 1 or 2 */
     uint32_t dims[2];             /* rows, cols; cols is 1 when ndim is 1 */
     uint64_t offset;              /* from the start of the file, PK_ALIGN-aligned */

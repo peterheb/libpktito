@@ -90,9 +90,9 @@ int co_cross(pk_cohere *c) {
     if (A > c->cross_cap || !c->ck) {
         free(c->ck), free(c->cv), free(c->xb);
         const size_t cap = up16z(A);
-        c->ck = aligned_alloc(64, per * cap * sizeof(float));
-        c->cv = aligned_alloc(64, per * cap * sizeof(float));
-        c->xb = aligned_alloc(64, (cap * ((size_t)H + 2 * Q) * sizeof(float) + 63) & ~(size_t)63);
+        c->ck = co_alloc(per * cap * sizeof(float));
+        c->cv = co_alloc(per * cap * sizeof(float));
+        c->xb = co_alloc(cap * ((size_t)H + 2 * Q) * sizeof(float));
         c->cross_cap = c->ck && c->cv && c->xb ? cap : 0;
         if (!c->cross_cap)
             return -1;
@@ -276,8 +276,8 @@ static int room(pk_cohere *c, uint32_t T) {
     c->drs = p;
     if (!c->kc) {
         const size_t cap = up16z(w->max_tokens), per = (size_t)w->dec_layers * w->KH * HD;
-        c->kc = aligned_alloc(64, per * cap * sizeof(float));
-        c->vc = aligned_alloc(64, per * cap * sizeof(float));
+        c->kc = co_alloc(per * cap * sizeof(float));
+        c->vc = co_alloc(per * cap * sizeof(float));
         if (!c->kc || !c->vc)
             return -1;
         memset(c->kc, 0, per * cap * sizeof(float));

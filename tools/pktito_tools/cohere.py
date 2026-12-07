@@ -16,16 +16,19 @@ says (docs/COHERE.md):
   - the folds are exact in float64 and rounded once: the convolution
     module's BatchNorm into its depthwise convolution, and the Conformer's
     0.5 on each feed-forward into its last matrix and bias;
-  - the features are NeMo's, the ones Parakeet's file carries, so the
-    filterbank and window are the checkpoint's own tensors.
+  - the features are NeMo's, the ones Parakeet's file carries, with the
+    filterbank and window transformers' extractor makes (slaney_filters):
+    the checkpoint's own are bfloat16.
 
-The alignment heads (word times) are not in the file yet: aux_ctc.* is left
-out and named in the log.
+The alignment heads (aux_ctc.*, word times) are in the file as float32 but
+for the CTC head's matrix, with the alignment tokenizer as tables over the
+transcript's pieces (align_tables).
 """
 import datetime
 import json
 import os
 import time
+import unicodedata
 
 import numpy as np
 
@@ -47,6 +50,7 @@ CLASSES = (
     "mlp",  # the decoder's feed-forward
     "head",  # the output head, the embedding's matrix as a product
     "embed",  # the embedding's rows as the decoder reads them
+    "align",  # the alignment's CTC head
 )
 
 BN_EPS = 1e-5  # torch.nn.BatchNorm1d's default, which the checkpoint keeps
@@ -79,6 +83,10 @@ class Layout:
         if not np.isfinite(arr).all():
             raise ValueError("%s is not finite" % name)
         self.out.append((name, pkf.F32, arr.shape, arr))
+
+    def i32(self, name, arr):
+        arr = np.ascontiguousarray(arr, dtype="<i4")
+        self.out.append((name, pkf.I32, arr.shape, arr))
 
     def q8(self, name, m):
         q, s = pkf.quantize_q8(m)
@@ -120,17 +128,172 @@ def pieces(tok):
     return out, types
 
 
-def convert(src, vad_src, dst, f32=(), log=print):
-    t0 = time.time()
-    ck = safetensors.Checkpoint(src)
-    with open(os.path.join(src, "config.json"), encoding="utf-8") as f:
-        cfg = json.load(f)
-    with open(os.path.join(src, "processor_config.json"), encoding="utf-8") as f:
-        fe = json.load(f)["feature_extractor"]
-    with open(os.path.join(src, "tokenizer.json"), encoding="utf-8") as f:
-        tok = json.load(f)
-    with open(os.path.join(src, "generation_config.json"), encoding="utf-8") as f:
-        gen = json.load(f)
+def slaney_filters(n_mels, n_fft, rate):
+    """transformers' mel_filter_bank(norm="slaney", mel_scale="slaney") from
+    0 to rate / 2, [n_mels][n_fft / 2 + 1], as CohereAsrFeatureExtractor
+    makes it: triangles on Slaney's mel scale (linear to 1 kHz, then
+    logarithmic), each of unit area, float32 before its scale as there."""
+
+    def to_hz(mel):
+        hz = 200.0 * mel / 3.0
+        log = mel >= 15.0
+        hz[log] = 1000.0 * np.exp(np.log(6.4) / 27.0 * (mel[log] - 15.0))
+        return hz
+
+    top = rate / 2
+    mel_top = 15.0 + np.log(top / 1000.0) * (27.0 / np.log(6.4)) if top >= 1000 else 3.0 * top / 200.0
+    edges = to_hz(np.linspace(0.0, mel_top, n_mels + 2))
+    bins = np.linspace(0, rate // 2, n_fft // 2 + 1)
+    width = np.diff(edges)
+    slopes = edges[None, :] - bins[:, None]
+    down = -slopes[:, :-2] / width[:-1]
+    up = slopes[:, 2:] / width[1:]
+    fb = np.maximum(0.0, np.minimum(down, up)).astype(np.float32)
+    fb *= (2.0 / (edges[2:] - edges[:-2]))[None, :]
+    return fb.T
+
+
+def char_class(ch):
+    """What the alignment tokenizer's normalizer does with a character
+    (CLASS_* in core/cohere_align.c), and whether it is a letter"""
+    cat = unicodedata.category(ch)
+    if ch == ".":
+        c = 3
+    elif ch == "\u066b":
+        c = 4
+    elif ch.isspace() or "\x1c" <= ch <= "\x1f":
+        c = 5
+    elif cat[0] in "CPS":
+        c = 1
+    elif cat in ("Nd", "No"):
+        c = 2
+    else:
+        c = 0
+    return c | (8 if cat[0] == "L" else 0)
+
+
+def align_tables(L, pcs, types, atok):
+    """The tables core/cohere_align.c turns a word into the alignment
+    head's labels with (core/pkf.h, "cohere-asr").
+
+    The alignment tokenizer is the transcript's own BPE with fewer pieces
+    and fewer merges, over text that is NFKC, case-folded and without
+    punctuation. So a label is told by its piece in the transcript's
+    vocabulary, a merge by the pieces it joins, and the text's folding and
+    its characters' classes are tables made here from Python's unicodedata,
+    so that the engine needs no Unicode tables of its own.
+    """
+    ids = {t: i for i, t in enumerate(pcs)}
+    avocab = atok["model"]["vocab"]
+    labels = max(avocab.values()) + 1
+    piece = np.full(len(pcs), -1, np.int64)
+    for t, i in avocab.items():
+        if t == "<unk>":
+            continue
+        if t not in ids:
+            raise ValueError("the alignment tokenizer's piece %r is not one of the transcript's" % t)
+        piece[ids[t]] = i
+    blank = avocab["\u2581"]
+    if blank != labels - 1:
+        raise ValueError("the alignment head's blank is not its last label")
+    merges = []
+    for rank, (a, b) in enumerate(atok["model"]["merges"]):
+        if a not in avocab or b not in avocab or a + b not in avocab:
+            raise ValueError("an alignment merge of pieces it has not: %r %r" % (a, b))
+        merges.append((ids[a], ids[b], ids[a + b], rank))
+    merges.sort()
+    # The characters: every one Unicode folds to something else, and the
+    # vocabulary's, with the piece that is the character alone. A
+    # character the vocabulary cannot write reaches a transcript through
+    # byte pieces, so the folding is all of Unicode's, not the vocabulary's.
+    vocab_chars = set(ch for t, ty in zip(pcs, types) if ty == 1 for ch in t)
+    rows, folds, klass = [], [], []
+    for cp in range(0x110000):
+        ch = chr(cp)
+        cat = unicodedata.category(ch)
+        c = char_class(ch)
+        if c and klass and klass[-1][1] == cp - 1 and klass[-1][2] == c:
+            klass[-1][1] = cp
+        elif c:
+            klass.append([cp, cp, c])
+        if cat in ("Cn", "Cs", "Co"):
+            continue
+        f = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", ch).casefold())
+        if f == ch and ch not in vocab_chars:
+            continue
+        one = ids.get(ch, -1)
+        rows.append((cp, one if one >= 0 and piece[one] >= 0 else -1, len(folds), len(f) if f != ch else 0))
+        if f != ch:
+            folds += [ord(x) for x in f]
+    # what a combining mark of the vocabulary's makes with a character
+    # before it: NFC's part of NFKC, for the marks a transcript can hold
+    compose = []
+    for mark in sorted(ch for ch in vocab_chars if unicodedata.category(ch)[0] == "M"):
+        for base in sorted(vocab_chars):
+            c = unicodedata.normalize("NFC", base + mark)
+            if len(c) == 1:
+                compose.append((ord(base), ord(mark), ord(c)))
+    compose = sorted(set(compose))
+    L.i32("align.piece", piece)
+    L.i32("align.merge", np.array(merges, np.int64).reshape(-1, 4))
+    L.i32("align.char", np.array(rows, np.int64).reshape(-1, 4))
+    L.i32("align.fold", np.array(folds + [0], np.int64))
+    L.i32("align.class", np.array(klass, np.int64).reshape(-1, 3))
+    L.i32("align.compose", np.array(compose + [(0, 0, 0)], np.int64).reshape(-1, 3))
+    return labels
+
+
+def align_tensors(L, g, cfg, tok, atok):
+    """The alignment heads (transformers' CohereAsrV2AlignmentHead): the
+    CTC head over one block's output, and the word boundary head over
+    another's and the features, a frame of 10 ms."""
+    ac, D, M = cfg["alignment_head_config"], cfg["encoder_config"]["hidden_size"], cfg["encoder_config"]["num_mel_bins"]
+    pcs, types = pieces(tok)
+    labels = align_tables(L, pcs, types, atok)
+    Hh, Kk = ac["hidden_size"], ac["kernel_size"]
+    if labels != ac["vocab_size"] or Hh % 32 or Kk % 2 == 0 or ac.get("hidden_act", "gelu") != "gelu":
+        raise ValueError("an alignment head this does not know")
+    pre = "aux_ctc.heads.%d.net.1." % ac["word_timestamp_layer"]
+    # the CTC head, its rows made whole panels: the rows past the labels are 0
+    rows = -(-labels // 16) * 16
+    w = np.zeros((rows, D))
+    w[:labels] = g(pre + "weight")[:, :, 0]
+    b = np.zeros(rows)
+    b[:labels] = g(pre + "bias")
+    L.mat("align.ctc", w, "align")
+    L.f32("align.ctc.b", b)
+    bh = "aux_ctc.boundary_head."
+    L.f32("align.enc", panels_f32(g(bh + "enc_proj.weight")))
+    L.f32("align.enc.b", g(bh + "enc_proj.bias"))
+    L.f32("align.sub", g(bh + "sub"))
+    # a convolution's input at a frame is its taps' frames end to end: [k][c]
+    mel = g(bh + "mel_proj.weight")
+    if mel.shape != (Hh, M, 5):
+        raise ValueError("a mel projection this does not know")
+    L.f32("align.mel", panels_f32(mel.transpose(0, 2, 1).reshape(Hh, 5 * M)))
+    L.f32("align.mel.b", g(bh + "mel_proj.bias"))
+    dil = ac["word_boundary_dilations"]
+    for i, d in enumerate(dil):
+        p, o = bh + "blocks.%d." % i, "align.b%d." % i
+        L.f32(o + "norm.w", g(p + "norm.weight"))
+        L.f32(o + "norm.b", g(p + "norm.bias"))
+        L.f32(o + "conv", panels_f32(g(p + "conv.weight").transpose(0, 2, 1).reshape(Hh, Kk * Hh)))
+        L.f32(o + "conv.b", g(p + "conv.bias"))
+        L.f32(o + "pw", panels_f32(g(p + "pw.weight")[:, :, 0]))
+        L.f32(o + "pw.b", g(p + "pw.bias"))
+    L.f32("align.out.w", g(bh + "out.weight")[:, :, 0])
+    L.f32("align.out.b", g(bh + "out.bias"))
+    L.i32("align.dil", np.array(dil, np.int64))
+    return dict(labels=labels, ctc_layer=ac["word_timestamp_layer"], boundary_layer=ac["word_boundary_layer"],
+                hidden=Hh, kernel=Kk, blocks=len(dil))
+
+
+def pack(ck, cfg, fe, tok, gen, pc, atok, f32=()):
+    """A checkpoint's tensors (ck: names(), get(name), shape(name)) and its
+    configuration, the JSON files' contents, as the file's: the Layout with
+    its tensors, the params, the pieces and their types, and the names of
+    the checkpoint's tensors that were read. tools/pktito_tools/tiny.py
+    calls this with a checkpoint of its own making."""
     ec, dc = cfg["encoder_config"], cfg["decoder_config"]
     used = set()
 
@@ -161,8 +324,15 @@ def convert(src, vad_src, dst, f32=(), log=print):
 
     L = Layout(f32)
     k = np.arange(N // 2)
-    L.f32("mel.fb", g("preprocessor.featurizer.fb")[0])
-    L.f32("mel.window", g("preprocessor.featurizer.window"))
+    # The checkpoint's own filterbank and window are there in bfloat16, as
+    # its weights are: 0.3% of a filter's peak and 0.002 of the window off
+    # the ones transformers' extractor makes, which are the reference's.
+    used.update(("preprocessor.featurizer.fb", "preprocessor.featurizer.window"))
+    if ck.get("preprocessor.featurizer.fb").shape != (1, M, N // 2 + 1):
+        raise ValueError("a filterbank this does not know")
+    L.f32("mel.fb", slaney_filters(M, N, fe["sampling_rate"]))
+    n = np.arange(fe["win_length"], dtype=np.float64)
+    L.f32("mel.window", 0.5 - 0.5 * np.cos(2 * np.pi * n / (fe["win_length"] - 1)))
     L.f32("mel.fft.cos", np.cos(2 * np.pi * k / N))
     L.f32("mel.fft.sin", np.sin(2 * np.pi * k / N))
 
@@ -252,18 +422,10 @@ def convert(src, vad_src, dst, f32=(), log=print):
             L.mat(o + "mlp." + part, g(p + "ffn." + part + "_proj.weight"), "mlp")
     L.f32("dec.norm", g(dec + "final_norm.weight"))
 
+    al = align_tensors(L, g, cfg, tok, atok)
     left = sorted(n for n in ck.names() if n not in used)
-    if any(not n.startswith("aux_ctc.") for n in left):
-        raise ValueError(
-            "tensors this does not know: %s"
-            % ", ".join(n for n in left if not n.startswith("aux_ctc."))
-        )
-    log("  read %s: %d tensors" % (src, len(used)))
-    log("  left out, the alignment heads: %d tensors of aux_ctc.*" % len(left))
-
-    tensors = L.out
-    vad, vad_sha = silero.tensors(vad_src)
-    tensors += [(n, pkf.F32, arr.shape, arr) for n, arr in vad]
+    if left:
+        raise ValueError("tensors this does not know: %s" % ", ".join(left))
 
     pcs, types = pieces(tok)
     if len(pcs) != V:
@@ -304,7 +466,44 @@ def convert(src, vad_src, dst, f32=(), log=print):
         ("tok_verbatim", ids["<|verbatim|>"]),
         ("tok_clean", ids["<|clean|>"]),
         ("tok_unklang", ids["<|unklang|>"]),
+        ("align_labels", al["labels"]),
+        ("align_ctc_layer", al["ctc_layer"]),
+        ("align_boundary_layer", al["boundary_layer"]),
+        ("align_hidden", al["hidden"]),
+        ("align_kernel", al["kernel"]),
+        ("align_blocks", al["blocks"]),
+        ("align_gn_eps", 1e-5),  # torch.nn.GroupNorm's
+        ("align_window", int(pc.get("word_boundary_window_frames", 48))),
+        ("align_penalty", float(pc.get("word_boundary_penalty", 0.05))),
+        ("align_min_frames", int(pc.get("word_boundary_min_duration_frames", 6))),
     ]
+    return L, params, pcs, types, used
+
+
+def convert(src, vad_src, dst, f32=(), log=print):
+    t0 = time.time()
+    ck = safetensors.Checkpoint(src)
+
+    def load(*path):
+        with open(os.path.join(src, *path), encoding="utf-8") as f:
+            return json.load(f)
+
+    pc = load("processor_config.json")
+    L, params, pcs, types, used = pack(
+        ck,
+        load("config.json"),
+        pc["feature_extractor"],
+        load("tokenizer.json"),
+        load("generation_config.json"),
+        pc,
+        load("alignment_tokenizer", "tokenizer.json"),
+        f32,
+    )
+    log("  read %s: %d tensors" % (src, len(used)))
+
+    tensors = L.out
+    vad, vad_sha = silero.tensors(vad_src)
+    tensors += [(n, pkf.F32, arr.shape, arr) for n, arr in vad]
 
     # the directory is the repository's clone, under its name
     repo = "CohereLabs/" + os.path.basename(os.path.normpath(os.path.abspath(src)))
@@ -334,11 +533,7 @@ def convert(src, vad_src, dst, f32=(), log=print):
         "weights rounded to int8 and rearranged by pktito-tools, a change to "
         "the original under section 4(b) of that licence." % (name, repo)
     )
-    meta["languages"] = ",".join(
-        json.load(open(os.path.join(src, "processor_config.json"), encoding="utf-8"))[
-            "prompt_slots"
-        ]["language"]["values"]
-    )
+    meta["languages"] = ",".join(pc["prompt_slots"]["language"]["values"])
     meta["vad"] = (
         "Silero VAD (github.com/snakers4/silero-vad), MIT, Copyright (c) 2020-present Silero Team"
     )

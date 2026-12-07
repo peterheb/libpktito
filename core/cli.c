@@ -2953,15 +2953,41 @@ static int info(pk_model *m) {
 
 /* ------------------------------------------------- Cohere Transcribe 2 --- */
 
-typedef struct { const opts *o; int quiet; size_t tokens, chunks; double audio; } cohere_out;
+typedef struct {
+    const opts *o;
+    int quiet;
+    size_t tokens, chunks;
+    double audio;
+    const pk_model *m;
+    capwords words;            /* with --srt and --vtt, and no text printed */
+} cohere_out;
 
-/* A chunk's text on a line of its own; with -v, its place and tokens too */
+/* A chunk's text on a line of its own; with -v, its place, tokens and
+ * words' times too. With --srt or --vtt its words are kept for the cues. */
 static int cohere_chunk(void *arg, const pk_cohere_chunk *c) {
     cohere_out *out = arg;
     out->tokens += c->n_ids;
     out->chunks++;
     out->audio += (double)(c->at.end - c->at.start) / 16000;
     if (out->quiet)
+        return 0;
+    const int subs = out->o->subs != 0;
+    for (size_t i = 0; i < c->n_words && (subs || out->o->verbose); i++) {
+        /* a word from its first token's frame to its last's end, 10 ms a
+         * frame, in the recording's time */
+        const pk_cohere_word *w = &c->words[i];
+        const pk_tok *last = &c->toks[w->first + w->count - 1];
+        const int64_t base = c->at.start * 1000 / 16000;
+        const int64_t start = base + 10 * (int64_t)c->toks[w->first].frame;
+        const int64_t end = base + 10 * (int64_t)(last->frame + last->dur);
+        char word[1024];
+        pk_cohere_text(out->m, c->ids + w->first, w->count, word, sizeof word);
+        if (subs && word[0])
+            cap_add(&out->words, word, start, end, 0);
+        if (out->o->verbose)
+            fprintf(stderr, "pktito-c:   %8.2f %8.2f  %s\n", (double)start / 1000, (double)end / 1000, word);
+    }
+    if (subs)
         return 0;
     if (out->o->verbose) {
         fprintf(stderr, "pktito-c: chunk %zu of %zu, %.2f to %.2f s, %zu tokens:", c->i + 1, c->n,
@@ -2977,15 +3003,17 @@ static int cohere_chunk(void *arg, const pk_cohere_chunk *c) {
 }
 
 /* A Cohere Transcribe 2 model's commands (docs/COHERE.md): a file's text, a
- * chunk a line, and bench. An experiment's: no words' times, so none of
- * --json, --srt, --vtt, --speakers and --stream. */
+ * chunk a line, or its subtitles, and bench. An experiment's: none of
+ * --json, --speakers and --stream yet. */
 static int cohere(const opts *o, pk_model *m) {
     const int bench = !strcmp(o->cmd, "bench");
     if (strcmp(o->cmd, "text") && !bench)
         bad("pktito-c %s does not take a Cohere model yet", o->cmd);
-    if (o->json || o->subs || o->stream || o->speakers || o->dev || o->npu)
-        bad("a Cohere model gives text alone so far: none of --json, --srt, --vtt, --stream, --speakers, "
+    if (o->json || o->stream || o->speakers || o->dev || o->npu)
+        bad("a Cohere model gives text and subtitles so far: none of --json, --stream, --speakers, "
             "--gpu and --npu");
+    if (o->subs && !pk_model_cohere_times(m))
+        bad("this model file has no word times: convert it again for --srt and --vtt");
     if (o->language && !pk_cohere_language(m, o->language))
         bad("--language %s: this model takes one of %s, or none for it to tell", o->language,
             pk_model_meta(m, "languages"));
@@ -3003,7 +3031,7 @@ static int cohere(const opts *o, pk_model *m) {
         size_t n;
         float *all = whole_audio(o->in, pk_model_rate(m), o, &n);
         const pk_audio x = pk_audio_floats(all, n);
-        cohere_out out = { o, 1, 0, 0, 0 };
+        cohere_out out = { o, 1, 0, 0, 0, m, { 0 } };
         double best = 1e30;
         pk_cohere_times t0, t1, bt = { 0 };
         for (int rep = 0; rep < 3; rep++) {
@@ -3018,7 +3046,7 @@ static int cohere(const opts *o, pk_model *m) {
             if (dt < best) {
                 best = dt;
                 bt = (pk_cohere_times){ t1.mel - t0.mel, t1.encoder - t0.encoder, t1.cross - t0.cross,
-                                        t1.prefill - t0.prefill, t1.generate - t0.generate, 0 };
+                                        t1.prefill - t0.prefill, t1.generate - t0.generate, t1.align - t0.align, 0 };
             }
         }
         const double audio = (double)n / pk_model_rate(m);
@@ -3027,17 +3055,19 @@ static int cohere(const opts *o, pk_model *m) {
         printf("audio     %.2f s, %zu chunks of %.2f s in all, %zu tokens\n", audio, out.chunks, out.audio,
                out.tokens);
         printf("time      %.3f s, best of 3: %.1fx real time\n", best, audio / best);
-        printf("stages    mel %.3f, encoder %.3f, cross keys %.3f, prompt %.3f, tokens %.3f s (%.2f ms a token)\n",
+        printf("stages    mel %.3f, encoder %.3f, cross keys %.3f, prompt %.3f, tokens %.3f s (%.2f ms a token), word times %.3f\n",
                bt.mel, bt.encoder, bt.cross, bt.prefill, bt.generate,
-               out.tokens ? 1e3 * bt.generate / (double)out.tokens : 0.0);
+               out.tokens ? 1e3 * bt.generate / (double)out.tokens : 0.0, bt.align);
         free(all);
     } else {
         for (int i = 0; i < o->nin && !rc; i++) {
             file_audio f;
             const pk_audio x = open_audio(o->ins[i], pk_model_rate(m), o, &f, 0);
-            cohere_out out = { o, 0, 0, 0, 0 };
+            cohere_out out = { o, 0, 0, 0, 0, m, { 0 } };
             if (pk_cohere_transcribe(c, &x, &co, cohere_chunk, &out))
                 die("%s: the transcription failed", o->ins[i]);
+            if (o->subs)
+                cap_print(&out.words, o->subs == SUBS_VTT, o->language, x.n * 1000 / pk_model_rate(m), 0);
             close_audio(&f);
         }
     }

@@ -12,15 +12,18 @@
 #include "pkf.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* -------------------------------------------------------------- helpers --- */
 
+void *co_alloc(size_t bytes) { return aligned_alloc(64, (bytes + 63) & ~(size_t)63); }
+
 int co_grow(void **p, size_t *cap, size_t bytes) {
     if (bytes <= *cap && *p)
         return 0;
-    void *q = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
+    void *q = co_alloc(bytes);
     if (!q)
         return -1;
     free(*p);
@@ -158,7 +161,7 @@ pk_cohere *pk_cohere_new(const pk_model *m, int threads) {
         return NULL;
     }
     for (int i = 0; i < c->nth; i++)
-        if (!(c->tws[i].mel = aligned_alloc(64, (pk_mel_thread_scratch(m) * sizeof(float) + 63) & ~(size_t)63))) {
+        if (!(c->tws[i].mel = co_alloc(pk_mel_thread_scratch(m) * sizeof(float)))) {
             pk_cohere_free(c);
             return NULL;
         }
@@ -172,12 +175,14 @@ void pk_cohere_free(pk_cohere *c) {
         pk_pool_free(c->pool);
     for (int i = 0; c->tws && i < c->nth; i++) {
         co_thread *t = &c->tws[i];
-        free(t->mel), free(t->s1), free(t->s2), free(t->s3), free(t->s4), free(t->aq), free(t->ad), free(t->sc);
+        free(t->mel), free(t->s1), free(t->s2), free(t->s3), free(t->s4), free(t->aq), free(t->ad), free(t->sc), free(t->gather);
     }
     free(c->tws);
     free(c->y), free(c->feat), free(c->win), free(c->ebuf), free(c->aq), free(c->ad), free(c->dbuf);
     free(c->kc), free(c->vc), free(c->xb), free(c->ck), free(c->cv), free(c->logits), free(c->ids);
     free(c->text);
+    free(c->hc), free(c->hb), free(c->words), free(c->labels), free(c->ctc), free(c->em), free(c->alpha);
+    free(c->bbuf), free(c->bp), free(c->span), free(c->score), free(c->dp), free(c->toks), free(c->wout);
     free(c);
 }
 
@@ -258,6 +263,8 @@ static long hear(pk_cohere *c, const float *x, size_t n) {
     if (T < 0)
         return -1;
     c->times.mel += pk_os_now() - t0;
+    c->T = (uint32_t)T;
+    if (getenv("PK_CO_FEAT")) { FILE *df = fopen(getenv("PK_CO_FEAT"), "wb"); fwrite(c->feat, sizeof(float), (size_t)T * c->m->n_mels, df); fclose(df); }
     t0 = pk_os_now();
     if (co_encode(c, (uint32_t)T))
         return -1;
@@ -284,6 +291,24 @@ long pk_cohere_run(pk_cohere *c, const float *x, size_t n, const pk_cohere_opts 
     return got;
 }
 
+int pk_model_cohere_times(const pk_model *m) { return m->co && m->co->has_align; }
+
+long pk_cohere_align(pk_cohere *c, const pk_cohere_opts *o, const uint32_t *ids, size_t n, const pk_tok **toks,
+                     const pk_cohere_word **words) {
+    const double t0 = pk_os_now();
+    if (co_align(c, o->language, ids, n, c->T)
+        || co_grow((void **)&c->wout, &c->wout_cap, (c->n_words + 1) * sizeof *c->wout))
+        return -1;
+    for (size_t i = 0; i < c->n_words; i++)
+        c->wout[i] = (pk_cohere_word){ c->words[i].first, c->words[i].count, c->words[i].start, c->words[i].end };
+    c->times.align += pk_os_now() - t0;
+    if (toks)
+        *toks = c->toks;
+    if (words)
+        *words = c->wout;
+    return (long)c->n_words;
+}
+
 long pk_cohere_score(pk_cohere *c, const float *x, size_t n, const pk_cohere_opts *o, const uint32_t *ids,
                      size_t nids, double *sum, size_t *flips) {
     uint32_t prompt[CO_PROMPT];
@@ -307,12 +332,20 @@ long pk_cohere_score(pk_cohere *c, const float *x, size_t n, const pk_cohere_opt
 static const char SPACE[3] = { (char)0xE2, (char)0x96, (char)0x81 };   /* U+2581 */
 static const char BAD[3] = { (char)0xEF, (char)0xBF, (char)0xBD };     /* U+FFFD */
 
-typedef struct { char *out; size_t cap, len; } writer;
+/* The text as it is written: the white space at its start is left out as
+ * it comes, and the run of it at the end is counted, to be taken off */
+typedef struct { char *out; size_t cap, len, trail; } writer;
 
 static void put(writer *w, const char *s, size_t n) {
-    for (size_t i = 0; i < n; i++, w->len++)
+    for (size_t i = 0; i < n; i++) {
+        const int space = s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r');
+        if (space && !w->len)
+            continue;
         if (w->len < w->cap)
             w->out[w->len] = s[i];
+        w->len++;
+        w->trail = space ? w->trail + 1 : 0;
+    }
 }
 
 /* The bytes a character of n bytes starting with c has, 0 if c starts none */
@@ -321,21 +354,28 @@ static size_t utf8_want(unsigned char c) {
 }
 
 /* A run of byte pieces as tokenizers' ByteFallback decoder writes it: the
- * text they spell if they are UTF-8, else U+FFFD for each byte */
+ * text they spell if they are UTF-8 (Rust's from_utf8: no overlong form,
+ * no surrogate, nothing past U+10FFFF), else U+FFFD for each byte. A NUL,
+ * which is UTF-8 and would end the text for a C caller, writes nothing. */
 static void put_bytes(writer *w, const unsigned char *b, size_t n) {
     int ok = 1;
     for (size_t i = 0; i < n && ok;) {
         const size_t k = utf8_want(b[i]);
         ok = k && i + k <= n;
-        for (size_t j = 1; ok && j < k; j++)
+        uint32_t cp = k == 1 ? b[i] : k == 2 ? b[i] & 0x1Fu : k == 3 ? b[i] & 0x0Fu : b[i] & 0x07u;
+        for (size_t j = 1; ok && j < k; j++) {
             ok = (b[i + j] & 0xC0) == 0x80;
+            cp = cp << 6 | (b[i + j] & 0x3Fu);
+        }
+        ok = ok && cp >= (k == 1 ? 0u : k == 2 ? 0x80u : k == 3 ? 0x800u : 0x10000u) && cp <= 0x10FFFF
+          && !(cp >= 0xD800 && cp <= 0xDFFF);
         i += k;
     }
-    if (ok)
-        put(w, (const char *)b, n);
-    else
-        for (size_t i = 0; i < n; i++)
+    for (size_t i = 0; i < n; i++)
+        if (!ok)
             put(w, BAD, 3);
+        else if (b[i])
+            put(w, (const char *)b + i, 1);
 }
 
 static int hex(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
@@ -343,24 +383,35 @@ static int hex(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
 /* The checkpoint's tokenizer's decoder (tokenizer.json: Replace, ByteFallback,
  * Fuse, Strip), with skip_special_tokens, and the processor's strip() after
  * it: a control piece and the unknown piece write nothing, a byte piece its
- * byte, any other its text with U+2581 a space; then the white space at
- * both ends is taken off. */
+ * byte, any other its text with U+2581 a space; and the white space at
+ * both ends is left out. Returns the text's length whatever cap is; out
+ * holds what fits of it, whole characters, and a NUL. */
 size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *out, size_t cap) {
-    writer w = { out, cap ? cap - 1 : 0, 0 };
+    writer w = { out, cap ? cap - 1 : 0, 0, 0 };
     unsigned char run[64];
     size_t nrun = 0;
     for (size_t i = 0; i <= n; i++) {
         const int type = i < n && ids[i] < m->n_pieces ? m->piece_type[ids[i]] : PK_PIECE_CONTROL;
         const char *s = i < n && ids[i] < m->n_pieces ? m->piece_text + m->piece_off[ids[i]] : NULL;
-        if (type == PK_PIECE_BYTE && nrun < sizeof run) {
+        if (type == PK_PIECE_BYTE) {
+            if (nrun == sizeof run) {
+                /* a full run is written up to its last character's start,
+                 * which may have bytes still to come */
+                size_t j = nrun - 1;
+                while (j && (run[j] & 0xC0) == 0x80 && nrun - j < 4)
+                    j--;
+                if (!j || j + utf8_want(run[j]) <= nrun)
+                    j = nrun;
+                put_bytes(&w, run, j);
+                memmove(run, run + j, nrun - j);
+                nrun -= j;
+            }
             run[nrun++] = (unsigned char)(hex(s[3]) * 16 + hex(s[4]));
             continue;
         }
         if (nrun)
             put_bytes(&w, run, nrun);
         nrun = 0;
-        if (type == PK_PIECE_BYTE)
-            run[nrun++] = (unsigned char)(hex(s[3]) * 16 + hex(s[4]));
         if (type != PK_PIECE_NORMAL && type != PK_PIECE_USER)
             continue;
         const size_t len = m->piece_off[ids[i] + 1] - m->piece_off[ids[i]];
@@ -372,18 +423,16 @@ size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *ou
                 put(&w, s + k++, 1);
         }
     }
-    /* what was written, if it all fit, without the white space at its ends */
-    if (w.len <= w.cap) {
-        size_t a = 0, b = w.len;
-        while (a < b && (out[a] == ' ' || (out[a] >= '\t' && out[a] <= '\r')))
-            a++;
-        while (b > a && (out[b - 1] == ' ' || (out[b - 1] >= '\t' && out[b - 1] <= '\r')))
-            b--;
-        memmove(out, out + a, b - a);
-        w.len = b - a;
+    w.len -= w.trail;
+    if (cap) {
+        /* what fits, and of a character cut by the end of out, none */
+        size_t end = w.len < w.cap ? w.len : w.cap, j = end;
+        while (j && ((unsigned char)out[j - 1] & 0xC0) == 0x80)
+            j--;
+        if (end < w.len && j && j - 1 + utf8_want((unsigned char)out[j - 1]) > end)
+            end = j - 1;
+        out[end] = 0;
     }
-    if (cap)
-        out[w.len < cap ? w.len : cap - 1] = 0;
     return w.len;
 }
 
@@ -457,7 +506,14 @@ int pk_cohere_transcribe(pk_cohere *c, const pk_audio *x, const pk_cohere_opts *
             break;
         }
         pk_cohere_text(m, ids, (size_t)got, c->text, need);
-        pk_cohere_chunk out = { (size_t)i, (size_t)nc, ch[i], ids, (size_t)got, c->text };
+        const pk_tok *toks;
+        const pk_cohere_word *words;
+        const long nw = pk_cohere_align(c, o, ids, (size_t)got, &toks, &words);
+        if (nw < 0) {
+            rc = -1;
+            break;
+        }
+        pk_cohere_chunk out = { (size_t)i, (size_t)nc, ch[i], ids, (size_t)got, c->text, toks, words, (size_t)nw };
         rc = fn(arg, &out);
     }
 done:

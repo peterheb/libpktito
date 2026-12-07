@@ -34,7 +34,16 @@ typedef struct {
     float  *ad;
     float  *sc;                /* an attention head's scores for a block of queries */
     size_t  sc_cap;
+    float  *gather;            /* 16 frames of a boundary head's convolution's input */
 } co_thread;
+
+/* A word of a chunk's transcript (core/cohere_align.c): its tokens, its
+ * labels in c->labels, and its start and end in 10 ms frames, -1 with no
+ * label to time it by */
+typedef struct {
+    uint32_t first, count, lab0, nlab;
+    int32_t  start, end;
+} co_word;
 
 struct pk_cohere {
     const pk_model *m;
@@ -82,7 +91,30 @@ struct pk_cohere {
     size_t ids_cap;
     char *text;
     size_t text_cap;
+
+    /* word times (core/cohere_align.c) */
+    uint32_t T;                /* the last chunk's feature frames */
+    float *hc, *hb;            /* [A][D]: the blocks' outputs the CTC and boundary heads read */
+    size_t hc_cap, hb_cap;
+    co_word *words;
+    int32_t *labels;
+    size_t n_words, n_labels, words_cap, labels_cap;
+    int timed;                 /* 0 no word timed, 1 by the alignment alone, 2 placed */
+    float *ctc, *em, *alpha, *bbuf;
+    unsigned char *bp;
+    uint32_t *span;
+    double *score;
+    void *dp;
+    size_t ctc_cap, em_cap, alpha_cap, bbuf_cap, bp_cap, span_cap, score_cap, dp_cap;
+    pk_tok *toks;
+    size_t toks_cap;
+    pk_cohere_word *wout;
+    size_t wout_cap;
 };
+
+/* bytes of memory, 64-byte aligned, or NULL: aligned_alloc with the size
+ * made the whole lines C11 asks of it */
+void *co_alloc(size_t bytes);
 
 /* A buffer of at least bytes, 64-byte aligned, its old contents gone: 0, or
  * -1 out of memory, with *p and *cap as they were. */
@@ -135,5 +167,14 @@ long co_generate(pk_cohere *c, const uint32_t *prompt, size_t P, size_t max_new)
  * in front of. n, or -1. */
 long co_score(pk_cohere *c, const uint32_t *prompt, size_t P, const uint32_t *ids, size_t n,
               double *sum, size_t *flips);
+
+/* ids[0, n) as the words that are timed, c->words, each with the alignment
+ * head's labels for its text, in c->labels: 0, or -1 out of memory. */
+int co_words(pk_cohere *c, const char *language, const uint32_t *ids, size_t n);
+
+/* The times of the chunk last heard, whose transcript is ids[0, n), in
+ * the language given or NULL: c->words, and c->toks, every token a 10 ms
+ * frame of the chunk's T. 0, or -1 out of memory. */
+int co_align(pk_cohere *c, const char *language, const uint32_t *ids, size_t n, uint32_t T);
 
 #endif /* PK_COHERE_H */

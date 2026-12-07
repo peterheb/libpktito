@@ -242,7 +242,7 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
         const pk_tensor *t = &d[i];
         if (!name_ok(t->name, PK_NAME))
             rc = fail(err, errlen, "tensor %u: the name is empty or not terminated", (unsigned)i);
-        else if (t->type >= PK_NTYPES)
+        else if (t->type >= PK_NTYPES || (t->type == PK_I32 && strcmp(h.arch, "cohere-asr")))
             rc = fail(err, errlen, "tensor %s: type %u", t->name, (unsigned)t->type);
         else if (t->ndim < 1 || t->ndim > 2 || t->dims[0] == 0 || t->dims[1] == 0
                  || (t->ndim == 1 && t->dims[1] != 1))
@@ -254,7 +254,7 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
         else if (t->offset > n || t->bytes > n - t->offset)
             rc = fail(err, errlen, "tensor %s runs past the end of the file", t->name);
         /* both dims are u32, so their product times 4 fits a u64 */
-        else if ((uint64_t)t->dims[0] * t->dims[1] * (t->type == PK_F32 ? 4 : 1) != t->bytes)
+        else if ((uint64_t)t->dims[0] * t->dims[1] * (t->type == PK_Q8 ? 1 : 4) != t->bytes)
             rc = fail(err, errlen, "tensor %s: %llu bytes for %ux%u", t->name,
                       (unsigned long long)t->bytes, (unsigned)t->dims[0], (unsigned)t->dims[1]);
         else if (t->reserved[0] || t->reserved[1])
@@ -1130,6 +1130,132 @@ static int matt(pk_file *f, const char *name, uint32_t rows, uint32_t cols, pk_m
     return type_of(f, lo) >= 0 ? q8t(f, lo, rows, cols, &out->lo) : 0;
 }
 
+/* The i32 table `name`, cols wide and at most max_rows long: its rows */
+static int i32t(pk_file *f, const char *name, uint32_t cols, uint32_t max_rows, const int32_t **out,
+                uint32_t *rows) {
+    pk_tensor t;
+    if (find(f, name, &t))
+        return -1;
+    if (t.type != PK_I32 || t.dims[1] != cols || t.ndim != (cols == 1 ? 1u : 2u) || t.dims[0] > max_rows)
+        return fail(f->err, f->errlen, "tensor %s is not an i32 table %u wide of at most %u rows", name,
+                    (unsigned)cols, (unsigned)max_rows);
+    *out = (const int32_t *)(f->buf + t.offset);
+    *rows = t.dims[0];
+    return 0;
+}
+
+#define PK_UNICODE_MAX 0x10FFFF
+
+/* The alignment's heads and tables (core/pkf.h): every index a table
+ * holds is checked here, so that core/cohere_align.c follows them without
+ * looking. */
+static int bind_co_align(pk_file *f, pk_model *m, pk_coherew *w) {
+    pk_co_align *a = &w->al;
+    const uint32_t D = m->d_model, V = m->vocab;
+    uint32_t n;
+    if (u32p(f, "align_labels", 2, PK_MAX_PIECES, &a->labels)
+        || u32p(f, "align_ctc_layer", 0, m->n_layers - 1, &a->ctc_layer)
+        || u32p(f, "align_boundary_layer", 0, m->n_layers - 1, &a->boundary_layer)
+        || u32p(f, "align_hidden", 32, 512, &a->A)
+        || u32p(f, "align_kernel", 1, 9, &a->K)
+        || u32p(f, "align_blocks", 1, PK_CO_ALIGN_BLOCKS, &a->blocks)
+        || f32p(f, "align_gn_eps", PK_EPS_MIN, 1, &a->gn_eps)
+        || u32p(f, "align_window", 1, 1024, &a->window)
+        || f32p(f, "align_penalty", 0, 1e6f, &a->penalty)
+        || u32p(f, "align_min_frames", 0, 1024, &a->min_frames))
+        return -1;
+    const uint32_t A = a->A;
+    if (A % 16 || a->K % 2 == 0)
+        return fail(f->err, f->errlen, "the alignment head's shapes are not ones pktito's kernels take");
+    a->rows = (a->labels + 15) & ~15u;
+    const int32_t *dil;
+    if (matt(f, "align.ctc", a->rows, D, &a->ctc) || f32t(f, "align.ctc.b", a->rows, 1, &a->ctc_b)
+        || f32t(f, "align.enc", A, D, &a->enc) || f32t(f, "align.enc.b", A, 1, &a->enc_b)
+        || f32t(f, "align.sub", 8, A, &a->sub)
+        || f32t(f, "align.mel", A, 5 * m->n_mels, &a->mel) || f32t(f, "align.mel.b", A, 1, &a->mel_b)
+        || f32t(f, "align.out.w", 2, A, &a->out_w) || f32t(f, "align.out.b", 2, 1, &a->out_b)
+        || i32t(f, "align.dil", 1, a->blocks, &dil, &n))
+        return -1;
+    if (n != a->blocks)
+        return fail(f->err, f->errlen, "align.dil has %u dilations for %u blocks", (unsigned)n, (unsigned)a->blocks);
+    char nm[PK_NAME];
+    for (uint32_t i = 0; i < a->blocks; i++) {
+#define NM(s) (snprintf(nm, sizeof nm, "align.b%u." s, (unsigned)i), nm)
+        if (dil[i] < 1 || dil[i] > 64)
+            return fail(f->err, f->errlen, "align.dil: block %u's dilation is %d", (unsigned)i, (int)dil[i]);
+        a->b[i].dil = (uint32_t)dil[i];
+        if (f32t(f, NM("norm.w"), A, 1, &a->b[i].nw) || f32t(f, NM("norm.b"), A, 1, &a->b[i].nb)
+            || f32t(f, NM("conv"), A, a->K * A, &a->b[i].conv) || f32t(f, NM("conv.b"), A, 1, &a->b[i].conv_b)
+            || f32t(f, NM("pw"), A, A, &a->b[i].pw) || f32t(f, NM("pw.b"), A, 1, &a->b[i].pw_b))
+            return -1;
+#undef NM
+    }
+    if (i32t(f, "align.piece", 1, V, &a->piece, &n))
+        return -1;
+    if (n != V)
+        return fail(f->err, f->errlen, "align.piece has %u pieces of %u", (unsigned)n, (unsigned)V);
+    for (uint32_t i = 0; i < V; i++)
+        if (a->piece[i] < -1 || a->piece[i] >= (int32_t)a->labels)
+            return fail(f->err, f->errlen, "align.piece: piece %u's label is %d", (unsigned)i, (int)a->piece[i]);
+    if (i32t(f, "align.merge", 4, 1u << 20, &a->merge, &a->n_merge)
+        || i32t(f, "align.char", 4, 1u << 20, &a->chr, &a->n_char)
+        || i32t(f, "align.fold", 1, 1u << 22, &a->fold, &a->n_fold)
+        || i32t(f, "align.class", 3, 1u << 20, &a->klass, &a->n_class)
+        || i32t(f, "align.compose", 3, 1u << 20, &a->compose, &a->n_compose))
+        return -1;
+    for (uint32_t i = 0; i < a->n_merge; i++) {
+        const int32_t *r = a->merge + 4 * (size_t)i;
+        if (r[0] < 0 || r[1] < 0 || r[2] < 0 || r[3] < 0 || r[0] >= (int32_t)V || r[1] >= (int32_t)V
+            || r[2] >= (int32_t)V || (i && (r[-4] > r[0] || (r[-4] == r[0] && r[-3] >= r[1]))))
+            return fail(f->err, f->errlen, "align.merge: row %u is out of range or out of order", (unsigned)i);
+    }
+    for (uint32_t i = 0; i < a->n_fold; i++)
+        if (a->fold[i] < 0 || a->fold[i] > PK_UNICODE_MAX)
+            return fail(f->err, f->errlen, "align.fold: element %u is no code point", (unsigned)i);
+    for (uint32_t i = 0; i < a->n_char; i++) {
+        const int32_t *r = a->chr + 4 * (size_t)i;
+        if (r[0] < 0 || r[0] > PK_UNICODE_MAX || (i && r[-4] >= r[0]) || r[1] < -1 || r[1] >= (int32_t)V
+            || r[2] < 0 || r[3] < 0 || r[3] > 32 || (uint32_t)r[2] > a->n_fold
+            || (uint32_t)r[3] > a->n_fold - (uint32_t)r[2])
+            return fail(f->err, f->errlen, "align.char: row %u is out of range or out of order", (unsigned)i);
+    }
+    for (uint32_t i = 0; i < a->n_class; i++) {
+        const int32_t *r = a->klass + 3 * (size_t)i;
+        if (r[0] < 0 || r[1] < r[0] || r[1] > PK_UNICODE_MAX || (i && r[-2] >= r[0]) || r[2] < 1
+            || (r[2] & ~8) > 5)
+            return fail(f->err, f->errlen, "align.class: row %u is out of range or out of order", (unsigned)i);
+    }
+    for (uint32_t i = 0; i < a->n_compose; i++) {
+        const int32_t *r = a->compose + 3 * (size_t)i;
+        const int last = i + 1 == a->n_compose;
+        if (last ? (r[0] || r[1] || r[2])
+                 : (r[0] <= 0 || r[1] <= 0 || r[2] <= 0 || r[0] > PK_UNICODE_MAX || r[1] > PK_UNICODE_MAX
+                    || r[2] > PK_UNICODE_MAX || (i && (r[-3] > r[0] || (r[-3] == r[0] && r[-2] >= r[1])))))
+            return fail(f->err, f->errlen, "align.compose: row %u is out of range or out of order", (unsigned)i);
+    }
+    if (!a->n_compose)
+        return fail(f->err, f->errlen, "align.compose has no end");
+    a->n_compose--;
+    /* the pieces that are a byte, by the byte (validate_vocab saw "<0xNN>") */
+    for (int b = 0; b < 256; b++)
+        a->byte_piece[b] = -1;
+    for (uint32_t i = 0; i < V; i++)
+        if (m->piece_type[i] == PK_PIECE_BYTE) {
+            const char *s = m->piece_text + m->piece_off[i];
+            const int hi = s[3] <= '9' ? s[3] - '0' : (s[3] | 32) - 'a' + 10;
+            const int lo = s[4] <= '9' ? s[4] - '0' : (s[4] | 32) - 'a' + 10;
+            a->byte_piece[hi * 16 + lo] = (int32_t)i;
+        }
+    /* the alignment tokenizer's word mark is the piece the decoder starts
+     * from, U+2581 alone, and its label the head's blank */
+    const uint32_t mark = w->tok_start;
+    if (m->piece_off[mark + 1] - m->piece_off[mark] != 3 || memcmp(m->piece_text + m->piece_off[mark], "\xE2\x96\x81", 3)
+        || a->piece[mark] != (int32_t)a->labels - 1)
+        return fail(f->err, f->errlen, "the start token is not the word mark, or its label not the blank");
+    w->has_align = 1;
+    return 0;
+}
+
 static int bind_co_ff(pk_file *f, const char *pre, uint32_t D, uint32_t F, pk_co_ff *ff) {
     char n[PK_NAME + 16];
 #define NM(s) (snprintf(n, sizeof n, "%s." s, pre), n)
@@ -1285,6 +1411,8 @@ static int bind_cohere(pk_file *f, pk_model *m) {
             return -1;
 #undef NM
     }
+    if (type_of(f, "align.piece") >= 0 && bind_co_align(f, m, w))
+        return -1;
     memcpy(m->name, f->h.name, sizeof m->name);
     m->meta = (const char *)f->buf + f->h.meta_off;
     m->meta_size = (size_t)f->h.meta_size;

@@ -66,6 +66,7 @@
 static int g_bad, g_cases;
 static int g_diar;                /* the tiny model is the diarizer's */
 static int g_embed;               /* the tiny model is the speaker embedder's */
+static int g_cohere;              /* the tiny model is a Cohere Transcribe 2 model's */
 
 #define FAIL(...) do { if (g_bad++ < 40) { printf("FAIL "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
@@ -270,7 +271,7 @@ static void valid_cases(const char *path) {
     int pairs = 0;
     while (pk_model_meta_at(m, pairs, &k, &v) == 0) pairs++;
     g_cases++;
-    if (strcmp(pk_model_name(m), g_embed ? "pktito-tiny-embed" : g_diar ? "pktito-tiny-diar" : "pktito-tiny") || !pk_model_meta(m, "family")
+    if (strcmp(pk_model_name(m), g_cohere ? "pktito-tiny-cohere" : g_embed ? "pktito-tiny-embed" : g_diar ? "pktito-tiny-diar" : "pktito-tiny") || !pk_model_meta(m, "family")
         || strcmp(pk_model_meta(m, "family"), "tiny") || pk_model_meta(m, "no such key") || pairs < 4)
         FAIL("the tiny model's name or metadata");
     pk_model_free(m);
@@ -521,6 +522,7 @@ static void diar_param_cases(void) {
 }
 
 static void embed_param_cases(void);
+static void cohere_param_cases(void);
 
 static void param_cases(void) {
     if (g_embed) {
@@ -546,10 +548,10 @@ static void param_cases(void) {
     CORRUPT("heads narrower than a panel", prm(c, find_param(&g_m, "n_heads"))->v.u = 8);
     CORRUPT("preemph NaN", prm(c, find_param(&g_m, "preemph"))->v.f = NAN);
     CORRUPT("preemph 2", prm(c, find_param(&g_m, "preemph"))->v.f = 2.0f);
-    CORRUPT("ln_eps negative", prm(c, find_param(&g_m, "ln_eps"))->v.f = -1e-5f);
-    CORRUPT("ln_eps 0", prm(c, find_param(&g_m, "ln_eps"))->v.f = 0.0f);
+    CORRUPT("ln_eps negative", prm(c, find_param(&g_m, g_cohere ? "rms_eps" : "ln_eps"))->v.f = -1e-5f);
+    CORRUPT("ln_eps 0", prm(c, find_param(&g_m, g_cohere ? "rms_eps" : "ln_eps"))->v.f = 0.0f);
     CORRUPT("log_guard 0", prm(c, find_param(&g_m, "log_guard"))->v.f = 0.0f);
-    CORRUPT("ln_eps infinite", prm(c, find_param(&g_m, "ln_eps"))->v.f = INFINITY);
+    CORRUPT("ln_eps infinite", prm(c, find_param(&g_m, g_cohere ? "rms_eps" : "ln_eps"))->v.f = INFINITY);
     CORRUPT("n_layers 0", prm(c, find_param(&g_m, "n_layers"))->v.u = 0);
     CORRUPT("n_layers one more than the tensors", prm(c, find_param(&g_m, "n_layers"))->v.u++);
     CORRUPT("a param missing", prm(c, find_param(&g_m, "hop_length"))->key[9] = 'x');
@@ -564,7 +566,9 @@ static void param_cases(void) {
         e.np++;
         expect_model("a param this build does not know", &e, 0);
     }
-    if (g_diar)
+    if (g_cohere)
+        cohere_param_cases();
+    else if (g_diar)
         diar_param_cases();
     else
         tdt_param_cases();
@@ -576,12 +580,13 @@ static void descriptor_cases(void) {
     CORRUPT("tensor name empty", dsc(c, 7)->name[0] = 0);
     CORRUPT("bytes after a tensor name", dsc(c, 7)->name[PK_NAME - 1] = 'x');
     CORRUPT("a tensor twice", memcpy(dsc(c, 8)->name, dsc(c, 7)->name, PK_NAME));
-    CORRUPT("type 2", dsc(c, 7)->type = 2);
+    CORRUPT("type 2", dsc(c, 7)->type = 2);        /* a Cohere file's tables', which tensor 7 is not */
+    CORRUPT("type 3", dsc(c, 7)->type = 3);
     CORRUPT("type huge", dsc(c, 7)->type = 0xFFFFFFFFu);
     CORRUPT("ndim 0", dsc(c, 7)->ndim = 0);
     CORRUPT("ndim 3", dsc(c, 7)->ndim = 3);
     CORRUPT("a vector of two dims",
-            dsc(c, find_tensor(&g_m, g_embed ? "stem.b" : g_diar ? "rope.freq" : "pos.freq"))->dims[1] = 2);
+            dsc(c, find_tensor(&g_m, g_embed ? "stem.b" : g_diar ? "rope.freq" : g_cohere ? "enc.rope" : "pos.freq"))->dims[1] = 2);
     CORRUPT("dim 0", dsc(c, 7)->dims[0] = 0);
     CORRUPT("second dim 0", dsc(c, find_tensor(&g_m, g_embed ? "spec.mel" : "mel.fb"))->dims[1] = 0);
     CORRUPT("offset misaligned", dsc(c, 7)->offset += 4);
@@ -632,7 +637,7 @@ static void vocab_cases(void) {
     const uint32_t N = rd32(voc(c0));
     const uint32_t euro = piece_with(c0, "\xE2\x82\xAC"), acute = piece_with(c0, "\xE2\x96\x81\xC3\xA9");
     const uint32_t emoji = piece_with(c0, "\xE2\x96\x81\xF0\x9F");
-    free(c0);
+    unsigned char *c0b = c0;
     CORRUPT("vocabulary count 0", wr32(voc(c), 0));
     CORRUPT("vocabulary count past the limit", wr32(voc(c), (1u << 20) + 1));
     CORRUPT("vocabulary count huge", wr32(voc(c), 0xFFFFFFFFu));
@@ -655,8 +660,14 @@ static void vocab_cases(void) {
     CORRUPT("punctuation one byte more", wr32(v_np(c), rd32(v_np(c)) + 1));
     CORRUPT("punctuation one byte fewer", wr32(v_np(c), rd32(v_np(c)) - 1));
     CORRUPT("punctuation huge", wr32(v_np(c), 0xFFFFFFFFu));
-    CORRUPT("punctuation not UTF-8", v_np(c)[4 + rd32(v_np(c)) - 1] = 0xFF);
-    CORRUPT("a NUL in the punctuation", v_np(c)[4] = 0);
+    if (!g_cohere) {                 /* whose file has no punctuation */
+        CORRUPT("punctuation not UTF-8", v_np(c)[4 + rd32(v_np(c)) - 1] = 0xFF);
+        CORRUPT("a NUL in the punctuation", v_np(c)[4] = 0);
+    } else {
+        const uint32_t byte = piece_with(c0b, "<0x41>");
+        CORRUPT("a byte piece that names no byte", v_text(c, byte)[3] = 'G');
+        CORRUPT("a byte piece without its bracket", v_text(c, byte)[5] = 'x');
+    }
     {
         /* one piece fewer, the vocab param left at the old count */
         model e = g_m;
@@ -684,6 +695,7 @@ static void vocab_cases(void) {
         free(v);
         free(w);
     }
+    free(c0b);
 }
 
 static void meta_cases(void) {
@@ -2129,6 +2141,362 @@ static void embed_engine_cases(const pk_model *m, int deep) {
 
 /* -------------------------------------------------------------- flipped --- */
 
+/* ------------------------------------------- a Cohere Transcribe 2 model --- */
+
+static void cohere_param_cases(void) {
+    const uint32_t V = prm(g_file, find_param(&g_m, "vocab"))->v.u;
+#define P(key) prm(c, find_param(&g_m, key))
+    CORRUPT("a head of 8", P("dec_head_dim")->v.u = 8);
+    CORRUPT("key heads that do not divide the query heads", P("dec_kv_heads")->v.u = 3);
+    CORRUPT("no query heads", P("dec_heads")->v.u = 0);
+    CORRUPT("max_tokens 8", P("max_tokens")->v.u = 8);
+    CORRUPT("rope_theta 1", P("rope_theta")->v.f = 1.0f);
+    CORRUPT("another rope_theta than the table's", P("dec_rope_theta")->v.f = 5000.0f);
+    CORRUPT("dec_layers one more than the tensors", P("dec_layers")->v.u++);
+    CORRUPT("an end token that is text", P("tok_eos")->v.u = P("tok_start")->v.u + 1);
+    CORRUPT("a start token past the vocabulary", P("tok_start")->v.u = V);
+    CORRUPT("a start token that is not the word mark", P("tok_start")->v.u++);
+    CORRUPT("align_labels one more", P("align_labels")->v.u++);
+    CORRUPT("align_labels 1", P("align_labels")->v.u = 1);
+    CORRUPT("a CTC layer past the encoder's", P("align_ctc_layer")->v.u = P("n_layers")->v.u);
+    CORRUPT("a boundary layer past the encoder's", P("align_boundary_layer")->v.u = 1000);
+    CORRUPT("align_hidden 48", P("align_hidden")->v.u = 48);
+    CORRUPT("align_hidden 40", P("align_hidden")->v.u = 40);
+    CORRUPT("an even align_kernel", P("align_kernel")->v.u = 4);
+    CORRUPT("align_blocks 0", P("align_blocks")->v.u = 0);
+    CORRUPT("align_blocks one more than the tensors", P("align_blocks")->v.u++);
+    CORRUPT("align_blocks 9", P("align_blocks")->v.u = 9);
+    CORRUPT("align_window 0", P("align_window")->v.u = 0);
+    CORRUPT("align_window 2000", P("align_window")->v.u = 2000);
+    CORRUPT("align_penalty NaN", P("align_penalty")->v.f = NAN);
+    CORRUPT("align_penalty negative", P("align_penalty")->v.f = -1.0f);
+    CORRUPT("align_min_frames 5000", P("align_min_frames")->v.u = 5000);
+    CORRUPT("align_gn_eps 0", P("align_gn_eps")->v.f = 0.0f);
+#undef P
+}
+
+/* element i of an i32 table set to v */
+static void poke32(unsigned char *c, int t, size_t i, int32_t v) {
+    memcpy(c + dsc(c, t)->offset + 4 * i, &v, 4);
+}
+static int32_t peek32(const unsigned char *c, int t, size_t i) {
+    int32_t v;
+    memcpy(&v, c + dsc((unsigned char *)c, t)->offset + 4 * i, 4);
+    return v;
+}
+
+static void cohere_run_checks(pk_cohere *c, const pk_model *m, const float *x, size_t n, const char *what);
+
+static void cohere_meaning_cases(void) {
+    model e;
+    static const char *drop[] = { "l1.att.k", "l0.ff1.up.scale", "mel.window", "vad.head.b", "dec.embed",
+                                  "bridge", "sub.out.w", "enc.rope", "dec.l1.cross.kn", "align.ctc",
+                                  "align.ctc.b", "align.piece", "align.class", "align.fold", "align.b1.pw",
+                                  "align.dil", "align.sub" };
+    for (size_t i = 0; i < sizeof drop / sizeof drop[0]; i++) {
+        e = g_m;
+        int k = find_tensor(&e, drop[i]);
+        memmove(&e.t[k], &e.t[k + 1], (size_t)(e.nt - k - 1) * sizeof e.t[0]);
+        e.nt--;
+        char what[96];
+        snprintf(what, sizeof what, "no %s", drop[i]);
+        expect_model(what, &e, 0);
+    }
+    e = g_m;
+    e.t[e.nt] = e.t[find_tensor(&g_m, "enc.rope")];
+    strcpy(e.t[e.nt].name, "extra.w");
+    e.nt++;
+    expect_model("a tensor that is not the model's", &e, 0);
+    {
+        /* every tensor and param of the word times left out: a file
+         * without them, which loads, and runs with no words */
+        e = g_m;
+        int k = 0;
+        for (int i = 0; i < g_m.nt; i++)
+            if (strncmp(g_m.t[i].name, "align.", 6))
+                e.t[k++] = g_m.t[i];
+        e.nt = k;
+        k = 0;
+        for (int i = 0; i < g_m.np; i++)
+            if (strncmp(g_m.p[i].key, "align_", 6))
+                e.p[k++] = g_m.p[i];
+        e.np = k;
+        size_t n;
+        unsigned char *f = build(&e, &n);
+        char err[256] = "";
+        pk_model *m = pk_model_from_bytes(f, n, err, sizeof err);
+        g_cases++;
+        if (!m || pk_model_cohere_times(m))
+            FAIL("a file without word times: %s", m ? "has them" : err);
+        if (m) {
+            pk_cohere *c = pk_cohere_new(m, 2);
+            float *x = audio(40000);
+            cohere_run_checks(c, m, x, 40000, "without word times");
+            free(x);
+            pk_cohere_free(c);
+        }
+        pk_model_free(m);
+        free(f);
+        /* and with one param of them left in */
+        e.p[e.np] = g_m.p[find_param(&g_m, "align_window")];
+        e.np++;
+        expect_model("a word times' param with none of their tensors", &e, 0);
+    }
+
+    int conv0 = find_tensor(&g_m, "sub.conv0.w");
+    CORRUPT("a shape transposed", (dsc(c, conv0)->dims[0] = g_m.t[conv0].d1,
+                                   dsc(c, conv0)->dims[1] = g_m.t[conv0].d0));
+    static const struct { const char *name; size_t at; float v; } bad[] = {
+        { "l0.ff1.norm", 3, NAN }, { "l0.att.q.scale", 5, NAN }, { "mel.fb", 300, -INFINITY },
+        { "dec.embed.scale", 17, NAN }, { "enc.rope", 2, INFINITY }, { "dec.l0.self.qn", 1, NAN },
+        { "align.enc", 40, NAN }, { "align.sub", 7, INFINITY }, { "align.out.b", 1, NAN },
+        { "align.b0.conv", 99, NAN }, { "align.ctc.b", 0, -INFINITY }, { "align.mel.b", 3, NAN },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        size_t n;
+        unsigned char *c = fresh(&n);
+        poke(c, find_tensor(&g_m, bad[i].name), bad[i].at, bad[i].v);
+        char what[96];
+        snprintf(what, sizeof what, "%g in %s", bad[i].v, bad[i].name);
+        expect(what, c, n, 0);
+        free(c);
+    }
+    CORRUPT("a rotation that is not theta's", poke(c, find_tensor(&g_m, "enc.rope"), 1, 0.5f));
+    CORRUPT("a decoder's rotation that is not theta's", poke(c, find_tensor(&g_m, "dec.rope"), 3, 0.25f));
+
+    /* the tables: a type that is not theirs, and every index they hold */
+    const int piece = find_tensor(&g_m, "align.piece"), merge = find_tensor(&g_m, "align.merge");
+    const int chr = find_tensor(&g_m, "align.char"), fold = find_tensor(&g_m, "align.fold");
+    const int klass = find_tensor(&g_m, "align.class"), comp = find_tensor(&g_m, "align.compose");
+    const int dil = find_tensor(&g_m, "align.dil");
+    const int32_t V = (int32_t)prm(g_file, find_param(&g_m, "vocab"))->v.u;
+    const int32_t labels = (int32_t)prm(g_file, find_param(&g_m, "align_labels"))->v.u;
+    const size_t n_comp = g_m.t[comp].d0, n_fold = g_m.t[fold].d0;
+    CORRUPT("a table typed float", dsc(c, piece)->type = PK_F32);
+    CORRUPT("floats typed a table", dsc(c, find_tensor(&g_m, "enc.rope"))->type = PK_I32);
+    CORRUPT("a table of another width", (dsc(c, merge)->dims[1] = 2, dsc(c, merge)->dims[0] *= 2));
+    CORRUPT("a piece's label past the labels", poke32(c, piece, 40, labels));
+    CORRUPT("a piece's label -2", poke32(c, piece, 40, -2));
+    CORRUPT("a merge of a piece past the vocabulary", poke32(c, merge, 0, V));
+    CORRUPT("a merge of a negative piece", poke32(c, merge, 4 + 1, -1));
+    CORRUPT("a merge into a piece past the vocabulary", poke32(c, merge, 2, V + 7));
+    CORRUPT("a merge of negative rank", poke32(c, merge, 3, -1));
+    CORRUPT("merges out of order", (poke32(c, merge, 4, peek32(c, merge, 0)), poke32(c, merge, 5, peek32(c, merge, 1))));
+    CORRUPT("a character past U+10FFFF", poke32(c, chr, 4 * (g_m.t[chr].d0 - 1), 0x110000));
+    CORRUPT("a negative character", poke32(c, chr, 0, -5));
+    CORRUPT("characters out of order", poke32(c, chr, 4 * 3, peek32(c, chr, 4 * 2)));
+    CORRUPT("a character's piece past the vocabulary", poke32(c, chr, 4 * 3 + 1, V));
+    CORRUPT("a character's piece -2", poke32(c, chr, 4 * 3 + 1, -2));
+    CORRUPT("a fold that starts past the table", poke32(c, chr, 4 * 3 + 2, (int32_t)n_fold + 1));
+    CORRUPT("a fold that runs past the table", (poke32(c, chr, 4 * 3 + 2, (int32_t)n_fold - 1), poke32(c, chr, 4 * 3 + 3, 2)));
+    CORRUPT("a fold of 33", poke32(c, chr, 4 * 3 + 3, 33));
+    CORRUPT("a fold of negative length", poke32(c, chr, 4 * 3 + 3, -1));
+    CORRUPT("a folded character past U+10FFFF", poke32(c, fold, 0, 0x110000));
+    CORRUPT("a negative folded character", poke32(c, fold, 1, -1));
+    CORRUPT("a class's range backward", poke32(c, klass, 1, peek32(c, klass, 0) - 1));
+    CORRUPT("a class's ranges overlapping", poke32(c, klass, 3, peek32(c, klass, 1)));
+    CORRUPT("class 0", poke32(c, klass, 2, 0));
+    CORRUPT("class 6", poke32(c, klass, 2, 6));
+    CORRUPT("class 16", poke32(c, klass, 2, 16));
+    CORRUPT("a class past U+10FFFF", poke32(c, klass, 3 * (g_m.t[klass].d0 - 1) + 1, 0x110000));
+    CORRUPT("compositions without their end", poke32(c, comp, 3 * (n_comp - 1), 65));
+    if (n_comp > 2) {
+        CORRUPT("a composition of nothing", poke32(c, comp, 1, 0));
+        CORRUPT("compositions out of order", (poke32(c, comp, 3, peek32(c, comp, 0)), poke32(c, comp, 4, peek32(c, comp, 1))));
+        CORRUPT("a composition past U+10FFFF", poke32(c, comp, 2, 0x110000));
+    }
+    CORRUPT("a dilation of 0", poke32(c, dil, 0, 0));
+    CORRUPT("a dilation of 65", poke32(c, dil, 1, 65));
+    CORRUPT("a negative dilation", poke32(c, dil, 1, -2));
+}
+
+/* a run's tokens, text, and words: every one in its bounds */
+static void cohere_run_checks(pk_cohere *c, const pk_model *m, const float *x, size_t n, const char *what) {
+    pk_cohere_opts o;
+    pk_cohere_defaults(&o);
+    const uint32_t *ids;
+    const long got = pk_cohere_run(c, x, n, &o, &ids);
+    g_cases++;
+    if (got < 0) {
+        FAIL("%s: pk_cohere_run failed (%ld)", what, got);
+        return;
+    }
+    for (long i = 0; i < got; i++)
+        if (ids[i] >= m->vocab) {
+            FAIL("%s: token %ld is %u", what, i, (unsigned)ids[i]);
+            return;
+        }
+    const size_t len = pk_cohere_text(m, ids, (size_t)got, NULL, 0);
+    char *text = malloc(len + 2);
+    g_cases++;
+    if (pk_cohere_text(m, ids, (size_t)got, text, len + 1) != len || strlen(text) != len
+        || !utf8_ok((const unsigned char *)text, len))
+        FAIL("%s: the text is not %zu bytes of UTF-8", what, len);
+    for (size_t cap = 1; cap <= len; cap += 1 + cap / 4) {
+        memset(text, 0x7F, len + 2);
+        pk_cohere_text(m, ids, (size_t)got, text, cap);
+        g_cases++;
+        if (strlen(text) >= cap || text[cap] != 0x7F || !utf8_ok((const unsigned char *)text, strlen(text)))
+            FAIL("%s: the text cut to %zu bytes", what, cap);
+    }
+    free(text);
+    /* the words of its own tokens, then of tokens it never wrote: every
+     * kind of piece, ids past the vocabulary, more than a chunk holds */
+    const long frames = (long)(n / m->hop) + 2;
+    uint32_t *any = malloc(700 * sizeof *any);
+    static const char *const langs[] = { NULL, "en", "ja" };
+    for (int pass = 0; pass < 8; pass++) {
+        const size_t count = pass == 0 ? (size_t)got : pass == 1 ? 0 : pass == 2 ? 1 : pass < 6 ? 5 + rnd() % 40 : 600;
+        const uint32_t *t = ids;
+        if (pass) {
+            for (size_t i = 0; i < count; i++)
+                any[i] = pass == 5 ? rnd() : rnd() % (m->vocab + 3);
+            t = any;
+        }
+        o.language = langs[pass % 3];
+        const pk_tok *toks;
+        const pk_cohere_word *w;
+        const long nw = pk_cohere_align(c, &o, t, count, &toks, &w);
+        g_cases++;
+        if (nw < 0 || (size_t)nw > count) {
+            FAIL("%s: %ld words of %zu tokens", what, nw, count);
+            continue;
+        }
+        int bad = 0;
+        long at = 0, end = 0;
+        for (long i = 0; i < nw && !bad; i++) {
+            /* the tokens before the first word write nothing; from it on
+             * every token is some word's */
+            bad = (i && w[i].first != (uint32_t)at) || !w[i].count || w[i].first + w[i].count > count;
+            at = (long)(w[i].first + w[i].count);
+            if (w[i].start < 0)
+                bad = bad || w[i].end != -1;
+            else {
+                bad = bad || w[i].start < end || w[i].end < w[i].start || w[i].end > frames;
+                end = w[i].end;
+            }
+        }
+        for (size_t i = 0; i < count && !bad; i++)
+            bad = toks[i].id != (int32_t)t[i] || toks[i].frame < 0 || toks[i].dur < 0
+               || toks[i].frame + toks[i].dur > frames;
+        if (bad || (nw && (size_t)at != count))
+            FAIL("%s: pass %d's words or tokens are out of their bounds", what, pass);
+    }
+    free(any);
+    o.language = NULL;
+    double sum = 0;
+    size_t flips = 0;
+    g_cases++;
+    if (n >= 1600 && got > 0 && pk_cohere_score(c, x, n, &o, ids, (size_t)got, &sum, &flips) != got + 1)
+        FAIL("%s: the scoring failed", what);
+}
+
+typedef struct { uint32_t ids[4096]; int32_t times[4096]; size_t n, chunks; } cohere_kept;
+
+static int cohere_keep(void *arg, const pk_cohere_chunk *c) {
+    cohere_kept *k = arg;
+    k->chunks++;
+    for (size_t i = 0; i < c->n_ids && k->n < 4096; i++) {
+        k->ids[k->n] = c->ids[i];
+        k->times[k->n++] = c->toks[i].frame * 4096 + c->toks[i].dur;
+    }
+    return 0;
+}
+
+static void cohere_engine_cases(const pk_model *m, int deep) {
+    pk_cohere *c = pk_cohere_new(m, deep ? 3 : 1);
+    g_cases++;
+    if (!c) {
+        FAIL("pk_cohere_new");
+        return;
+    }
+    g_cases++;
+    if (pk_asr_new(m, 1))
+        FAIL("a Cohere model made a pk_asr");
+    static const size_t lens[] = { 0, 1, 159, 160, 161, 400, 1279, 1280, 1281, 4000, 16000, 48000, 88000 };
+    const size_t nl = deep ? sizeof lens / sizeof lens[0] : 7;
+    float *x = audio(36 * 16000);
+    for (size_t i = 0; i < nl; i++) {
+        char what[64];
+        snprintf(what, sizeof what, "%zu samples", lens[i]);
+        cohere_run_checks(c, m, x, lens[i], what);
+    }
+    if (deep) {
+        cohere_run_checks(c, m, x, 35 * 16000, "35 s");
+        pk_cohere_opts o;
+        pk_cohere_defaults(&o);
+        const uint32_t *ids;
+        g_cases++;
+        if (pk_cohere_run(c, x, 35 * 16000 + 1, &o, &ids) != -1)
+            FAIL("a chunk over 35 s was run");
+        o.language = "xx";
+        g_cases++;
+        if (pk_cohere_run(c, x, 16000, &o, &ids) != -2 || pk_cohere_language(m, "xx") || !pk_cohere_language(m, "ja"))
+            FAIL("a language the model does not take");
+        /* a recording's chunks, on three threads and on one: the same
+         * tokens and times */
+        pk_cohere_defaults(&o);
+        o.max_chunk_s = 10;
+        const pk_audio X = pk_audio_floats(x, 36 * 16000);
+        cohere_kept *k3 = calloc(1, sizeof *k3), *k1 = calloc(1, sizeof *k1);
+        pk_cohere *c1 = pk_cohere_new(m, 1);
+        g_cases++;
+        if (pk_cohere_transcribe(c, &X, &o, cohere_keep, k3) || pk_cohere_transcribe(c1, &X, &o, cohere_keep, k1))
+            FAIL("pk_cohere_transcribe failed");
+        g_cases++;
+        if (k3->n != k1->n || k3->chunks != k1->chunks || k3->chunks < 2 || memcmp(k3->ids, k1->ids, k1->n * sizeof k1->ids[0])
+            || memcmp(k3->times, k1->times, k1->n * sizeof k1->times[0]))
+            FAIL("three threads and one differ: %zu tokens in %zu chunks against %zu in %zu", k3->n, k3->chunks,
+                 k1->n, k1->chunks);
+        o.max_chunk_s = 36;
+        g_cases++;
+        if (pk_cohere_transcribe(c, &X, &o, cohere_keep, k3) != -1)
+            FAIL("chunks of 36 s were taken");
+        pk_cohere_free(c1);
+        free(k3);
+        free(k1);
+    }
+    free(x);
+    pk_cohere_free(c);
+}
+
+/* A bit flipped in the word times' tables, which the tables' own flips
+ * (flip_cases) do not reach: the file is refused, or its words are still
+ * in their bounds. */
+static void cohere_table_flips(void) {
+    static const char *const names[] = { "align.piece", "align.merge", "align.char", "align.fold",
+                                         "align.class", "align.compose", "align.dil" };
+    size_t n;
+    unsigned char *f = fresh(&n);
+    float *x = audio(24000);
+    int loaded = 0;
+    for (int it = 0; it < 3000; it++) {
+        unsigned char *c = malloc(n);
+        memcpy(c, f, n);
+        for (int k = 0; k < 1 + it % 2; k++) {
+            const int t = find_tensor(&g_m, names[rnd() % (sizeof names / sizeof names[0])]);
+            c[dsc(c, t)->offset + rnd() % dsc(c, t)->bytes] ^= (unsigned char)(1u << (rnd() & 7));
+        }
+        char e[256] = "";
+        pk_model *m = pk_model_from_bytes(c, n, e, sizeof e);
+        g_cases++;
+        if (m) {
+            if (loaded++ % 8 == 0) {
+                pk_cohere *co = pk_cohere_new(m, 1);
+                cohere_run_checks(co, m, x, 24000, "a table's bit flipped");
+                pk_cohere_free(co);
+            }
+        } else if (!e[0]) {
+            FAIL("table flip %d: refused without a reason", it);
+        }
+        pk_model_free(m);
+        free(c);
+    }
+    free(x);
+    free(f);
+    printf("pkfcheck: %d of 3000 flips in the word times' tables loaded\n", loaded);
+}
+
 static void flip_cases(void) {
     size_t n;
     unsigned char *f = fresh(&n);
@@ -2152,7 +2520,9 @@ static void flip_cases(void) {
             loaded++;
             if (ran < 400 && it % 4 == 0) {
                 ran++;
-                if (g_embed)
+                if (g_cohere)
+                    cohere_engine_cases(m, 0);
+                else if (g_embed)
                     embed_engine_cases(m, 0);
                 else if (g_diar)
                     diar_engine_cases(m, 0);
@@ -2205,6 +2575,7 @@ int main(int argc, char **argv) {
     parse(g_file, &g_m);
     g_diar = !strcmp(g_m.arch, "sortformer");
     g_embed = !strcmp(g_m.arch, "redimnet2");
+    g_cohere = !strcmp(g_m.arch, "cohere-asr");
     if (g_m.nt + 2 > MAXT || g_m.np + 2 > MAXP) {
         printf("pkfcheck: %s is bigger than this test's tables\n", argv[1]);
         return 2;
@@ -2219,10 +2590,12 @@ int main(int argc, char **argv) {
     param_cases();
     descriptor_cases();
     if (!g_diar && !g_embed)
-        vocab_cases();
+        vocab_cases();                   /* a recognizer's, and a Cohere model's */
     meta_cases();
     corrupt = g_cases - at, at = g_cases;
-    if (g_embed) {
+    if (g_cohere) {
+        cohere_meaning_cases();
+    } else if (g_embed) {
         embed_meaning_cases();
     } else if (g_diar) {
         diar_meaning_cases();
@@ -2232,13 +2605,15 @@ int main(int argc, char **argv) {
     }
     meaning = g_cases - at, at = g_cases;
 #ifdef PK_QNN
-    if (!g_diar && !g_embed)
+    if (!g_diar && !g_embed && !g_cohere)
         graph_cases();
 #endif
     graph = g_cases - at, at = g_cases;
     pk_model *m = pk_model_from_bytes(g_file, g_n, err, sizeof err);
     if (m) {
-        if (g_embed)
+        if (g_cohere)
+            cohere_engine_cases(m, 1);
+        else if (g_embed)
             embed_engine_cases(m, 1);
         else if (g_diar)
             diar_engine_cases(m, 1);
@@ -2248,6 +2623,8 @@ int main(int argc, char **argv) {
     }
     engine = g_cases - at, at = g_cases;
     flip_cases();
+    if (g_cohere)
+        cohere_table_flips();
     if (argc > 2)
         write_wav(argv[2]);
     printf("pkfcheck: valid %d, truncated %d, corrupt %d, meaning %d, graph %d, engine %d, flipped %d\n",

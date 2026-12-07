@@ -88,11 +88,14 @@ def main(argv=None):
         default="",
         metavar="CLASSES",
         help="classes of matrices kept float32, or with 2: in two int8 planes: "
-        "sub,ff,att,atto,conv,bridge,self,cross,mlp,head,embed",
+        "sub,ff,att,atto,conv,bridge,self,cross,mlp,head,embed,align",
     )
     t = sub.add_parser("tiny", help="a tiny .pkf with random weights, for the C checks")
     t.add_argument(
         "--diarizer", action="store_true", help="a diarizer's, not a recognizer's"
+    )
+    t.add_argument(
+        "--cohere", action="store_true", help="a Cohere Transcribe 2 model's"
     )
     t.add_argument(
         "--embedder",
@@ -148,6 +151,8 @@ def main(argv=None):
         size = (
             tiny.write_diarizer
             if a.diarizer
+            else tiny.write_cohere
+            if a.cohere
             else tiny.write_embedder
             if a.embedder
             else tiny.write

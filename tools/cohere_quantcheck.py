@@ -86,7 +86,7 @@ def main():
         )
         got = {}
         for line in p.stdout.splitlines():
-            wav, ids, text, logp, flips, n, dt = line.split("\t")
+            wav, ids, text, logp, flips, n, dt = line.split("\t")[:7]
             got[wav] = dict(ids=[int(i) for i in ids.split()], text=text, logp=float(logp), flips=int(flips), n=int(n), dt=float(dt))
 
         def extra(rs):

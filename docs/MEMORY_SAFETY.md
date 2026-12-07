@@ -47,7 +47,8 @@ pointer into the file. It checks:
 - **the header**: at least 256 bytes and at most 16 GB, which bounds every sum
   below well inside 64 bits; the magic and the version; the declared size
   equal to the real one; the architecture, "parakeet-tdt", "sortformer"
-  (a diarizer's) or "redimnet2" (a speaker embedder's), and the model's name each NUL-terminated within its field
+  (a diarizer's), "redimnet2" (a speaker embedder's) or "cohere-asr" (a
+  Cohere Transcribe 2 model's), and the model's name each NUL-terminated within its field
   and NUL-padded after; the reserved bytes zero; 1 to 256 params and 1 to
   4096 tensors.
 - **the layout**: the tables sit end to end in one fixed order - the params at
@@ -61,14 +62,15 @@ pointer into the file. It checks:
   recognizer's, a count of 1 to 2^20 pieces; its offset table and type
   table inside the blob; the offsets starting at 0 and never going backward,
   the last one inside the blob with four bytes left for the punctuation's
-  length; each type 1 to 5 (normal, unknown, control, user-defined, unused:
-  no byte pieces); each piece and the punctuation well-formed UTF-8 - no
+  length; each type 1 to 5 (normal, unknown, control, user-defined, unused),
+  and in a "cohere-asr" file 6 too, a byte piece, whose text is "<0xNN>"
+  with two hex digits and nothing else; each piece and the punctuation well-formed UTF-8 - no
   overlong form, no surrogate, nothing past U+10FFFF - and free of NUL, since
   a transcript is a C string; the punctuation's length exactly what is left.
 - **the metadata**: whole strings, each terminated inside the table, in key and
   value pairs, no empty key, every string UTF-8.
 - **each tensor**: its name NUL-terminated within 48 bytes, NUL-padded, no name
-  twice; type f32 or q8; one or two dimensions, neither zero, a vector's second
+  twice; type f32 or q8, or in a "cohere-asr" file i32, a table; one or two dimensions, neither zero, a vector's second
   one; the offset 64-byte aligned, at or past the data's start and inside the
   file; the byte count equal to the element count times the element size, the
   product formed in 64 bits from two 32-bit dimensions; both reserved words
@@ -118,6 +120,26 @@ Byte-valid is not model-valid. The binder then:
   1/sqrt(var + eps) is not a finite number; and `pk_embed_run` refuses a
   clip past 600 s before it reads a sample, which bounds the workspace it
   grows to (about 19 MB a second for B4);
+- for a Cohere Transcribe 2 model, reads its own params - head widths
+  multiples of 16, key heads that divide the query heads, 16 to 4096 tokens
+  a chunk - and the prompt's tokens, each a control piece inside the
+  vocabulary; checks both rotations' frequencies against their theta as
+  the diarizer's are; and takes the word times' heads and tables all
+  together or not at all. Each table is an i32 tensor of a fixed width and
+  a bounded length, and every value in it is checked where it is bound,
+  because core/cohere_align.c follows them without looking: a piece's label
+  inside the labels or -1, a merge's three pieces inside the vocabulary and
+  its rank not negative, a character's piece inside the vocabulary or -1
+  and its fold inside the fold table and at most 32 long, every code point
+  at most U+10FFFF, a class 1 to 5 with or without the letter's bit, a
+  dilation 1 to 64, and each sorted table in its order, since it is
+  searched by halving. The start token must be the word mark, U+2581
+  alone, and its label the head's blank. What the run then allocates is
+  bounded by the chunk's 35 s and the tokens given: a text of n tokens
+  has at most a label for each of its bytes, and a transcript with more
+  labels than twice the chunk's frames is not aligned at all. A
+  transcript's text is UTF-8 whatever the tokens: a run of byte pieces
+  that is not well-formed is written as U+FFFD, and a NUL not at all;
 - in a build with ANE=1 or QNN=1, takes the param
   encoder_coreml, u32 1 and nothing else, as a slim file's (`pktito-tools
 slim`), whose encoder is a Core ML model's or the NPU's compiled graph:
@@ -276,7 +298,18 @@ tests/data/tiny-embed.pkf, a speaker embedder's: each of its params out of
 range or out of step with the tensors, tensors dropped and added, a negative
 variance, a vocabulary refused, weights whose arithmetic overflows run, and
 the embedder at every length up to 400 samples on one thread and three, the
-same bits each way.
+same bits each way; and on tests/data/tiny-cohere.pkf, a Cohere Transcribe 2
+model's: its params out of range or out of step, the word times' tensors
+dropped one at a time (refused) and all together with their params (loaded,
+and run without words), a table typed float and floats typed a table, every
+kind of value a table holds out of its range or its order, 3,000 bit flips
+inside the tables' data (which the 20,000 do not reach), and on every file
+that loads the engine at lengths round a frame's and a subsampling's edges:
+its tokens inside the vocabulary, its text UTF-8 at every cut, and the words
+and times of its own tokens and of tokens it never wrote - every kind of
+piece, ids past the vocabulary, more of them than a chunk holds - inside
+the chunk and in order; a recording's chunks on three threads and on one,
+the same tokens and times.
 tests/wavcheck.c runs every prefix of a valid WAV, each field of fmt wrong,
 the widest legal frame and maximum 32- and 64-bit declared lengths, every
 layout read from frames here and there against a front to back read, a seek

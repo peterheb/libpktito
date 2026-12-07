@@ -2,19 +2,27 @@
 
 An experiment, on the branch `cohere`: Cohere's Transcribe 2 Nano
 (CohereLabs/cohere-transcribe-2.0-nano, Apache-2.0, 14 languages) converted
-to a `.pkf` and run by `pktito-c`, text only. What is here is the model, a
-quantization chosen by measurement, and the numbers; what a merge still
-needs is at the end. The larger model has a section of its own.
+to a `.pkf` and run by `pktito-c`: its text, and its words' times. What is
+here is the model, a quantization chosen by measurement, and the numbers;
+what a merge still needs is at the end. The larger model has a section of
+its own.
 
     pktito-tools cohere cohere-transcribe-2.0-nano/ silero_vad.onnx nano.pkf
     pktito-c -m nano.pkf talk.wav                  the model tells the language
     pktito-c -m nano.pkf --language de talk.wav    or is told it
     pktito-c -m nano.pkf --clean talk.wav          fillers and repeats left out
+    pktito-c -m nano.pkf --srt talk.wav            subtitles (--vtt), from the words' times
+    pktito-c -m nano.pkf -v talk.wav               each word with its times, on stderr
     pktito-c bench -m nano.pkf talk.wav
 
 ## The model, beside Parakeet
 
-The features are NeMo's, core/mel.c's, with one thing more (below). The
+The features are NeMo's, core/mel.c's, with one thing more (the dither,
+below) and the filterbank and window transformers' extractor makes: the
+checkpoint carries its own in bfloat16, 0.3% of a filter's peak off, and
+features made with those differ from the reference's by up to 0.13 where a
+band is quiet beside a loud one (measured on one recording, 2026-12-07;
+with the extractor's they agree to 2e-5). The
 encoder is a FastConformer like Parakeet's with four parts changed
 (core/cohere_encoder.c): SiLU for ReLU in the subsampling, RMS norms for
 layer norms, a gated feed-forward of three matrices for two, and rotary
@@ -34,7 +42,7 @@ and values at the file's 512 tokens, 14.4 MB of cross-attention at 35 s);
 a chunk is 35 s at most; and a token has no time of its own: the
 checkpoint's word times come from two more heads on the encoder
 (`aux_ctc.*`, a CTC head at layer 8 and a boundary head at layer 18) and an
-alignment pass, which this branch leaves out of the file.
+alignment pass ("Word times", below).
 
 ## What the reference is
 
@@ -58,7 +66,8 @@ marks in 499 recordings.
 
 ## The quantization: int8 everywhere
 
-Measured 2026-12-07 on a Ryzen 9950X (avx512-vnni), against the float32
+The table is from before the filterbank was the extractor's (above); the
+int8 file measured again with it is under the table. Measured 2026-12-07 on a Ryzen 9950X (avx512-vnni), against the float32
 reference with its dither, 499 recordings and 20309 tokens:
 
 | file | size | transcripts changed | WER | WER against float32 | log p a token | flips |
@@ -76,9 +85,17 @@ Int8 is Parakeet's: a scale a row for the weights, activations in blocks of
 capital or a digit group in the ones read, moves WER by 0.03 of a point,
 and leaves the model as sure of the reference's tokens as float32 is. A
 second int8 plane on the decoder buys nothing that 499 recordings can see. The file is every
-matrix int8, 447.6 MB.
+matrix int8.
 
-By set, the int8 file, and Parakeet v3's int8 file on the same recordings
+With the extractor's filterbank and window, the same day: every matrix
+float32 writes the reference's tokens (no dither) on all 499, and the
+model gives them the log probability the table's row does, with no flip;
+every matrix int8, against the reference with its dither, changes 14
+transcripts as before, with WER 2.81% (0.07% against float32), log p a
+token -0.0209 and 14 flips. With the word times' heads and tables the
+int8 file is 467.6 MB.
+
+By set, that int8 file, and Parakeet v3's int8 file on the same recordings
 (tests/wercheck.py; 60 of Italian where Cohere has 59). The sets are 1100
 to 4200 words, so a set's difference is a handful of words:
 
@@ -86,10 +103,55 @@ to 4200 words, so a set's difference is a handful of words:
 |---|---|---|
 | ls200 | 1.66% | 1.89% |
 | fleurs de | 3.97% | 5.14% |
-| fleurs es | 2.31% | 2.53% |
-| fleurs fr | 4.01% | 5.06% |
+| fleurs es | 2.24% | 2.53% |
+| fleurs fr | 3.87% | 5.06% |
 | fleurs it | 2.84% | 3.47% |
-| fleurs pl | 5.31% | 4.87% |
+| fleurs pl | 5.14% | 4.87% |
+
+## Word times
+
+transformers times a transcript after it is written
+(CohereAsrV2Processor.align_word_timestamps), and core/cohere_align.c is
+that for a chunk: each word's text to the labels of a CTC head on the
+encoder's ninth block; the likeliest laying of those labels over the 80 ms
+frames (torchaudio's forced_align); a small convolutional head over the
+features and the nineteenth block's output that scores every 10 ms frame as
+a word's start and as a word's end; and a dynamic program that moves each
+word's start and end to the best frames within 0.48 s of the alignment's,
+in order, no word shorter than 60 ms. The file carries the two heads (the
+CTC head's matrix int8, 11.5 MB; the boundary head float32, 7.7 MB) and
+the alignment tokenizer.
+
+That tokenizer is the transcript's own with fewer pieces and fewer merges,
+over text that is NFKC, case-folded and stripped of punctuation. The file
+has it as tables of integers (core/pkf.h): each piece's label, the merges
+by the pieces they join, every character Unicode folds to something else
+with what it folds to, and every character's class as ranges; made from
+Python's unicodedata when the file is converted, so that the engine has no
+Unicode tables of its own. The words are the transcript's tokens grouped
+at their word marks, and in Japanese and Chinese each token.
+
+Against transformers (tools/cohere_golden.py --times, no dither), with the
+reference's tokens given to both, 2026-12-07 on the 9950X:
+
+- the text side alone, 522 texts: the 499 transcripts and 23 sentences
+  written to reach what they do not (all 14 languages, digits and decimal
+  points, ligatures, characters the vocabulary can only write as bytes).
+  The words and labels are transformers' on all 522, 10911 words;
+- every matrix float32, 499 recordings, 10678 timed words: 10667 start and
+  end on the reference's frames; 11 are off, 10 by one frame of 10 ms and
+  one by 5;
+- every matrix int8, the file: 10441 the same; 210 off by one frame, 24 by
+  2 to 9, and 3 by more (0.11, 0.31 and 1.25 s: the last a recording's last
+  word, ending where the speech does and not where the recording does).
+
+ref and avx512-vnni write the same bytes for tests/data/test.wav's
+subtitles, on 16 threads and on one (tests/data/test.cohere-nano.vtt,
+which `make check-c` holds a build to): the alignment's exponentials and
+logarithms are core/vmath.h's.
+
+Not measured: the times against a hand-made alignment (how good the
+reference's own times are), and Japanese and Chinese on recordings.
 
 ## Speed
 
@@ -146,14 +208,13 @@ following is measured:
 
 ## What a merge still needs
 
-- docs/MEMORY_SAFETY.md's part: a tiny "cohere-asr" file and its cases in
-  tests/pkfcheck, and the fuzz corpus. The loader's checks are written
-  (core/model.c, bind_cohere) and `make check-sanitize` passes, but no
-  malformed Cohere file has been thrown at them.
-- Word times: the `aux_ctc.*` heads in the file, and the alignment, before
-  --json, --srt, --vtt, captions, or speakers can take this model.
+- --json, --speakers and --stream for this model: the words and times are
+  here (pk_cohere_align; pk_cohere_chunk carries them), and the CLI's
+  --srt and --vtt use them, but its JSON document and the diarizer's pass
+  are written round pk_asr's chunks.
 - The recording's cut: this uses pk_chunks at 30 s, as Parakeet does; the
   checkpoint's processor cuts at the quietest tenth of a second in the last
   5 s of each 35 s. Not compared on long recordings.
-- tests: `make check-c` and `make check` know nothing of this model; a
-  golden transcript for a Cohere file belongs in them.
+- `make check`: the Python half has no Cohere reference of its own; the
+  comparisons with transformers above are run by hand
+  (tools/cohere_golden.py, tools/cohere_quantcheck.py).
