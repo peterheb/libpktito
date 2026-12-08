@@ -22,6 +22,8 @@ the committed file is reproducible. Float values sit on a grid of 1/64,
 which keeps git's copy of the file small.
 """
 
+import hashlib
+
 import numpy as np
 
 from . import canon, convert, pkf, spm
@@ -656,8 +658,12 @@ def write_cohere(path):
         "family": "tiny",
         "params": "%.0fK" % (sum(int(np.prod(d)) for _, _, d, _ in ts) / 1e3),
         "source": "pktito-tools tiny --cohere, seed %d" % SEED,
+        # there is no checkpoint: what a real file's digest of one stands for
+        "source_sha256": hashlib.sha256(b"pktito-tools tiny --cohere, seed %d" % SEED).hexdigest(),
         "license": "MIT",
         "notice": "Synthetic weights for pktito's checks: seeded random, not a speech recognizer.",
         "languages": "en,ja",
+        "pktito_min": "0.9.9",
     }
-    return pkf.write(path, cohere.ARCH, "pktito-tiny-cohere", params, ts, pkf.vocab_blob(pcs, types, ""), meta)
+    vocab = pkf.vocab_blob(cohere.file_pieces(pcs, types), types, "")
+    return pkf.write(path, cohere.ARCH, "pktito-tiny-cohere", params, ts, vocab, meta)

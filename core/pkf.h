@@ -9,7 +9,10 @@
  *   [pk_param * n_params]            40 bytes each: the architecture's numbers
  *   [pk_tensor * n_tensors]          96 bytes each
  *   [vocabulary]                     the pieces, see below
- *   [metadata]                       key\0value\0 pairs, UTF-8; may be empty
+ *   [metadata]                       key\0value\0 pairs, UTF-8; may be empty.
+ *                                    `pktito_min`, where a file has it, is
+ *                                    the first release that reads it,
+ *                                    "a.b.c": an older one refuses the file
  *   ... zero pad to 64 ...
  *   [tensor data]                    each tensor 64-byte aligned
  *
@@ -191,8 +194,12 @@
  * cross-attention and writes the transcript a token at a time. The same
  * header, types and tables. Its vocabulary is the tokenizer's pieces by
  * id, with no punctuation: a prompt's token is a control piece, and a byte
- * of a character no piece spells is PK_PIECE_BYTE, its text "<0xNN>". Its
- * params:
+ * of a character no piece spells (the tokenizer's "<0xNN>") is
+ * PK_PIECE_BYTE, its text that one byte, which alone may be no UTF-8. Its
+ * metadata says its `languages` (the codes a caller may tell it, with
+ * commas), its `license`, its `source_sha256` (the checkpoint's, 64 hex
+ * digits) and `pktito_min`, and a file without one of them is refused.
+ * Its params:
  *
  *   sample_rate n_fft win_length hop_length n_mels         the features,
  *   preemph log_guard norm_eps                              Parakeet's
@@ -289,7 +296,7 @@ enum { PK_F32 = 0, PK_Q8 = 1, PK_I32 = 2, PK_NTYPES };
 enum { PK_PARAM_U32 = 0, PK_PARAM_I32 = 1, PK_PARAM_F32 = 2 };
 enum { PK_PIECE_NORMAL = 1, PK_PIECE_UNKNOWN = 2, PK_PIECE_CONTROL = 3,
        PK_PIECE_USER = 4, PK_PIECE_UNUSED = 5,
-       PK_PIECE_BYTE = 6 };       /* "<0xNN>", one byte of UTF-8: a "cohere-asr" file's alone */
+       PK_PIECE_BYTE = 6 };       /* one byte, a part of a character: a "cohere-asr" file's alone */
 
 typedef struct {
     uint32_t magic, version;

@@ -99,7 +99,61 @@ static uint32_t rd32(const unsigned char *p) {
 
 /* ------------------------------------------------------------ validate --- */
 
-/* bytes: the file may have byte pieces (PK_PIECE_BYTE), each "<0xNN>" */
+/* "1.2.3" as 1002003, each part 999 at most; -1 for anything else */
+static long version_of(const char *s) {
+    long v = 0;
+    for (int part = 0; part < 3; part++) {
+        if (*s < '0' || *s > '9')
+            return -1;
+        long n = 0;
+        for (int d = 0; *s >= '0' && *s <= '9'; s++, d++)
+            if (d == 3)
+                return -1;
+            else
+                n = 10 * n + (*s - '0');
+        if (*s != (part < 2 ? '.' : 0))
+            return -1;
+        s += part < 2;
+        v = 1000 * v + n;
+    }
+    return v;
+}
+
+/* What the metadata says that the engine acts on. `pktito_min` is the
+ * first release that reads the file as its converter meant: an older one
+ * says so and stops, where it would otherwise bind a file whose numbers
+ * mean something it does not know. And a file of an architecture made
+ * since the rule (whole: 1) says what a catalog and a transcript's record
+ * name it by: its languages, its licence, its source's SHA-256 and
+ * `pktito_min` itself (docs/API-1.0.md, "The model file"). Parakeet's,
+ * the diarizer's and the embedders' files were published before it, and
+ * are read as they are. */
+static int validate_meta(const char *meta, size_t size, int whole, char *err, size_t errlen) {
+    static const char *NEED[] = { "languages", "license", "source_sha256", "pktito_min" };
+    int have[4] = { 0 };
+    for (size_t at = 0; at < size;) {
+        const char *k = meta + at, *v = k + strlen(k) + 1;
+        at += strlen(k) + strlen(v) + 2;
+        for (int i = 0; i < 4; i++)
+            have[i] |= !strcmp(k, NEED[i]) && *v;
+        if (!strcmp(k, "pktito_min")) {
+            const long min = version_of(v);
+            if (min < 0)
+                return fail(err, errlen, "pktito_min is not a version, a.b.c: %.20s", v);
+            if (min > version_of(PKTITO_VERSION))
+                return fail(err, errlen, "the file needs pktito %s or later: this is %s", v, PKTITO_VERSION);
+        }
+        if (!strcmp(k, "source_sha256") && whole
+            && (strlen(v) != 64 || strspn(v, "0123456789abcdef") != 64))
+            return fail(err, errlen, "source_sha256 is not 64 hex digits");
+    }
+    for (int i = 0; whole && i < 4; i++)
+        if (!have[i])
+            return fail(err, errlen, "the file does not say its %s", NEED[i]);
+    return 0;
+}
+
+/* bytes: the file may have byte pieces (PK_PIECE_BYTE), each one byte, any byte */
 static int validate_vocab(const unsigned char *v, uint64_t size, int bytes, char *err, size_t errlen) {
     if (size < 4)
         return fail(err, errlen, "the vocabulary is shorter than its count");
@@ -123,10 +177,11 @@ static int validate_vocab(const unsigned char *v, uint64_t size, int bytes, char
         if (types[i] < PK_PIECE_NORMAL || types[i] > (bytes ? PK_PIECE_BYTE : PK_PIECE_UNUSED))
             return fail(err, errlen, "piece %u has type %u", (unsigned)i, types[i]);
         uint32_t a = rd32(v + 4 + 4 * (uint64_t)i), b = rd32(v + 4 + 4 * ((uint64_t)i + 1));
-        if (types[i] == PK_PIECE_BYTE
-            && (b - a != 6 || memcmp(t0 + a, "<0x", 3) || t0[a + 5] != '>' || !isxdigit(t0[a + 3])
-                || !isxdigit(t0[a + 4])))
-            return fail(err, errlen, "byte piece %u is not <0xNN>", (unsigned)i);
+        if (types[i] == PK_PIECE_BYTE) {
+            if (b - a != 1)
+                return fail(err, errlen, "byte piece %u is %u bytes", (unsigned)i, (unsigned)(b - a));
+            continue;                       /* part of a character, or none: any byte */
+        }
         if (!utf8_ok(t0 + a, b - a) || memchr(t0 + a, 0, b - a))
             return fail(err, errlen, "piece %u is not UTF-8 text", (unsigned)i);
     }
@@ -229,6 +284,8 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
     }
     if (strings % 2)
         return fail(err, errlen, "a metadata key with no value");
+    if (validate_meta((const char *)p + h.meta_off, (size_t)h.meta_size, !strcmp(h.arch, "cohere-asr"), err, errlen))
+        return -1;
 
     pk_tensor *d = malloc((size_t)h.n_tensors * sizeof *d);
     uint32_t *order = malloc((size_t)h.n_tensors * sizeof *order);
@@ -1237,16 +1294,12 @@ static int bind_co_align(pk_file *f, pk_model *m, pk_coherew *w) {
     if (!a->n_compose)
         return fail(f->err, f->errlen, "align.compose has no end");
     a->n_compose--;
-    /* the pieces that are a byte, by the byte (validate_vocab saw "<0xNN>") */
+    /* the pieces that are a byte, by the byte (validate_vocab saw each is one) */
     for (int b = 0; b < 256; b++)
         a->byte_piece[b] = -1;
     for (uint32_t i = 0; i < V; i++)
-        if (m->piece_type[i] == PK_PIECE_BYTE) {
-            const char *s = m->piece_text + m->piece_off[i];
-            const int hi = s[3] <= '9' ? s[3] - '0' : (s[3] | 32) - 'a' + 10;
-            const int lo = s[4] <= '9' ? s[4] - '0' : (s[4] | 32) - 'a' + 10;
-            a->byte_piece[hi * 16 + lo] = (int32_t)i;
-        }
+        if (m->piece_type[i] == PK_PIECE_BYTE)
+            a->byte_piece[(unsigned char)m->piece_text[m->piece_off[i]]] = (int32_t)i;
     /* the alignment tokenizer's word mark is the piece the decoder starts
      * from, U+2581 alone, and its label the head's blank */
     const uint32_t mark = w->tok_start;

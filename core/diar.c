@@ -1112,11 +1112,12 @@ void pk_diar_reset(pk_diar *d) {
     d->has_p = 0;
 }
 
-/* What a diarizer carries from one chunk to the next: where the next chunk
- * starts, and the speaker cache and the FIFO as the chunks before left
- * them. The samples are not in it: pk_diar_load says which one it reads
- * from next. */
+/* What a diarizer carries from one chunk to the next: the model it is of,
+ * where the next chunk starts, and the speaker cache and the FIFO as the
+ * chunks before left them. The samples are not in it: pk_diar_load says
+ * which one it reads from next. */
 typedef struct {
+    char     id[64];            /* the model's (pk_model_caps' id), no NUL: another's state is refused by it */
     int64_t  stt;
     uint32_t nc, nf;
     int32_t  has_p;
@@ -1128,7 +1129,8 @@ size_t pk_diar_state_size(const pk_diar *d) {
 }
 
 size_t pk_diar_save(const pk_diar *d, void *state) {
-    const diar_state h = { d->stt, d->nc, d->nf, d->has_p };
+    diar_state h = { .stt = d->stt, .nc = d->nc, .nf = d->nf, .has_p = d->has_p };
+    memcpy(h.id, d->m->id, sizeof h.id);
     const size_t nc = (size_t)d->nc * d->D * sizeof(float), nf = (size_t)d->nf * d->D * sizeof(float);
     const size_t np = d->has_p ? (size_t)d->nc * d->S * sizeof(float) : 0;
     char *o = state;
@@ -1143,9 +1145,10 @@ int64_t pk_diar_load(pk_diar *d, const void *state) {
     diar_state h;
     const char *o = state;
     memcpy(&h, o, sizeof h);
-    /* a state from another model's diarizer, or none: more cache or FIFO
-     * than this one has room for would be written past it */
-    if (h.nc > d->cmax || h.nf > (uint32_t)(d->w->fifo_len + d->w->chunk_len) || h.stt < 0
+    /* a state from another model's diarizer, or none: its id says so, and
+     * more cache or FIFO than this one has room for would be written past
+     * it */
+    if (memcmp(h.id, d->m->id, sizeof h.id) || h.nc > d->cmax || h.nf > (uint32_t)(d->w->fifo_len + d->w->chunk_len) || h.stt < 0
         || (h.has_p != 0 && h.has_p != 1))
         return -1;
     const size_t nc = (size_t)h.nc * d->D * sizeof(float), nf = (size_t)h.nf * d->D * sizeof(float);

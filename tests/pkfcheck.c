@@ -286,7 +286,7 @@ static void valid_cases(const char *path) {
     free(f);
     model e = g_m;
     e.meta_n = 0;
-    expect_model("no metadata at all", &e, 1);
+    expect_model("no metadata at all", &e, !g_cohere);  /* a Cohere file says what it is (meta_cases) */
 }
 
 static void truncated_cases(void) {
@@ -666,9 +666,8 @@ static void vocab_cases(void) {
         CORRUPT("punctuation not UTF-8", v_np(c)[4 + rd32(v_np(c)) - 1] = 0xFF);
         CORRUPT("a NUL in the punctuation", v_np(c)[4] = 0);
     } else {
-        const uint32_t byte = piece_with(c0b, "<0x41>");
-        CORRUPT("a byte piece that names no byte", v_text(c, byte)[3] = 'G');
-        CORRUPT("a byte piece without its bracket", v_text(c, byte)[5] = 'x');
+        /* a byte piece is one byte, and any byte: a piece of three is none */
+        CORRUPT("a byte piece of three bytes", *v_type(c, euro) = PK_PIECE_BYTE);
     }
     {
         /* one piece fewer, the vocab param left at the old count */
@@ -718,7 +717,52 @@ static void meta_cases(void) {
         static const char empty_value[] = "family\0\0";
         e.meta = (const unsigned char *)empty_value;
         e.meta_n = sizeof empty_value - 1;
-        expect_model("metadata with an empty value", &e, 1);
+        expect_model("metadata with an empty value", &e, !g_cohere);
+    }
+    /* pktito_min: a file made for a later release is refused by its
+     * number, and one whose number is no version; the first of two wins
+     * nothing, each is read */
+    static const char *MIN[] = { "999.0.0", "0.10", "1.2.3.4", "1.2.x", "", "1000.0.0", "0.9.9 ", "v1.0.0" };
+    for (size_t i = 0; i <= sizeof MIN / sizeof *MIN; i++) {
+        const char *v = i < sizeof MIN / sizeof *MIN ? MIN[i] : "0.0.1";
+        unsigned char *meta = malloc(g_m.meta_n + 64);
+        memcpy(meta, g_m.meta, g_m.meta_n);
+        const size_t n = g_m.meta_n + (size_t)sprintf((char *)meta + g_m.meta_n, "pktito_min%c%s", 0, v) + 1;
+        model e = g_m;
+        e.meta = meta;
+        e.meta_n = n;
+        char what[64];
+        snprintf(what, sizeof what, "pktito_min \"%s\"", v);
+        if (i < sizeof MIN / sizeof *MIN)
+            expect_invalid(what, &e);
+        else
+            expect_model(what, &e, 1);
+        free(meta);
+    }
+    /* a Cohere file without one of what it must say, or with a digest
+     * that is none */
+    static const char *NEED[] = { "languages", "license", "source_sha256", "pktito_min" };
+    for (size_t i = 0; g_cohere && i < 5; i++) {
+        unsigned char *meta = malloc(g_m.meta_n + 1);
+        size_t n = 0;
+        for (size_t at = 0; at < g_m.meta_n;) {
+            const char *k = (const char *)g_m.meta + at, *v = k + strlen(k) + 1;
+            const size_t len = strlen(k) + strlen(v) + 2;
+            if (i == 4 || strcmp(k, NEED[i])) {
+                memcpy(meta + n, k, len);
+                if (i == 4 && !strcmp(k, "source_sha256"))
+                    meta[n + strlen(k) + 1] = 'G';
+                n += len;
+            }
+            at += len;
+        }
+        model e = g_m;
+        e.meta = meta;
+        e.meta_n = n;
+        char what[64];
+        snprintf(what, sizeof what, i < 4 ? "a Cohere file with no %s" : "a source_sha256 that is not hex", i < 4 ? NEED[i] : "");
+        expect_invalid(what, &e);
+        free(meta);
     }
 }
 
@@ -1661,14 +1705,21 @@ static void diar_engine_cases(const pk_model *m, int deep) {
             /* a state with more cache, or more FIFO, than the diarizer has
              * room for (another model's) is refused, not written past it:
              * its counts follow the int64 of where the next chunk starts */
+            enum { COUNTS = 64 + 8 };       /* past the model's id and the int64 */
             for (int field = 0; field < 2; field++) {
-                const uint32_t big = 0xffffffffu, keep = ((const uint32_t *)((const char *)st + 8))[field];
-                memcpy((char *)st + 8 + 4 * field, &big, 4);
+                const uint32_t big = 0xffffffffu, keep = ((const uint32_t *)((const char *)st + COUNTS))[field];
+                memcpy((char *)st + COUNTS + 4 * field, &big, 4);
                 g_cases++;
                 if (pk_diar_load(d3, st) != -1)
                     FAIL("pk_diar_load: a state with more %s than there is room for", field ? "FIFO" : "cache");
-                memcpy((char *)st + 8 + 4 * field, &keep, 4);
+                memcpy((char *)st + COUNTS + 4 * field, &keep, 4);
             }
+            /* and a state of another model's, by the id it begins with */
+            ((char *)st)[17] ^= 1;
+            g_cases++;
+            if (pk_diar_load(d3, st) != -1)
+                FAIL("pk_diar_load: another model's state");
+            ((char *)st)[17] ^= 1;
             for (int other = 0; other < 2; other++) {
                 /* the same to the end of the last chunk's context, then the recording backwards */
                 const size_t same = (size_t)k.next * R + ctx + m->n_fft;

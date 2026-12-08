@@ -222,6 +222,12 @@ int pk_punct_piece(const char *s, size_t len) {
         return 0;
     int opens = 1;
     while (s < e) {
+        /* a byte piece's one byte, a part of a character, is no mark,
+         * though read alone 0xBB is "»" */
+        const unsigned char b = (unsigned char)*s;
+        const int more = b < 0x80 ? 0 : b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : b >= 0xC0 ? 1 : -1;
+        if (more < 0 || more >= e - s)
+            return 0;
         const uint32_t c = utf8(&s, e);
         if (!punct(c))
             return 0;

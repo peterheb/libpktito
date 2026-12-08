@@ -1486,6 +1486,22 @@ static void json_captions(sbuf *b, capwords *c, const char *lang, int64_t media_
     cap_free(c, cue, named);
 }
 
+/* Whether s[0, n) is whole characters of UTF-8, as a piece of text is and
+ * a byte piece of a character's later bytes is not */
+static int utf8_whole(const char *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = (unsigned char)s[i];
+        const size_t k = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (!k || k > n - i)
+            return 0;
+        for (size_t j = 1; j < k; j++)
+            if (((unsigned char)s[i + j] & 0xC0) != 0x80)
+                return 0;
+        i += k;
+    }
+    return 1;
+}
+
 /* A word waiting for its sentence: its text (where in chunk_out.wtext),
  * its times in ms of the recording as pk_twords gives them, which
  * pk_sentences reads; where --json and the subtitles end it (word_ends);
@@ -2045,7 +2061,12 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
             const char *piece = pk_piece(p->m, tk->id, &pl);
             char buf[256];
             snprintf(buf, sizeof buf, "%.*s", (int)(pl < 255 ? pl : 255), piece);
-            sb_printf(&b, "%s{\"id\": %d, \"piece\": ", t ? ", " : "", tk->id);
+            /* a piece that is no text alone, a byte of a character, in hex */
+            const int text = utf8_whole(piece, pl);
+            if (!text)
+                for (size_t k = 0; k < pl && k < 127; k++)
+                    snprintf(buf + 2 * k, 3, "%02x", (unsigned char)piece[k]);
+            sb_printf(&b, "%s{\"id\": %d, \"%s\": ", t ? ", " : "", tk->id, text ? "piece" : "bytes");
             sb_str(&b, buf);
             sb_printf(&b, ", \"start\": ");
             sb_time(&b, (double)ms_of(ck->start + tk->start, p->rate) / 1000);

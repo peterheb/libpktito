@@ -496,7 +496,8 @@ void      pk_steps_free(pk_steps *s);
 
 /* One piece of the vocabulary and its length, with SentencePiece's U+2581
  * still standing for a space: for printing a token on its own. A piece
- * may be less than a character: a byte of one (a Cohere model's "<0xE3>"). */
+ * may be less than a character, and no UTF-8 alone: one byte of one (a
+ * Cohere model's 0xE3, the first of a kana's three). */
 const char *pk_piece(const pk_model *m, int32_t id, size_t *len);
 
 /* The backend the library runs, picked from those it was built with for
@@ -843,8 +844,8 @@ void pk_diar_reset(pk_diar *d);
  * for Nemotron 3 Diarization once its cache is full), and returns the bytes
  * written. pk_diar_load takes a diarizer of the same model back to it, and
  * returns the sample the next pk_diar_feed must start from (-1, the
- * diarizer unchanged, for a state with more cache or FIFO than it has room
- * for: another model's), which is before
+ * diarizer unchanged, for another model's state: a state begins with its
+ * model's id, pk_model_caps'), which is before
  * the saved state's last chunk ended (the next chunk's first frame reaches
  * back 16 ms, and further in a model whose chunks have context before
  * them). Fed the same samples from there, it hands over the same rows as

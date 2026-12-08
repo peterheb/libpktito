@@ -285,21 +285,20 @@ static size_t word_labels(const pk_model *m, const unsigned char *s, size_t n, i
 /* ---------------------------------------------------------------- words --- */
 
 /* A piece's bytes as the transcript writes them, without its word mark:
- * how many, into out (4 at least for a byte piece's one); *mark whether it
- * had the mark. 0 for a piece that writes nothing. */
-static size_t piece_bytes(const pk_model *m, uint32_t id, const unsigned char **out, unsigned char *one, int *mark) {
-    *mark = 0;
+ * how many, at *out; *mark whether it had the mark, *byte whether it is a
+ * byte piece's one, a part of a character. 0 for a piece that writes
+ * nothing. */
+static size_t piece_bytes(const pk_model *m, uint32_t id, const unsigned char **out, int *byte, int *mark) {
+    *mark = *byte = 0;
     if (id >= m->n_pieces)
         return 0;
     const int type = m->piece_type[id];
     const unsigned char *s = (const unsigned char *)m->piece_text + m->piece_off[id];
     size_t n = m->piece_off[id + 1] - m->piece_off[id];
     if (type == PK_PIECE_BYTE) {
-        const int hi = s[3] <= '9' ? s[3] - '0' : (s[3] | 32) - 'a' + 10;
-        const int lo = s[4] <= '9' ? s[4] - '0' : (s[4] | 32) - 'a' + 10;
-        *one = (unsigned char)(hi * 16 + lo);
-        *out = one;
-        return 1;
+        *byte = 1;
+        *out = s;
+        return n;
     }
     if (type != PK_PIECE_NORMAL && type != PK_PIECE_USER)
         return 0;
@@ -323,10 +322,9 @@ static int no_spaces(const pk_model *m, const char *language, const void *ids, s
     size_t letters = 0, cjk = 0;
     for (size_t i = 0; i < n; i++) {
         const unsigned char *s;
-        unsigned char one;
-        int mark;
+        int byte, mark;
         const uint32_t id = *(const uint32_t *)(const void *)((const char *)ids + i * stride);
-        const size_t len = piece_bytes(m, id, &s, &one, &mark);
+        const size_t len = piece_bytes(m, id, &s, &byte, &mark);
         for (size_t j = 0; j < len;) {
             int bad;
             const int32_t cp = utf8_next(s, len, &j, &bad);
@@ -361,13 +359,11 @@ size_t co_tok_words(const pk_model *m, const pk_ftok *t, size_t n, pk_fword *out
     unsigned char last = 0;                 /* and this its last one */
     for (size_t i = 0; i < n; i++) {
         const unsigned char *s;
-        unsigned char one;
-        int mark;
-        const size_t pn = piece_bytes(m, (uint32_t)t[i].id, &s, &one, &mark);
-        const int is_byte = pn && s == &one;
+        int is_byte, mark;
+        const size_t pn = piece_bytes(m, (uint32_t)t[i].id, &s, &is_byte, &mark);
         const int punct = pn && !is_byte ? pk_punct_piece((const char *)s, pn) : 0;
 #define ALNUM(c) (((c) >= '0' && (c) <= '9') || (((c) | 32) >= 'a' && ((c) | 32) <= 'z'))
-        const int joins = pn && !mark && (is_byte ? (one & 0xC0) == 0x80
+        const int joins = pn && !mark && (is_byte ? (s[0] & 0xC0) == 0x80
                                                   : punct == 1 || opens || (ALNUM(last) && ALNUM(s[0])));
 #undef ALNUM
         /* a word with nothing written yet, a mark alone or tokens that
@@ -412,10 +408,8 @@ int co_words(pk_cohere *c, const char *language, const uint32_t *ids, size_t n) 
     int open = 0;
     for (size_t i = 0; i <= n; i++) {
         const unsigned char *s = NULL;
-        unsigned char one;
-        int mark = 0;
-        const size_t pn = i < n ? piece_bytes(m, ids[i], &s, &one, &mark) : 0;
-        const int is_byte = i < n && ids[i] < m->n_pieces && m->piece_type[ids[i]] == PK_PIECE_BYTE;
+        int is_byte = 0, mark = 0;
+        const size_t pn = i < n ? piece_bytes(m, ids[i], &s, &is_byte, &mark) : 0;
         const int writes = i < n && (pn || mark);
         const int starts = writes && (mark || !open || each);
         if (open && (i == n || starts)) {
@@ -777,10 +771,9 @@ static int place(pk_cohere *c, size_t npos) {
 /* Whether a piece has a letter or a digit in it: something said */
 static int spoken(const pk_model *m, uint32_t id) {
     const unsigned char *s;
-    unsigned char one;
-    int mark;
-    const size_t len = piece_bytes(m, id, &s, &one, &mark);
-    if (id < m->n_pieces && m->piece_type[id] == PK_PIECE_BYTE)
+    int byte, mark;
+    const size_t len = piece_bytes(m, id, &s, &byte, &mark);
+    if (byte)
         return 1;                           /* a part of a character the vocabulary lacks */
     for (size_t j = 0; j < len;) {
         int bad;

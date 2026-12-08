@@ -132,6 +132,12 @@ def pieces(tok):
     return out, types
 
 
+def file_pieces(pcs, types):
+    """The pieces as the file holds them: a byte piece "<0xNN>" is its one
+    byte, which may be part of a character and is no text alone."""
+    return [bytes([int(p[3:5], 16)]) if t == 6 else p for p, t in zip(pcs, types)]
+
+
 def slaney_filters(n_mels, n_fft, rate):
     """transformers' mel_filter_bank(norm="slaney", mel_scale="slaney") from
     0 to rate / 2, [n_mels][n_fft / 2 + 1], as CohereAsrFeatureExtractor
@@ -550,8 +556,10 @@ def convert(src, vad_src, dst, f32=(), log=print):
     sha = git_sha()
     meta["converter"] = "pktito-tools %s%s" % (__version__, " " + sha if sha else "")
     meta["converted"] = datetime.date.today().isoformat()
+    # the first release that reads the file as it is written here: this one
+    meta["pktito_min"] = __version__
 
-    vocab = pkf.vocab_blob(pcs, types, "")
+    vocab = pkf.vocab_blob(file_pieces(pcs, types), types, "")
     size = pkf.write(dst, ARCH, name, params, tensors, vocab, meta)
     log("  wrote %s: %d tensors, %.1f MB, in %.0f s" % (dst, len(tensors), size / 1e6, time.time() - t0))
     return dst

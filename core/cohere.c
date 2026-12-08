@@ -444,7 +444,6 @@ static void put_bytes(writer *w, const unsigned char *b, size_t n) {
             put(w, (const char *)b + i, 1);
 }
 
-static int hex(char c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
 
 /* The checkpoint's tokenizer's decoder (tokenizer.json: Replace, ByteFallback,
  * Fuse, Strip), with skip_special_tokens, and the processor's strip() after
@@ -473,7 +472,7 @@ size_t co_text(const pk_model *m, const void *ids, size_t stride, size_t n, char
                 memmove(run, run + j, nrun - j);
                 nrun -= j;
             }
-            run[nrun++] = (unsigned char)(hex(s[3]) * 16 + hex(s[4]));
+            run[nrun++] = (unsigned char)s[0];
             continue;
         }
         if (nrun)

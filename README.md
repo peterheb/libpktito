@@ -1503,7 +1503,8 @@ language early is not always the one the document names.
 a recording"): where each starts and ends, the silence to the next, its
 words as the index of its first in the file and how many, `retried` where
 some of it was heard again, and its tokens, each the model's id, its piece
-and its frames as times.
+and its frames as times (`"bytes"`, in hex, for `"piece"` where a Cohere
+model wrote a character as its bytes, each a token and no text alone).
 
 The sentences, cues and chunks are what `pktito/1` had, byte for byte:
 pktito-cli's `-f json` of the same recording has the same `segments` and

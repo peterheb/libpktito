@@ -251,6 +251,53 @@ marks. Measured on nano's transcripts of FLEURS's 60 recordings a language
 Not looked at: Arabic's line as a right-to-left one (the cues' text is in
 reading order, which a player lays out), and the 2B model's transcripts.
 
+## The recording's cut
+
+The cut is pktito's, the transcriber's (core/transcribe.c): the VAD's
+pauses, chunks of 30 s at most, the silence between them not heard. The
+checkpoint's processor has no VAD: it cuts audio past 30 s at the quietest
+tenth of a second in the last 5 s of each 35 s, and the model hears
+everything. On long recordings the two write the same, and neither has
+this model write words where there is no speech.
+
+WER against LibriSpeech's texts, English told, 2026-12-08. pktito-c is
+this tree's int8 on the 9950X (avx512-vnni) with its own cut;
+"transformers" is the checkpoint in float32 on a GPU with the processor's
+cut and no dither, so its column differs in the numbers too, by what "The
+quantization" measured (2.20% against 2.23% on test-clean). long40 is
+models/corpus/long40, 40 recordings of 1.4 to 5.3 minutes, 154 minutes and 23 874 words. The
+others are made from 12 of them and are not in the tree: `gapless` has
+every frame the VAD calls quiet taken out, `babble5` six other recordings
+summed 5 dB under, `songbed10` and `songbed0` a song under the speech at
+10 and 0 dB, `musicgaps` each pause replaced by 1.5 to 6 s of a song, and
+`inst` is seven instrumental pieces, 19 minutes with no speech at all.
+
+| set       | nano, pktito's cut | nano, transformers | 2B, pktito's cut | Parakeet v2 | Parakeet v3 |
+| --------- | ------------------ | ------------------ | ---------------- | ----------- | ----------- |
+| long40    | 1.90%, 345 chunks  | 2.00%, 303         | 1.70%            | 1.99%       | 2.12%       |
+| gapless   | 2.64%, 86          | 2.41%, 77          |                  | 2.30%       | 2.42%       |
+| babble5   | 7.68%, 108         | 7.18%, 94          |                  | 10.72%      | 15.18%      |
+| songbed10 | 2.92%, 111         | 3.02%, 92          |                  | 3.15%       | 3.20%       |
+| songbed0  | 6.50%, 117         | 6.86%, 92          |                  | 18.26%      | 14.75%      |
+| musicgaps | 27.95%, 185        | 27.66%, 148        | 14.93%           | 27.12%      | 30.56%      |
+| inst      | 0 words, 42        | 0 words, 17        | 0 words          | 0 words     | 11 words    |
+
+- The two cuts are within 0.5 points of each other on every set and
+  neither is ahead on all: pktito's on long40, songbed10 and songbed0,
+  the processor's on gapless, babble5 and musicgaps. The VAD's makes a
+  seventh more chunks (345 against 303 on long40), which costs nothing
+  measured here.
+- Music alone writes nothing with either: no word in 19 minutes of
+  instruments, though pktito's cut hands the model 42 chunks of it. That
+  was the case for the processor's cut, a model that invents text in
+  what a VAD lets through, and it is not this model's.
+- `musicgaps`' errors are the songs' own words, which every model here
+  writes (9 007 words against the speech's 7 228); the 2B model writes
+  half as many of them.
+- Under a song as loud as the speech, nano's WER is a third of
+  Parakeet v2's (6.50% against 18.26%), and under other speech two
+  thirds.
+
 ## Speed
 
 tests/data/test.wav, 60 s in three chunks, 180 tokens, a quiet 9950X,
@@ -343,14 +390,8 @@ Not tried:
   (tests/sentcheck --eval).
 - --stream: the stretches are heard as Parakeet's are; the 1000 ms pause
   was chosen on Parakeet's WER and is not measured for this model.
-- The recording's cut is pktito's, the transcriber's (core/transcribe.c):
-  the VAD's pauses, chunks of 30 s at most, silence between them not
-  heard. The checkpoint's processor has no VAD: it cuts audio past 30 s
-  at the quietest tenth of a second in the last 5 s of each 35 s, and the
-  model hears everything. The two are not compared on long recordings,
-  and nor is a chunk of 35 s against 30; how this model writes in
-  non-speech is not measured either, which is what would argue for one
-  cut over the other.
+- A chunk of 35 s against 30 is not measured (below, "The recording's
+  cut": the two cuts are, as each is).
 - `make check`: the Python half has no Cohere reference of its own; the
   comparisons with transformers above are run by hand
   (tools/cohere_golden.py, tools/cohere_quantcheck.py).

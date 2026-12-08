@@ -259,7 +259,7 @@ const ed_model *ed_best(const char *language, const ed_device *d, int (*can_run)
 
 ## What is built (branch `cohere`, 2026-12-07)
 
-Steps 1 and 2 of the order below:
+Steps 1 to 3 of the order below:
 
 - `pk_model_caps_get`, `pk_ask`, `pk_asr_check`, `pk_transcribe_defaults(m,
   o)` and `pk_transcribe_opts.ask`; a Cohere model inside `pk_asr`; the
@@ -293,15 +293,34 @@ Against the sketch above, as built:
   between pauses and asks nothing more of a model.
 - pktito-c writes each chunk's `tokens` always, not under -v alone:
   tests/data's documents hold every backend to ref's token ids and times
-  through them. Each is `{"id", "piece", "start", "end"}`; `"bytes"`
-  waits for the file's byte pieces (step 3).
+  through them. Each is `{"id", "piece", "start", "end"}`, or with
+  `"bytes"`, in hex, for `"piece"` where a piece is a byte of a character
+  and no text alone.
 - No chunk or segment has a `language`: no model here tells one. The
   document's is the one asked for, or the guess.
 - `asked.context_cut` is the transcriber's `context`; `asked.context`,
   the words to expect, is null until a model takes them.
-- The caps are a table in core/model.c by family, not yet params of the
-  file; `PK_TASK_ALIGN`, `pk_asr_use_aligner` and the ids in a
-  diarizer's state and a voice are not built.
+- The caps are a table in core/model.c by family, and stay one: every
+  figure in it is the family's code's (the 35 s a Cohere chunk may be is
+  what core/cohere.c's working memory is sized for) or pktito's own
+  measurement, and no two files of a family differ in one. A file that
+  does would bring its figure as a param then.
+- The file (step 3): `pktito_min` is read in every file that has one, and
+  a later release's file is refused by it. A "cohere-asr" file, none of
+  which is published, must say its `languages`, `license`,
+  `source_sha256` and `pktito_min`, and its byte pieces are the one byte
+  each (`"bytes"`, in hex, in a document's tokens). Its task and its
+  family are the header's `arch`, which every file has, and are not
+  asked for again as metadata. Parakeet's, the
+  diarizer's and the embedders' files are published and are read as they
+  are: `checkpoint_sha256` stays the embedders' name for their source's
+  digest, and none is required to say more than it does.
+- A diarizer's saved state begins with its model's id and is refused by
+  another's. A voice is the caller's array of numbers and has no format
+  of the engine's: a caller that stores one stores `pk_model_caps`' id
+  of the embedder beside it.
+- `PK_TASK_ALIGN` and `pk_asr_use_aligner` are not built: no file is an
+  aligner alone until `qwen` is rebased.
 
 ## Order of work
 

@@ -63,12 +63,16 @@ pointer into the file. It checks:
   table inside the blob; the offsets starting at 0 and never going backward,
   the last one inside the blob with four bytes left for the punctuation's
   length; each type 1 to 5 (normal, unknown, control, user-defined, unused),
-  and in a "cohere-asr" file 6 too, a byte piece, whose text is "<0xNN>"
-  with two hex digits and nothing else; each piece and the punctuation well-formed UTF-8 - no
+  and in a "cohere-asr" file 6 too, a byte piece, whose text is one byte
+  and may be any; every other piece and the punctuation well-formed UTF-8 - no
   overlong form, no surrogate, nothing past U+10FFFF - and free of NUL, since
   a transcript is a C string; the punctuation's length exactly what is left.
 - **the metadata**: whole strings, each terminated inside the table, in key and
-  value pairs, no empty key, every string UTF-8.
+  value pairs, no empty key, every string UTF-8; `pktito_min`, where there
+  is one, a version of three numbers of three digits at most and no later
+  than the engine's own; and in a "cohere-asr" file `languages`, `license`,
+  `pktito_min` and a `source_sha256` of 64 hex digits, each there and not
+  empty.
 - **each tensor**: its name NUL-terminated within 48 bytes, NUL-padded, no name
   twice; type f32 or q8, or in a "cohere-asr" file i32, a table; one or two dimensions, neither zero, a vector's second
   one; the offset 64-byte aligned, at or past the data's start and inside the
