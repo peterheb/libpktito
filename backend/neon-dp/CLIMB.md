@@ -5364,3 +5364,38 @@ is a kernel of its own in every backend and takes the pass over memory
 away, 0.19 s of the minute's 3.9 at most; then the subsampling's items.
 The tokens, 1.31 s, read 73 MB of weights each at 7.3 ms, which is 10
 GB/s and the board's memory.
+
+## 2026-12-08 - Cohere nano on a Pi 5: the subsampling's items (hypothesis)
+
+The subsampling is 0.230 s of the Pi 5's encoder at four threads and
+0.425 at one (the entry before). An item is CO_SUB_BLOCK = 8 encoder
+frames, chosen on the 9950X for its sixteen threads; it holds 35 rows of
+the first stage, 2.3 MB of floats a thread, where an A76 has 512 KB of
+its own cache and the four share 2 MB.
+
+Hypothesis: 4 frames an item (19 rows, 1.2 MB) or 2 (11 rows, 0.7 MB)
+takes the pass under 0.18 s at four threads on the Pi 5, though an
+item's edge rows, made again by its neighbour, go from 9% of the rows
+to 19% and 38%. The same bits: a row's arithmetic is its own. To try
+with the constant changed on the board, 16, 8, 4 and 2, the pass timed
+as in the entry before; and kept only as a rule that leaves the
+9950X's and the M4 Pro's times where they are.
+
+## 2026-12-08 - Cohere nano on a Pi 5: the subsampling's items (result: rejected)
+
+pi5a, the pass's time over test.wav, two runs at four threads and one at
+one thread, CO_SUB_BLOCK changed on the board:
+
+| frames an item | 4 threads      | 1 thread |
+| -------------- | -------------- | -------- |
+| 16             | 0.238, 0.238 s | 0.437    |
+| 8, as it is    | 0.229, 0.227   | 0.426    |
+| 4              | 0.217, 0.217   | 0.414    |
+| 2              | 0.182, 0.184   | 0.461    |
+
+Two frames an item take 0.045 s from the pass at four threads, not the
+0.05 the hypothesis asked, and add 0.035 at one. That is 1.2% of the
+minute's 3.9 s, inside the 3.850 to 3.922 its four runs spread over, for
+a constant the 9950X was measured at 8 for. REJECTED: CO_SUB_BLOCK stays
+8. The memory an item holds is not what bounds the pass; a first stage
+that keeps three rows, as core/encoder.c's does, is the form not tried.
