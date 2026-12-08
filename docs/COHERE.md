@@ -418,6 +418,14 @@ test.wav: 1.23 s on 16 threads (49x; encoder 0.697 s, tokens 0.488 s at
 variants were not measured: int8 everywhere is nano's choice carried over,
 and held.
 
+The other boards, 2026-12-08 (8c40d9f, the file reconverted): the
+12900HK (avx2-vnni, its six P cores) and a Pi 5 (neon-dp-a76, four
+threads) write the 9950X's document of test.wav byte for byte. The
+minute takes the 12900HK 3.03 s (19.8x; encoder 2.30 s, tokens 0.58 at
+3.23 ms each) and 2.3 GB at its peak, and the Pi 5 12.7 s (4.7x;
+encoder 10.03 s, tokens 2.25 at 12.42 ms): it runs in the Pi's 4 GB and
+is not what one would run there.
+
 ## What a climb has, and would start from
 
 Done, on the 9950X (backend/avx2/CLIMB.md, 2026-12-07): the CTC head for
