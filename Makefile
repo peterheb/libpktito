@@ -403,7 +403,10 @@ tests/segcheck: tests/segcheck.c core/segment.o
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/segcheck.c core/segment.o $(LDLIBS)
 tests/rscheck: tests/rscheck.c core/resample.o core/os.o $(BACK_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/rscheck.c core/resample.o core/os.o $(BACK_OBJ) $(LDLIBS)
-check-python: pktito-c $(PYTESTS)
+# transformers' float32 tokens for the nano checkpoint, no dither
+# (tools/cohere_golden.py --dither 0), over ls200 and five FLEURS sets
+COHERE_GOLDEN ?= models/corpus/cohere-nano-nodither.jsonl
+check-python: pktito-c $(PYTESTS) tests/cocheck
 	@$(PYTHON) tools/catalog.py --check || exit 1
 	@if [ -n "$(SILERO)" ]; then SILERO=$(SILERO) $(PYNEMO) -W ignore tests/segcheck.py tests/segcheck || exit 1; \
 	else echo "segcheck: no silero-vad checkout in $(SRC) - skipped"; fi
@@ -420,6 +423,10 @@ check-python: pktito-c $(PYTESTS)
 	  $(PYTHON) tests/wercheck.py ./pktito-c models/parakeet-tdt-0.6b-v3.pkf models/corpus/fleurs-*_* \
 	    --against models/corpus/qc-v3-fleurs.json || exit 1; \
 	else echo "wercheck: no models/corpus/fleurs-* - skipped"; fi
+	@if [ -f $(COHERE_GOLDEN) ] && [ -f models/cohere-transcribe-2.0-nano.pkf ]; then \
+	  $(PYTHON) tools/cohere_quantcheck.py $(COHERE_GOLDEN) models/cohere-transcribe-2.0-nano.pkf \
+	    --changed-at-most 14 || exit 1; \
+	else echo "cohere_quantcheck: no $(COHERE_GOLDEN) or models/cohere-transcribe-2.0-nano.pkf - skipped"; fi
 
 check: check-c check-python
 

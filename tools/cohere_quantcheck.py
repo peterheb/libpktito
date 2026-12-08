@@ -2,6 +2,7 @@
 checkpoint, over the same recordings (docs/COHERE.md).
 
   cohere_quantcheck.py GOLDEN.jsonl MODEL.pkf [MODEL.pkf ...] [--json OUT]
+                       [--changed-at-most N]
   cohere_quantcheck.py GOLDEN.jsonl --against OTHER.jsonl
 
 GOLDEN is tools/cohere_golden.py's. For each file, by set: how many
@@ -11,7 +12,10 @@ transcript, and with the decoder made to follow the reference's tokens, the
 log probability a token the file gives the reference's choice (nearer 0
 the surer of it) and how many tokens it would have written otherwise
 (flips). --against compares two reference runs instead, such as
-one made with --dither 0.
+one made with --dither 0. --changed-at-most N fails where a file writes
+other tokens than the reference's on more than N recordings: every
+backend computes the same bits, so the count is a build's on any machine,
+and `make check` holds the nano file to the one docs/COHERE.md records.
 
 tests/cocheck does the engine's part: make tests/cocheck first.
 """
@@ -69,6 +73,7 @@ def main():
     ap.add_argument("--against")
     ap.add_argument("--json")
     ap.add_argument("--threads", default="0")
+    ap.add_argument("--changed-at-most", type=int)
     a = ap.parse_args()
     rows = [json.loads(line) for line in open(a.golden, encoding="utf-8")]
     sets = list(dict.fromkeys(r["set"] for r in rows))
@@ -97,6 +102,9 @@ def main():
         t = table(rows, sets, lambda r: got[r["wav"]]["ids"], lambda r: got[r["wav"]]["text"], extra)
         show(f"{path} ({os.path.getsize(path) / 1e6:.1f} MB)", t, True)
         results[path] = dict(table=t, rows={w: g for w, g in got.items()})
+        if a.changed_at_most is not None and t["all"]["changed"] > a.changed_at_most:
+            sys.exit(f"{path}: {t['all']['changed']} transcripts are not the reference's tokens; "
+                     f"{a.changed_at_most} at most")
     if a.json:
         json.dump(results, open(a.json, "w"), ensure_ascii=False)
 

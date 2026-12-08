@@ -526,6 +526,12 @@ threads that came of them. Not tried:
   | --------- | ----- | ----- | ----- | ----- | ----- | ------- |
   | nano      | 2.22% | 2.11% | 2.05% | 2.01% | 1.99% | 1.98%   |
   | v2        |       | 2.29% |       | 2.06% |       | 1.91%   |
-- `make check`: the Python half has no Cohere reference of its own; the
-  comparisons with transformers above are run by hand
-  (tools/cohere_golden.py, tools/cohere_quantcheck.py).
+- `make check`: the Python half holds the nano file to transformers'
+  tokens where tools/cohere_golden.py's no-dither run is
+  (`COHERE_GOLDEN`, models/corpus/cohere-nano-nodither.jsonl): 14 of 499
+  recordings may differ, the int8 file's count against that run on
+  2026-12-08, and one more fails
+  (tools/cohere_quantcheck.py `--changed-at-most`). There is no numpy
+  float64 reference of Cohere's as tools/pktito_tools/reference.py is
+  Parakeet's: the reference is transformers' own run, which needs torch
+  to make and nothing to check against.
