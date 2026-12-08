@@ -17,10 +17,13 @@
  * tools/pktito_tools/spm.py has the same in Python, and tests/tokcheck.py
  * holds the two to each other and to sentencepiece itself.
  */
+#include "asr.h"
 #include "cohere.h"
 #include "model.h"
 #include "pkf.h"
 
+#include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char SPACE[3] = { (char)0xE2, (char)0x96, (char)0x81 };   /* U+2581 */
@@ -68,7 +71,7 @@ static void put_text(writer *w, const char *s, size_t n) {
     }
 }
 
-size_t pk_text(const pk_model *m, const pk_tok *t, size_t n, char *out, size_t cap) {
+size_t pk_ftext(const pk_model *m, const pk_ftok *t, size_t n, char *out, size_t cap) {
     if (m->co)                              /* byte pieces, and no NeMo in it */
         return co_text(m, t, sizeof *t, n, out, cap);
     writer w = { out, cap, 0, 0, m };
@@ -119,7 +122,7 @@ const char *pk_piece(const pk_model *m, int32_t id, size_t *len) {
     return m->piece_text + m->piece_off[id];
 }
 
-size_t pk_words(const pk_model *m, const pk_tok *t, size_t n, pk_word *out) {
+size_t pk_fwords(const pk_model *m, const pk_ftok *t, size_t n, pk_fword *out) {
     if (m->co)
         return co_tok_words(m, t, n, out);
     size_t k = 0;
@@ -137,4 +140,129 @@ size_t pk_words(const pk_model *m, const pk_tok *t, size_t n, pk_word *out) {
         out[k - 1].end = t[i].frame + t[i].dur;
     }
     return k;
+}
+
+/* ------------------------------------------------------------ what was heard --- */
+
+int32_t pk_model_step(const pk_model *m) {
+    return (int32_t)llround(pk_model_frame_seconds(m) * pk_model_rate(m));
+}
+
+void pk_hbuf_free(pk_hbuf *b) {
+    free(b->text);
+    free(b->word);
+    free(b->t);
+    free(b->w);
+    free(b->fw);
+    free(b->ft);
+    memset(b, 0, sizeof *b);
+}
+
+static int room(pk_hbuf *b, size_t n) {
+    if (n <= b->cap)
+        return 0;
+    size_t cap = b->cap ? b->cap : 64;
+    while (cap < n)
+        cap *= 2;
+    pk_tok *t = realloc(b->t, cap * sizeof *t);
+    if (t) b->t = t;
+    pk_word *w = realloc(b->w, cap * sizeof *w);
+    if (w) b->w = w;
+    pk_fword *fw = realloc(b->fw, cap * sizeof *fw);
+    if (fw) b->fw = fw;
+    pk_ftok *ft = realloc(b->ft, cap * sizeof *ft);
+    if (ft) b->ft = ft;
+    if (!t || !w || !fw || !ft)
+        return -1;
+    b->cap = cap;
+    return 0;
+}
+
+/* The tokens' text in b->text, grown to hold it: its length, or -1 */
+static long text_of(const pk_model *m, const pk_ftok *t, size_t n, pk_hbuf *b) {
+    for (;;) {
+        const size_t len = b->text_cap ? pk_ftext(m, t, n, b->text, b->text_cap) : 64;
+        if (len < b->text_cap)
+            return (long)len;
+        size_t cap = b->text_cap ? b->text_cap : 256;
+        while (cap <= len)
+            cap *= 2;
+        char *text = realloc(b->text, cap), *word = text ? realloc(b->word, cap) : NULL;
+        if (text) b->text = text;
+        if (word) b->word = word;
+        if (!text || !word)
+            return -1;
+        b->text_cap = cap;
+    }
+}
+
+int pk_heard_of(const pk_model *m, const char *language, const pk_ftok *t, long n, pk_hbuf *b, pk_heard *out) {
+    const int32_t step = pk_model_step(m);
+    const size_t N = n > 0 ? (size_t)n : 0;
+    if (room(b, N + 1))
+        return -1;
+    const long len = text_of(m, t, N, b);
+    if (len < 0)
+        return -1;
+    for (size_t i = 0; i < N; i++)
+        b->t[i] = (pk_tok){ t[i].id, t[i].frame * step, (t[i].frame + t[i].dur) * step };
+    const size_t nw = N ? pk_fwords(m, t, N, b->fw) : 0;
+    /* each word's text is the tokens' text again, found in the stretch's
+     * past the spaces between words; where it is not (a word of marks
+     * alone that the text has no room for), the word has none */
+    size_t at = 0;
+    for (size_t k = 0; k < nw; k++) {
+        const pk_fword *f = &b->fw[k];
+        size_t wl = pk_ftext(m, t + f->tok, (size_t)f->ntok, b->word, b->text_cap);
+        const char *ws = b->word;
+        while (wl && ws[wl - 1] == ' ')
+            wl--;
+        while (wl && *ws == ' ')
+            ws++, wl--;
+        while (at < (size_t)len && b->text[at] == ' ')
+            at++;
+        const int found = wl <= (size_t)len - at && !memcmp(b->text + at, ws, wl);
+        int32_t said = f->end;              /* where its last token with a letter or a digit ends */
+        for (int32_t j = f->tok + f->ntok; j-- > f->tok;) {
+            size_t pl;
+            const char *p = pk_piece(m, t[j].id, &pl);
+            if (!pk_punct_piece(p, pl)) {
+                said = t[j].frame + t[j].dur;
+                break;
+            }
+        }
+        b->w[k] = (pk_word){ (int32_t)at, found ? (int32_t)wl : 0, f->start * step, f->end * step, said * step,
+                             f->tok, f->ntok };
+        if (found)
+            at += wl;
+    }
+    *out = (pk_heard){ b->text, (size_t)len, language, b->w, (long)nw, b->t, (long)N };
+    return 0;
+}
+
+int pk_heard_ftoks(const pk_model *m, const pk_heard *h, pk_hbuf *b) {
+    const int32_t step = pk_model_step(m);
+    const size_t N = h->n_toks > 0 ? (size_t)h->n_toks : 0;
+    if (room(b, N + 1))
+        return -1;
+    for (size_t i = 0; i < N; i++)
+        b->ft[i] = (pk_ftok){ h->toks[i].id, h->toks[i].start / step, (h->toks[i].end - h->toks[i].start) / step };
+    return 0;
+}
+
+size_t pk_twords(const pk_heard *h, int64_t at, int rate, char *buf, size_t cap, pk_tword *out) {
+    const size_t need = h->text_len + (size_t)h->n_words;
+    if (cap < need)
+        return need;
+    size_t len = 0;
+    for (long i = 0; i < h->n_words; i++) {
+        const pk_word *w = &h->words[i];
+#define MS(v) (((at + (v)) * 1000 + rate / 2) / rate)
+        out[i] = (pk_tword){ buf + len, MS(w->start), MS(w->end), MS(w->said) };
+#undef MS
+        memcpy(buf + len, h->text + w->text, (size_t)w->len);
+        len += (size_t)w->len;
+        buf[len++] = 0;
+    }
+    return len;
 }

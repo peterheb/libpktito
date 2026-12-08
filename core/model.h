@@ -301,4 +301,9 @@ struct pk_model {
  * pointer into the file; tests/pkfcheck calls it on its malformed corpus. */
 int pk_pkf_validate(const unsigned char *buf, size_t n, char *err, size_t errlen);
 
+/* A token and a word as an engine writes them, in the model's time steps
+ * (core/asr.h) */
+typedef struct { int32_t id, frame, dur; } pk_ftok;
+typedef struct { int32_t tok, ntok, start, end; } pk_fword;
+
 #endif /* PK_MODEL_H */

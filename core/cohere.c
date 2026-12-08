@@ -263,7 +263,8 @@ static long piece_id(const pk_model *m, const char *s) {
 }
 
 /* Whether the model was trained to be told `language`: one of the codes its
- * file lists (the metadata's "languages", the checkpoint's prompt slots).
+ * file lists (the metadata's "languages", the checkpoint's prompt slots)
+ * with a token of its own.
  * The vocabulary has a token for many more, which the model never saw. */
 int pk_cohere_language(const pk_model *m, const char *language) {
     const char *list = m && m->co ? pk_model_meta(m, "languages") : NULL;
@@ -273,8 +274,13 @@ int pk_cohere_language(const pk_model *m, const char *language) {
     for (const char *p = list; *p;) {
         const char *e = strchr(p, ',');
         const size_t len = e ? (size_t)(e - p) : strlen(p);
-        if (len == n && !memcmp(p, language, n))
-            return 1;
+        if (len == n && !memcmp(p, language, n)) {
+            /* and its token is in the vocabulary, as the prompt needs it:
+             * a file that lists a code it has no piece for cannot be told
+             * it, and says so here instead of failing the run */
+            char tok[24];
+            return n <= 16 && snprintf(tok, sizeof tok, "<|%s|>", language) > 0 && piece_id(m, tok) >= 0;
+        }
         p += len + (e != NULL);
     }
     return 0;
@@ -349,7 +355,7 @@ long pk_cohere_run(pk_cohere *c, const float *x, size_t n, const pk_cohere_opts 
 
 int pk_model_cohere_times(const pk_model *m) { return m->co && m->co->has_align; }
 
-long pk_cohere_align(pk_cohere *c, const pk_cohere_opts *o, const uint32_t *ids, size_t n, const pk_tok **toks,
+long pk_cohere_align(pk_cohere *c, const pk_cohere_opts *o, const uint32_t *ids, size_t n, const pk_ftok **toks,
                      const pk_cohere_word **words) {
     const double t0 = pk_os_now();
     if (co_align(c, o->language, ids, n, c->T)
@@ -568,7 +574,7 @@ int pk_cohere_transcribe(pk_cohere *c, const pk_audio *x, const pk_cohere_opts *
             break;
         }
         pk_cohere_text(m, ids, (size_t)got, c->text, need);
-        const pk_tok *toks;
+        const pk_ftok *toks;
         const pk_cohere_word *words;
         const long nw = pk_cohere_align(c, o, ids, (size_t)got, &toks, &words);
         if (nw < 0) {

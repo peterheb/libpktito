@@ -111,97 +111,50 @@ static void texts(void) {
     }
 }
 
-/* ----------------------------------------------------- words into tokens --- */
+/* ------------------------------------------------------- words to try --- */
 
 static const pk_model *M;
-static uint32_t vocab;
 
-/* text's pieces as the model's vocabulary has them, longest first, with
- * the space that starts a word: their count, or 0 if a character has none */
-static int pieces(const char *text, int32_t *out, int cap) {
-    char buf[128];
-    snprintf(buf, sizeof buf, "\xE2\x96\x81%s", text);
-    size_t at = 0, len = strlen(buf);
-    int k = 0;
-    while (at < len) {
-        size_t best = 0;
-        int32_t id = -1;
-        for (uint32_t i = 0; i < vocab; i++) {
-            size_t pl;
-            const char *p = pk_piece(M, (int32_t)i, &pl);
-            if (pl > best && pl <= len - at && !memcmp(buf + at, p, pl))
-                best = pl, id = (int32_t)i;
-        }
-        if (id < 0 || k == cap)
-            return 0;
-        out[k++] = id;
-        at += best;
-    }
-    return k;
-}
-
-/* A word to build: its text, the frame it starts at and its letters end
- * at, and its trailing punctuation's duration */
+/* A word to build, in Parakeet's frames of 80 ms: its text, the frame it
+ * starts at and its letters end at, and what its closing marks are given */
 typedef struct {
     const char *text;
     int32_t     start, said, period;
 } spec;
 
-/* the tokens of words w[0, n) into t: how many, or 0 if a word has no pieces */
-static size_t build(const spec *w, size_t n, pk_tok *t, size_t cap) {
-    size_t k = 0;
+#define FRAME 80
+
+/* words w[0, n) as pk_sentences takes them: a word that ends in a mark
+ * ends its period after its letters */
+static size_t build(const spec *w, size_t n, pk_tword *t, size_t cap) {
+    if (n > cap)
+        return 0;
     for (size_t i = 0; i < n; i++) {
-        int32_t id[64];
-        int np = pieces(w[i].text, id, 64), nl = 0;
-        if (!np || k + (size_t)np > cap)
-            return 0;
-        for (int q = 0; q < np; q++)
-            nl += !punct_piece(M, id[q]);
-        int32_t f = w[i].start;
-        int l = 0, trailing = 0;
-        for (int q = 0; q < np; q++) {
-            t[k].id = id[q];
-            if (!punct_piece(M, id[q])) {
-                int32_t to = w[i].start + (w[i].said - w[i].start) * ++l / nl;
-                t[k].frame = f, t[k].dur = to - f;
-                f = to;
-            } else if (l < nl) {
-                t[k].frame = f, t[k].dur = 0;           /* an opener, or an apostrophe */
-            } else {
-                t[k].frame = f, t[k].dur = trailing++ ? 0 : w[i].period;
-                f += t[k].dur;
-            }
-            k++;
-        }
+        const char last = w[i].text[strlen(w[i].text) - 1];
+        const int marked = last == '.' || last == ',' || last == '?' || last == '!' || last == ';' || last == ':';
+        t[i] = (pk_tword){ w[i].text, (int64_t)w[i].start * FRAME,
+                           (int64_t)(w[i].said + (marked ? w[i].period : 0)) * FRAME, (int64_t)w[i].said * FRAME };
     }
-    return k;
+    return n;
 }
 
 /* The words after which pk_sentences ends a sentence, as a string of word
  * numbers ("2 4"), and the flags of each ("L" for PK_SENTENCE_LONG) */
 static void ends_spk(const spec *w, size_t nw, const int32_t *wspk, const char *lang, int done, char *out,
                      size_t cap) {
-    pk_tok t[512];
+    pk_tword t[512];
     pk_sentence s[512];
-    int32_t ts[512];
     size_t n = build(w, nw, t, 512);
     out[0] = 0;
     if (!n) {
-        snprintf(out, cap, "no pieces");
+        snprintf(out, cap, "no words");
         return;
     }
-    for (size_t j = 0, word = 0; j < n; j++) {   /* each token its word's speaker */
-        word += j > 0 && starts(M, t[j].id);
-        ts[j] = wspk ? wspk[word] : 0;
-    }
-    long k = pk_sentences(M, t, n, wspk ? ts : NULL, lang, done, s);
+    long k = pk_sentences(t, n, wspk, lang, done, s);
     size_t at = 0;
-    for (long i = 0; i < k; i++) {
-        size_t end = (size_t)(s[i].first + s[i].n), word = 0;
-        for (size_t j = 0; j < end; j++)
-            word += j > 0 && starts(M, t[j].id);
-        at += (size_t)snprintf(out + at, cap - at, "%s%zu%s", i ? " " : "", word, s[i].flags & PK_SENTENCE_LONG ? "L" : "");
-    }
+    for (long i = 0; i < k; i++)
+        at += (size_t)snprintf(out + at, cap - at, "%s%d%s", i ? " " : "", (int)(s[i].first + s[i].n - 1),
+                               s[i].flags & PK_SENTENCE_LONG ? "L" : "");
 }
 
 static void ends_of(const spec *w, size_t nw, const char *lang, int done, char *out, size_t cap) {
@@ -218,7 +171,7 @@ static void rules(void) {
     dr[2].period = 3;
     ends_of(dr, 5, "en", 1, got, sizeof got);
     CHECK(!strcmp(got, "2 4"), "\"Dr.\" with a sentence's period: %s", got);
-    dr[2].period = 1, dr[3].start = dr[2].said + PAUSE, dr[3].said = dr[3].start + 6, dr[4].start = dr[3].said,
+    dr[2].period = 1, dr[3].start = dr[2].said + PAUSE / FRAME, dr[3].said = dr[3].start + 6, dr[4].start = dr[3].said,
     dr[4].said = dr[4].start + 6;
     ends_of(dr, 5, "en", 1, got, sizeof got);
     CHECK(!strcmp(got, "2 4"), "\"Dr.\" and a pause of PAUSE: %s", got);
@@ -320,64 +273,61 @@ static void rules(void) {
 
 /* ------------------------------------------------ split anywhere, the same --- */
 
-/* pk_sentences on t[0, n) at once, against the same tokens split at k: the
+/* pk_sentences on t[0, n) at once, against the same words split at k: the
  * first part's sentences, then the rest from where they end */
-static void streaming(const pk_tok *t, size_t n, const int32_t *spk, const char *lang, const char *what) {
+static void streaming(const pk_tword *t, size_t n, const int32_t *spk, const char *lang, const char *what) {
     pk_sentence *all = malloc(n * sizeof *all), *s = malloc(n * sizeof *s);
-    long na = pk_sentences(M, t, n, spk, lang, 1, all);
+    long na = pk_sentences(t, n, spk, lang, 1, all);
     CHECK(na > 0, "%s: no sentences", what);
     size_t at = 0;
     for (long i = 0; i < na; i++) {
         CHECK(all[i].first == (int32_t)at && all[i].n > 0, "%s: sentence %ld does not follow the last", what, i);
         at += (size_t)all[i].n;
     }
-    CHECK(at == n, "%s: the sentences end at token %zu of %zu", what, at, n);
+    CHECK(at == n, "%s: the sentences end at word %zu of %zu", what, at, n);
     int bad = 0;
     for (size_t k = 1; k < n && !bad; k++) {
-        long got = 0, n1 = pk_sentences(M, t, k, spk, lang, 0, s);
+        long got = 0, n1 = pk_sentences(t, k, spk, lang, 0, s);
         size_t from = n1 > 0 ? (size_t)(s[n1 - 1].first + s[n1 - 1].n) : 0;
         for (long i = 0; i < n1 && !bad; i++, got++)
             bad = got >= na || memcmp(&s[i], &all[got], sizeof *s);
-        long n2 = pk_sentences(M, t + from, n - from, spk ? spk + from : NULL, lang, 1, s);
+        long n2 = pk_sentences(t + from, n - from, spk ? spk + from : NULL, lang, 1, s);
         for (long i = 0; i < n2 && !bad; i++, got++) {
             s[i].first += (int32_t)from;
             bad = got >= na || memcmp(&s[i], &all[got], sizeof *s);
         }
         bad |= got != na;
-        CHECK(!bad, "%s: split at token %zu, not the sentences at once", what, k);
+        CHECK(!bad, "%s: split at word %zu, not the sentences at once", what, k);
     }
     free(all);
     free(s);
 }
 
-/* each of t[0, n)'s tokens its word's speaker, the speaker changing every
- * `every` words */
-static void speakers_every(const pk_tok *t, size_t n, size_t every, int32_t *spk) {
-    for (size_t j = 0, word = 0; j < n; j++) {
-        word += j > 0 && starts(M, t[j].id);
-        spk[j] = (int32_t)(word / every % 2);
-    }
+/* each of n words' speakers, the speaker changing every `every` words */
+static void speakers_every(size_t n, size_t every, int32_t *spk) {
+    for (size_t j = 0; j < n; j++)
+        spk[j] = (int32_t)(j / every % 2);
 }
 
 /* With speakers spk: a sentence starts wherever the speaker changes and
  * holds one speaker; and one speaker throughout gives the sentences
  * without speakers */
-static void speaker_breaks(const pk_tok *t, size_t n, const int32_t *spk, const char *what) {
+static void speaker_breaks(const pk_tword *t, size_t n, const int32_t *spk, const char *what) {
     pk_sentence *s = malloc(n * sizeof *s), *o = malloc(n * sizeof *o);
     int32_t *one = malloc(n * sizeof *one);
     unsigned char *starts_at = calloc(n + 1, 1);
-    long k = pk_sentences(M, t, n, spk, "en", 1, s);
+    long k = pk_sentences(t, n, spk, "en", 1, s);
     for (long i = 0; i < k; i++) {
         starts_at[s[i].first] = 1;
         for (int32_t j = s[i].first + 1; j < s[i].first + s[i].n; j++)
             CHECK(spk[j] == spk[s[i].first], "%s: sentence %ld holds two speakers", what, i);
     }
     for (size_t j = 1; j < n; j++)
-        CHECK(spk[j] == spk[j - 1] || starts_at[j], "%s: the speaker changes at token %zu, inside a sentence", what, j);
+        CHECK(spk[j] == spk[j - 1] || starts_at[j], "%s: the speaker changes at word %zu, inside a sentence", what, j);
     for (size_t j = 0; j < n; j++)
         one[j] = 3;
-    k = pk_sentences(M, t, n, one, "en", 1, s);
-    long ko = pk_sentences(M, t, n, NULL, "en", 1, o);
+    k = pk_sentences(t, n, one, "en", 1, s);
+    long ko = pk_sentences(t, n, NULL, "en", 1, o);
     CHECK(k == ko && !memcmp(s, o, (size_t)(k > 0 ? k : 0) * sizeof *s), "%s: one speaker's sentences are not those without",
           what);
     free(s);
@@ -386,26 +336,38 @@ static void speaker_breaks(const pk_tok *t, size_t n, const int32_t *spk, const 
     free(starts_at);
 }
 
+/* A recording's words, each chunk's texts in a block of its own */
 typedef struct {
-    pk_tok *t;
+    pk_tword *t;
     size_t  n, cap;
+    char  **blocks;
+    size_t  nblocks;
 } heard;
 
 static int on_chunk(void *arg, const pk_chunk_out *c) {
     heard *h = arg;
-    for (long i = 0; i < c->count; i++) {
-        if (h->n == h->cap) {
+    const size_t nw = (size_t)c->heard.n_words, room = c->heard.text_len + nw + 1;
+    if (h->n + nw > h->cap) {
+        while (h->n + nw > h->cap)
             h->cap = h->cap ? 2 * h->cap : 1024;
-            h->t = realloc(h->t, h->cap * sizeof *h->t);
-        }
-        h->t[h->n] = c->toks[i];
-        h->t[h->n++].frame += c->at_frame;
+        h->t = realloc(h->t, h->cap * sizeof *h->t);
     }
+    h->blocks = realloc(h->blocks, (h->nblocks + 1) * sizeof *h->blocks);
+    char *buf = h->blocks[h->nblocks++] = malloc(room);
+    pk_twords(&c->heard, c->at.start, pk_model_rate(M), buf, room, h->t + h->n);
+    h->n += nw;
     return 0;
 }
 
-/* The transcript of the WAV at path into h, its frames counted from the
- * recording's start; its length in seconds, or 0 if it has none */
+static void heard_free(heard *h) {
+    for (size_t i = 0; i < h->nblocks; i++)
+        free(h->blocks[i]);
+    free(h->blocks);
+    free(h->t);
+}
+
+/* The transcript of the WAV at path into h, its words in the recording's
+ * time; its length in seconds, or 0 if it has none */
 static double hear(pk_asr *a, const char *path, heard *h) {
     char err[256];
     pk_wav_info wi;
@@ -428,7 +390,7 @@ static double hear(pk_asr *a, const char *path, heard *h) {
  * end, 1, or 2 where one is broken at 30 s */
 static void plain(sent *s, const word *W, size_t nw, unsigned char *f) {
     size_t s0 = 0;
-    int32_t start = W[0].start;
+    int64_t start = W[0].start;
     for (size_t i = 0; i < nw; i++) {
         if (W[i].end - start > LONG && s0 < W[i].a) {
             size_t at;
@@ -436,7 +398,7 @@ static void plain(sent *s, const word *W, size_t nw, unsigned char *f) {
                 exit(2);
             f[at] = 2;
             s0 = at;
-            start = s->t[at].frame;
+            start = s->w[at].start;
         }
         if (i + 1 == nw || W[i].mark) {
             f[W[i].b] = 1;
@@ -446,12 +408,16 @@ static void plain(sent *s, const word *W, size_t nw, unsigned char *f) {
     }
 }
 
-/* the text of tokens [a, b) */
-static const char *text_of(const pk_tok *t, size_t a, size_t b) {
+/* the text of words [a, b) */
+static const char *text_of(const pk_tword *t, size_t a, size_t b) {
     static char buf[2][1024];
     static int k;
     k ^= 1;
-    pk_text(M, t + a, b - a, buf[k], sizeof buf[k]);
+    size_t len = 0;
+    buf[k][0] = 0;
+    for (size_t i = a; i < b; i++)
+        len += (size_t)snprintf(buf[k] + len, len < sizeof buf[k] ? sizeof buf[k] - len : 0, "%s%s", i > a ? " " : "",
+                                t[i].text);
     return buf[k];
 }
 
@@ -469,19 +435,19 @@ static void eval(pk_model *m, const char *lang, char **wavs, int nwav) {
         }
         seconds += len;
         const char *name = strrchr(wavs[r], '/') ? strrchr(wavs[r], '/') + 1 : wavs[r];
-        sent s = { .m = m, .t = h.t, .n = h.n, .english = lang && !strcmp(lang, "en"),
+        sent s = { .w = h.t, .n = h.n, .english = lang && !strcmp(lang, "en"),
                    .ordinals = lang && !strcmp(lang, "de"), .cap = 64 };
         word *W = malloc(h.n * sizeof *W);
         pk_sentence *out = malloc(h.n * sizeof *out);
         unsigned char *pf = calloc(h.n + 1, 1), *qf = calloc(h.n + 1, 1);
-        if (!(s.text = malloc(s.cap)) || !(s.cp = malloc(s.cap * sizeof *s.cp)) || !W || !out || !pf || !qf)
+        if (!(s.cp = malloc(s.cap * sizeof *s.cp)) || !W || !out || !pf || !qf)
             exit(2);
-        size_t nw = 0;
-        for (size_t at = 0; at < h.n; at = W[nw++].b)
-            if (describe(&s, at, &W[nw]))
+        const size_t nw = h.n;
+        for (size_t at = 0; at < nw; at++)
+            if (describe(&s, at, &W[at]))
                 exit(2);
         plain(&s, W, nw, pf);
-        const long k = pk_sentences(m, h.t, h.n, NULL, lang, 1, out);
+        const long k = pk_sentences(h.t, h.n, NULL, lang, 1, out);
         if (k < 0)
             exit(2);
         for (long i = 0; i < k; i++)
@@ -506,11 +472,12 @@ static void eval(pk_model *m, const char *lang, char **wavs, int nwav) {
                     kind = "ended, an abbreviation's shape";
             }
             if (kind)
-                printf("%s\tperiod %d\tpause %d\t%s\t%s | %s\n", kind, w->period, x ? x->start - w->said : 0, name,
+                printf("%s\tperiod %d\tpause %d\t%s\t%s | %s\n", kind, (int)(w->period / FRAME),
+                       (int)(x ? (x->start - w->said) / FRAME : 0), name,
                        text_of(h.t, W[i > 3 ? i - 3 : 0].a, w->b),
                        x ? text_of(h.t, x->a, W[i + 3 < nw ? i + 3 : nw - 1].b) : "");
         }
-        free(s.text), free(s.cp), free(W), free(out), free(pf), free(qf);
+        free(s.cp), free(W), free(out), free(pf), free(qf);
     }
     printf("sentcheck --eval: %d recordings, %.2f h: %ld sentences at every mark, %ld by pk_sentences\n", nwav,
            seconds / 3600, n_plain, n_pk);
@@ -521,7 +488,7 @@ static void eval(pk_model *m, const char *lang, char **wavs, int nwav) {
     printf("  30 s breaks: %ld new, %ld gone\n", added, gone);
     printf("  shaped like an abbreviation, before no small letter: %ld, %ld of them ended\n", shaped, shaped_ended);
     pk_asr_free(a);
-    free(h.t);
+    heard_free(&h);
 }
 
 int main(int argc, char **argv) {
@@ -550,22 +517,19 @@ int main(int argc, char **argv) {
         return 1;
     }
     M = m;
-    pk_model_info info;
-    pk_model_describe(m, &info);
-    vocab = info.vocab;
     rules();
 
     spec run[60];
-    pk_tok t[512];
+    pk_tword t[512];
     for (int i = 0; i < 60; i++)
         run[i] = (spec){ i % 9 == 8 ? "go." : i % 5 == 4 ? "go," : i % 9 == 0 ? "Go" : "go", i * 12, i * 12 + 10,
                          i % 9 == 8 ? 4 : 1 };
     size_t nt = build(run, 60, t, 512);
-    CHECK(nt > 0, "no pieces for \"go\"");
+    CHECK(nt > 0, "no words");
     int32_t ts[512];
     if (nt) {
         streaming(t, nt, NULL, "en", "60 words with commas and periods");
-        speakers_every(t, nt, 7, ts);
+        speakers_every(nt, 7, ts);
         streaming(t, nt, ts, "en", "60 words with commas and periods, two speakers");
         speaker_breaks(t, nt, ts, "60 words with commas and periods, two speakers");
     }
@@ -574,7 +538,7 @@ int main(int argc, char **argv) {
     nt = build(run, 60, t, 512);
     if (nt) {
         streaming(t, nt, NULL, "en", "a sentence of 60 words, broken twice");
-        speakers_every(t, nt, 11, ts);
+        speakers_every(nt, 11, ts);
         streaming(t, nt, ts, "en", "a sentence of 60 words, two speakers");
         speaker_breaks(t, nt, ts, "a sentence of 60 words, two speakers");
     }
@@ -587,21 +551,19 @@ int main(int argc, char **argv) {
         int32_t *hs = malloc(h.n * sizeof *hs);
         char what[600];
         snprintf(what, sizeof what, "%s, two speakers", argv[2]);
-        speakers_every(h.t, h.n, 5, hs);
+        speakers_every(h.n, 5, hs);
         streaming(h.t, h.n, hs, "en", what);
         speaker_breaks(h.t, h.n, hs, what);
         free(hs);
         pk_sentence *s = malloc(h.n * sizeof *s);
-        long k = pk_sentences(m, h.t, h.n, NULL, "en", 1, s);
-        char text[4096];
-        for (long i = 0; i < k; i++) {
-            pk_text(m, h.t + s[i].first, (size_t)s[i].n, text, sizeof text);
-            printf("sentcheck: %s, sentence %ld: %s\n", argv[2], i + 1, text);
-        }
+        long k = pk_sentences(h.t, h.n, NULL, "en", 1, s);
+        for (long i = 0; i < k; i++)
+            printf("sentcheck: %s, sentence %ld: %s\n", argv[2], i + 1,
+                   text_of(h.t, (size_t)s[i].first, (size_t)(s[i].first + s[i].n)));
         free(s);
     }
     pk_asr_free(a);
-    free(h.t);
+    heard_free(&h);
     pk_model_free(m);
     if (fails)
         return 1;

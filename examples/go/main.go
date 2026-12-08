@@ -144,17 +144,15 @@ func run(modelPath, wavPath, encoder string) int {
 			return 1
 		}
 	}
-	var t *C.pk_tok
-	text := make([]C.char, 65536)
+	var heard C.pk_heard
 	for _, c := range chunk[:nc] {
 		xs := x[c.start:c.end]
-		nt := C.pk_asr_run(a, floats(xs), C.size_t(len(xs)), &t)
+		nt := C.pk_asr_run(a, floats(xs), C.size_t(len(xs)), nil, &heard)
 		if nt < 0 {
 			fmt.Fprintln(os.Stderr, "no transcript: out of memory, or the encoder could not run (a slim model has none of its own)")
 			return 1
 		}
-		C.pk_text(m, t, C.size_t(nt), &text[0], C.size_t(len(text)))
-		fmt.Printf("%.2f %.2f %s\n", float64(c.start)/float64(rate), float64(c.end)/float64(rate), C.GoString(&text[0]))
+		fmt.Printf("%.2f %.2f %s\n", float64(c.start)/float64(rate), float64(c.end)/float64(rate), C.GoString(heard.text))
 	}
 	C.pk_asr_free(a)
 	C.pk_vad_free(v)

@@ -1,4 +1,4 @@
-/* Sentences from a transcript's tokens: where its lines end.
+/* Sentences from a transcript's words: where its lines end.
  *
  * The models write cased, punctuated text, so a sentence ends where they put
  * . ? ! or an ellipsis - at a word ending in one, before any closing quote
@@ -11,8 +11,9 @@
  *     Barnett", "M. Fogg"), a period inside it ("U.S."), letters and no
  *     vowel ("Dr.", "Mrs.", "św."), and in German a number, there an
  *     ordinal ("am 6. Oktober") - and nothing in the times says a sentence
- *     ended: TDT gives the period under PERIOD frames, and the next word
- *     starts within PAUSE of the end of the word's letters.
+ *     ended: the word's marks last under PERIOD (what follows its letters,
+ *     a word's end less its `said`), and the next word starts within
+ *     PAUSE of the end of the word's letters.
  *
  * Both read the words' letters and times, not a language's list of
  * abbreviations, so they hold in each alphabet the models write (Latin,
@@ -30,6 +31,11 @@
  * their texts, the 76 inside a sentence had a period of 1 or 2 frames but 4,
  * and a pause of 0.48 s at most; PERIOD and PAUSE get 5 of the 114 wrong, the
  * pause alone 10 at its best (README, "Sentences"; tests/sentcheck --eval).
+ * A word's marks are counted from the end of its letters here, where those
+ * figures took the duration of the token holding the last mark: the same
+ * sentence ends on long40 with both Parakeets (2.57 h, 1288 and 1316
+ * sentences) and on 120 of FLEURS's German and French recordings
+ * (sentcheck --eval against the tree before, 2026-12-07).
  *
  * And a sentence that runs past LONG is broken where it reads best:
  * pktito-app's rule, measured there on 10.3 h of LibriVox in seven
@@ -42,16 +48,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* In Parakeet's encoder frames of 0.08 s, which the measurements were made
- * in: a model whose times are finer has them scaled (sent.k), 8 times for
- * one that counts in 10 ms. A model that gives a period no time of its own
- * (Cohere's: core/cohere_align.c gives a word's span to its letters)
- * leaves the pause to say whether an abbreviation ended a sentence. */
-#define PERIOD   3      /* 0.24 s */
-#define PAUSE    7      /* 0.56 s */
-#define LONG     375    /* 30 s: a sentence longer than this is broken */
-#define PART_MIN 125    /* into a first part of 10 */
-#define PART_MAX 250    /* to 20 s */
+/* In milliseconds. The measurements were made in Parakeet's encoder frames
+ * of 80 ms, whose times every one of these is a multiple of. A model that
+ * gives a word's marks no time of their own (Cohere's: core/cohere_align.c
+ * gives a word's span to its letters) leaves the pause to say whether an
+ * abbreviation ended a sentence. */
+#define PERIOD   240    /* 3 frames */
+#define PAUSE    560    /* 7 */
+#define LONG     30000  /* a sentence longer than this is broken */
+#define PART_MIN 10000  /* into a first part of 10 */
+#define PART_MAX 20000  /* to 20 s */
 
 /* ----------------------------------------------------------------- letters --- */
 
@@ -160,12 +166,9 @@ static int punct(uint32_t c) {
 /* ------------------------------------------------------------------- words --- */
 
 typedef struct {
-    const pk_model *m;
-    const pk_tok   *t;
+    const pk_tword *w;
     size_t          n;
     int             english, ordinals;
-    int32_t         k;      /* the model's times in a frame of 0.08 s */
-    char           *text;
     uint32_t       *cp;
     size_t          cap;
 } sent;
@@ -173,9 +176,9 @@ typedef struct {
 enum { PLAIN, INITIAL, DOTTED, NO_VOWEL, NUMBER };
 
 typedef struct {
-    size_t  a, b;                   /* its tokens, [a, b) */
-    int32_t start, end, said;       /* frames: its first token's, its last's end, its letters' end */
-    int32_t period;                 /* the duration of the token holding its last period */
+    size_t  a, b;                   /* itself, a, and the word after it, b = a + 1 */
+    int64_t start, end, said;       /* ms: pk_tword's */
+    int64_t period;                 /* what its closing marks were given: end - said */
     int     mark;                   /* what it ends in: 0, '.', '?' for ? ! and an ellipsis */
     int     shape;                  /* a period's word: PLAIN or one of an abbreviation's shapes */
     int     part;                   /* it ends in , ; : or a dash */
@@ -183,16 +186,8 @@ typedef struct {
     int     title;                  /* English's "mister" or "misses" */
 } word;
 
-static int starts(const pk_model *m, int32_t id) {
-    size_t len;
-    const char *s = pk_piece(m, id, &len);
-    return len >= 3 && !memcmp(s, "\xE2\x96\x81", 3);
-}
-
-/* a piece with no letter or digit in it, past its space */
-static int punct_piece(const pk_model *m, int32_t id) {
-    size_t len;
-    const char *s = pk_piece(m, id, &len), *e = s + len;
+int pk_punct_piece(const char *s, size_t len) {
+    const char *e = s + len;
     if (len >= 3 && !memcmp(s, "\xE2\x96\x81", 3))
         s += 3;
     if (s == e)
@@ -253,44 +248,28 @@ static void marks(const uint32_t *c, size_t nc, int english, word *w) {
         w->shape = NO_VOWEL;
 }
 
-/* The word whose first token is a: its tokens, times and text's marks.
- * 0, or -1 if memory runs out. */
+/* Word a: its times and its text's marks. 0, or -1 if memory runs out. */
 static int describe(sent *s, size_t a, word *w) {
-    const pk_tok *t = s->t;
-    size_t b = a + 1;
-    while (b < s->n && !starts(s->m, t[b].id))
-        b++;
+    const pk_tword *t = &s->w[a];
     memset(w, 0, sizeof *w);
-    w->a = a, w->b = b;
-    w->start = t[a].frame;
-    w->end = w->said = t[b - 1].frame + t[b - 1].dur;
-    for (size_t k = b; k-- > a;)
-        if (!punct_piece(s->m, t[k].id)) {
-            w->said = t[k].frame + t[k].dur;
-            break;
-        }
-    for (size_t k = b; k-- > a;) {
-        size_t len;
-        const char *p = pk_piece(s->m, t[k].id, &len);
-        if (memchr(p, '.', len)) {
-            w->period = t[k].dur;
-            break;
-        }
-    }
-    size_t len;
-    while ((len = pk_text(s->m, t + a, b - a, s->text, s->cap)) >= s->cap) {
-        size_t cap = 2 * s->cap;
-        char *text = realloc(s->text, cap);
-        if (!text)
-            return -1;
-        s->text = text;
+    w->a = a, w->b = a + 1;
+    w->start = t->start;
+    w->end = t->end;
+    w->said = t->said;
+    w->period = t->end - t->said;
+    const char *text = t->text ? t->text : "";
+    const size_t len = strlen(text);
+    if (len + 1 > s->cap) {
+        size_t cap = s->cap;
+        while (cap < len + 1)
+            cap *= 2;
         uint32_t *cp = realloc(s->cp, cap * sizeof *cp);
         if (!cp)
             return -1;
         s->cp = cp, s->cap = cap;
     }
     size_t nc = 0;
-    for (const char *p = s->text, *e = s->text + len; p < e;)
+    for (const char *p = text, *e = text + len; p < e;)
         s->cp[nc++] = utf8(&p, e);
     marks(s->cp, nc, s->english, w);
     return 0;
@@ -303,29 +282,30 @@ static int ends(const sent *s, const word *w, const word *x) {
     if (x->first < 0 && !x->title)
         return 0;
     if (w->mark == '.' && w->shape != PLAIN && (w->shape != NUMBER || s->ordinals)
-        && w->period < PERIOD * s->k && x->start - w->said < PAUSE * s->k)
+        && w->period < PERIOD && x->start - w->said < PAUSE)
         return 0;
     return 1;
 }
 
-/* A sentence from token a0 on, which ran past LONG at the word ending at
- * token b, from frame start: the token its second part starts at, in *at -
- * after the last word ending in , ; : or a dash whose part runs PART_MIN to
- * PART_MAX, else after the word before the longest pause in that span, the
- * later of two the same (pktito-app's Open::part_end, whose first word's
- * pause is a candidate wherever it lies). 0, or -1 if memory runs out. */
-static int part_end(sent *s, size_t a0, size_t b, int32_t start, size_t *at) {
+/* A sentence from word a0 on, which ran past LONG at the word before b,
+ * from `start`: the word its second part starts at, in *at -
+ * after the last word ending in , ; : or a dash that leaves a first part
+ * of PART_MIN to PART_MAX, else after the word before the longest pause in
+ * that span, the last of equals; with no word ending in the span, the
+ * longest pause of all (a first word alone is a candidate wherever its
+ * pause lies). 0, or -1 if memory runs out. */
+static int part_end(sent *s, size_t a0, size_t b, int64_t start, size_t *at) {
     word w, x;
     if (describe(s, a0, &w))
         return -1;
     size_t marked = 0, best = w.b, best_all = w.b;
-    int32_t pause_best = INT32_MIN, pause_all = INT32_MIN;
+    int64_t pause_best = INT64_MIN, pause_all = INT64_MIN;
     int spans = 0;
     for (size_t i = 0; w.b < b; i++, w = x) {
         if (describe(s, w.b, &x))
             return -1;
-        const int span = w.end - start >= PART_MIN * s->k && w.end - start <= PART_MAX * s->k;
-        const int32_t pause = x.start - w.end;
+        const int span = w.end - start >= PART_MIN && w.end - start <= PART_MAX;
+        const int64_t pause = x.start - w.end;
         if (span && w.part)
             marked = w.b;
         if ((span || i == 0) && pause >= pause_best)
@@ -338,28 +318,26 @@ static int part_end(sent *s, size_t a0, size_t b, int32_t start, size_t *at) {
     return 0;
 }
 
-long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *speaker, const char *lang,
-                  int done, pk_sentence *out) {
-    sent s = { .m = m, .t = t, .n = n, .english = lang && !strcmp(lang, "en"),
+long pk_sentences(const pk_tword *t, size_t n, const int32_t *speaker, const char *lang, int done,
+                  pk_sentence *out) {
+    sent s = { .w = t, .n = n, .english = lang && !strcmp(lang, "en"),
                .ordinals = lang && !strcmp(lang, "de"), .cap = 64 };
-    const double per = 0.08 / pk_model_frame_seconds(m);
-    s.k = per > 1 ? (int32_t)(per + 0.5) : 1;
     long k = 0;
     word w, x;
     if (!n)
         return 0;
-    if (!(s.text = malloc(s.cap)) || !(s.cp = malloc(s.cap * sizeof *s.cp)) || describe(&s, 0, &w))
+    if (!(s.cp = malloc(s.cap * sizeof *s.cp)) || describe(&s, 0, &w))
         goto oom;
-    size_t s0 = 0;              /* the open sentence's first token */
-    int32_t start = w.start;
+    size_t s0 = 0;              /* the open sentence's first word */
+    int64_t start = w.start;
     for (;;) {
-        if (w.end - start > LONG * s.k && s0 < w.a) {
+        if (w.end - start > LONG && s0 < w.a) {
             size_t at;
             if (part_end(&s, s0, w.b, start, &at))
                 goto oom;
             out[k++] = (pk_sentence){ (int32_t)s0, (int32_t)(at - s0), PK_SENTENCE_LONG };
             s0 = at;
-            start = t[at].frame;
+            start = t[at].start;
         }
         if (w.b == n) {
             if (done)
@@ -375,11 +353,9 @@ long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *s
         }
         w = x;
     }
-    free(s.text);
     free(s.cp);
     return k;
 oom:
-    free(s.text);
     free(s.cp);
     return -1;
 }

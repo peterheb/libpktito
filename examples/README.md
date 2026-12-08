@@ -40,8 +40,8 @@ way. What every one has to get right:
   their own `pk_*_free`, or `pk_wav_close`.
 - **Memory is the caller's.** The library fills the arrays it is given,
   at the sizes pktito.h states: samples, probabilities, segments, chunks,
-  text. The tokens `pk_asr_run` points at are the transcriber's, and last
-  until its next call. `pk_asr_run_chunks`, which takes a recording's
+  text. What `pk_asr_run` heard (its text, words and tokens) is the
+  transcriber's, and lasts until its next call. `pk_asr_run_chunks`, which takes a recording's
   chunks at once and runs each one's decoder beside the next one's
   encoder, and `pk_asr_transcribe`, the high-level call that does a whole
   recording's VAD, chunks and retries (README, "Transcribing a

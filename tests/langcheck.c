@@ -35,13 +35,13 @@ static char *word(char **s, const char *sep) {
 
 static const char *guess(const char *text) {
     static char buf[4096];
-    pk_capword w[512];
+    pk_tword w[512];
     size_t n = 0;
     snprintf(buf, sizeof buf, "%s", text);
     char *p = buf;
     for (char *t; n < 512 && (t = word(&p, " "));)
-        w[n++] = (pk_capword){ t, 0, 0 };
-    return pk_language(w, n);
+        w[n++] = (pk_tword){ t, 0, 0 };
+    return pk_language_guess(w, n);
 }
 
 static void expect(const char *text, const char *want) {
@@ -124,10 +124,10 @@ static void eval(const char *path) {
         for (int weighted = 1; weighted >= 0; weighted--) {
             long right = 0, wrong = 0, none = 0, total = 0, en_said = 0, en_right = 0, en_texts = 0;
             long confused[LANG_N][LANG_N] = { { 0 } };
-            pk_capword *w = malloc(K[k] * sizeof *w);
+            pk_tword *w = malloc(K[k] * sizeof *w);
             for (size_t l = 0; l < LANG_N; l++)
                 for (size_t at = 0; at + K[k] <= langs[l].n; at += K[k]) {
-                    for (size_t i = 0; i < K[k]; i++) w[i] = (pk_capword){ langs[l].words[at + i], 0, 0 };
+                    for (size_t i = 0; i < K[k]; i++) w[i] = (pk_tword){ langs[l].words[at + i], 0, 0 };
                     int64_t score[LANG_N];
                     int g = winner(score, scores(w, K[k], weighted, score), LANG_MARGIN);
                     total++;

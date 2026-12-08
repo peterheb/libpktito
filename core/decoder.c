@@ -103,7 +103,7 @@ static void joint(pk_asr *a, const float *f, uint32_t *k, uint32_t *di) {
 static int emit(pk_asr *a, uint32_t k, uint32_t t, uint32_t d) {
     if (a->ntoks == a->toks_cap) {
         size_t cap = a->toks_cap ? 2 * a->toks_cap : 256;
-        pk_tok *p = realloc(a->toks, cap * sizeof *p);
+        pk_ftok *p = realloc(a->toks, cap * sizeof *p);
         if (!p)
             return -1;
         a->toks = p;

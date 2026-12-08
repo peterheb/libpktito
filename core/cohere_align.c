@@ -342,7 +342,7 @@ static int no_spaces(const pk_model *m, const char *language, const void *ids, s
  * (token_times): a word's first token starts it and its last ends it.
  * The language is not known here, so text is taken to be without spaces
  * by its letters alone. */
-size_t co_tok_words(const pk_model *m, const pk_tok *t, size_t n, pk_word *out) {
+size_t co_tok_words(const pk_model *m, const pk_ftok *t, size_t n, pk_fword *out) {
     const int each = no_spaces(m, NULL, t, sizeof *t, n);
     size_t k = 0;
     int text = 0;                           /* the open word has a byte written */
@@ -354,7 +354,7 @@ size_t co_tok_words(const pk_model *m, const pk_tok *t, size_t n, pk_word *out) 
         /* a word with nothing written yet, a mark alone or tokens that
          * write nothing, takes what follows it */
         if (k == 0 || (text && (mark || (each && pn)))) {
-            out[k++] = (pk_word){ (int32_t)i, 0, t[i].frame, t[i].frame };
+            out[k++] = (pk_fword){ (int32_t)i, 0, t[i].frame, t[i].frame };
             text = 0;
         }
         if (pn && !text) {
@@ -774,7 +774,7 @@ static void token_times(pk_cohere *c, const uint32_t *ids, size_t n, uint32_t T)
         timed += c->words[i].start >= 0;
     long at = 0;
     for (size_t i = 0; i < n; i++)
-        c->toks[i] = (pk_tok){ (int32_t)ids[i], 0, 0 };
+        c->toks[i] = (pk_ftok){ (int32_t)ids[i], 0, 0 };
     if (!timed) {
         for (size_t i = 0; i < n; i++) {
             c->toks[i].frame = (int32_t)(i * T / (n ? n : 1));

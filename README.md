@@ -1202,7 +1202,7 @@ Netflix and DCMP style guides mark a pause: right whether the speaker
 trailed off, hesitated or broke off, which the times cannot tell apart.
 
 v3 writes 25 languages and does not say which it heard, so for its
-transcripts the English rules follow the words: `pk_language`
+transcripts the English rules follow the words: `pk_language_guess`
 (core/language.c) scores each language by how many of its commonest
 words the transcript uses, a word weighing more the fewer languages share
 it, and answers when one leads by half again. Its table, each language's
@@ -1216,7 +1216,7 @@ names the language too (below, "JSON").
 
 The track is the library's `pk_captions`, which the desktop app's subtitles
 come from too. It takes the words' language: pktito-c gives it "en" for
-v2's words and `pk_language`'s answer for v3's.
+v2's words and `pk_language_guess`'s answer for v3's.
 
 `make check-c` holds it to the spec's own cases (tests/capcheck.c),
 including the nine words that greedy packing cuts 8 + 1 and this cuts 4 + 5,
@@ -1289,17 +1289,18 @@ Two more could be either. Sentences that joined ran past 30 s and were
 broken three more times, once on AliceBench and twice on LibriVox, and one
 break moved.
 
-The tokens' frames count from one start: each chunk's tokens' frames plus
-its `at_frame`, its `at.start` in frames (at.start / 1280, rounded, at 16
-kHz and 80 ms a frame). A sentence's end depends on its own words and the
-word after it alone, so a caller hearing a recording chunk by chunk gets the
-same sentences as from the whole: it passes each chunk's tokens with `done`
-0, which leaves the words after the last end for the next call, passes those
-words again with the next chunk's tokens, and passes `done` 1 with the last.
-`tests/sentcheck` holds it to that at every split of test.wav's tokens.
-`pktito-c FILE` writes its transcript so, a sentence a line as the chunks
-come (core/cli.c), with `lang` NULL for v3 until `pk_language` names the
-words heard so far.
+The words' times count from one start, in milliseconds of the recording:
+`pk_twords` makes them of what a chunk heard and where the chunk starts.
+Each has the end of its letters too (`said`), so what its closing marks
+were given is its end less that. A sentence's end depends on its own words
+and the word after it alone, so a caller hearing a recording chunk by chunk
+gets the same sentences as from the whole: it passes each chunk's words
+with `done` 0, which leaves the words after the last end for the next call,
+passes those words again with the next chunk's, and passes `done` 1 with
+the last. `tests/sentcheck` holds it to that at every split of test.wav's
+words. `pktito-c FILE` writes its transcript so, a sentence a line as the
+chunks come (core/cli.c), with `lang` NULL for v3 until `pk_language_guess`
+names the words heard so far.
 
 ## Who said what
 
@@ -1452,7 +1453,7 @@ heard in, nor past the next word's start: a token's length is the model's
 guess, and a chunk's last word often ran past the chunk with it. The tokens
 under `chunks` keep their own times. `captions` are `--srt`'s cues, line
 for line, each with its speaker. `language` is v2's "en", or what
-`pk_language` says of all of v3's words (above, "Captions"), null when they
+`pk_language_guess` says of all of v3's words (above, "Captions"), null when they
 say too little; v3's sentences are split as its words come, by the
 language the first of them name, which in a recording that changes
 language early is not always the one the document names.
@@ -1520,25 +1521,25 @@ pk_audio x = pk_audio_floats(samples, n_samples); /* 16 kHz mono float in memory
 
 /* the high level: a recording of any length, VAD, chunks and retries done */
 int show(void *arg, const pk_chunk_out *c) {      /* each chunk as it is done */
-    pk_text(m, c->toks, (size_t)c->count, text, sizeof text);
+    puts(c->heard.text);                          /* and c->heard.words, c->heard.toks */
     return stop_wanted;                           /* nonzero stops the run here */
 }
 pk_asr_transcribe(a, &x, NULL, show, arg);       /* NULL: the defaults, 30.72 s chunks */
-/* c->at.start / 16000. + c->toks[i].frame * pk_model_frame_seconds(m): when token i was heard */
+/* (c->at.start + c->heard.words[i].start) / 16000.: when word i was said, in seconds */
 
 /* the low level: NeMo's transcript of exactly these samples */
-const pk_tok *t;
-long n = pk_asr_run(a, samples, n_samples, &t);   /* 16 kHz mono float */
-pk_text(m, t, (size_t)n, text, sizeof text);      /* NeMo's transcript */
-/* t[i].frame * pk_model_frame_seconds(m) is when token i was heard */
+pk_heard h;                                       /* the transcriber's, until its next call */
+long n = pk_asr_run(a, samples, n_samples, NULL, &h);   /* 16 kHz mono float; NULL: nothing asked */
+/* h.text is NeMo's transcript; h.words[i] is bytes [text, text + len) of it, said from
+   sample start to end; h.toks[i].start / 1280 is NeMo's frame for token i */
 
 /* the high level in steps, for a caller who hears the chunks itself */
 pk_steps *s = pk_steps_new(a, &x, NULL);         /* the VAD and the chunks */
 pk_job j;
 pk_chunk_out c;
 while (pk_steps_job(s, &j) == 1) {                /* any transcriber, any thread, any order */
-    n = pk_asr_run(b, samples + j.at.start, (size_t)(j.at.end - j.at.start), &t);
-    if (pk_steps_put(s, &j, t, n) < 0)            /* -1: memory ran out, and the run is over */
+    n = pk_asr_run(b, samples + j.at.start, (size_t)(j.at.end - j.at.start), NULL, &h);
+    if (pk_steps_put(s, &j, &h) < 0)            /* -1: memory ran out, and the run is over */
         break;
     while (pk_steps_take(s, &c) == 1)             /* the chunks in order, as show has them */
         ;
@@ -1551,16 +1552,16 @@ pk_vad_probs(v, frames, n_frames, probs);
 size_t ns = pk_segments(probs, n_frames, 16000, n_samples, &sp, seg, cap);
 long nc = pk_chunks(&x, seg, ns, 30 * 16000, chunk);  /* -1: a read failed, or memory ran out */
 if (nc >= 0)
-    pk_asr_run_chunks(a, &x, chunk, (size_t)nc, show, arg);
+    pk_asr_run_chunks(a, &x, chunk, (size_t)nc, NULL, show, arg);
 /* show has each chunk as above, its decoder run beside the next one's encoder */
 
-pk_capword w[] = { { "Hello", 1000, 1300 }, { "world.", 1400, 1800 } };   /* ms */
+pk_tword w[] = { { "Hello", 1000, 1300, 1300 }, { "world.", 1400, 1800, 1700 } };   /* ms: start, end, its letters' end */
 long nq = pk_captions(w, 2, NULL, "en", 0, cue);   /* NULL: no speakers; "en": English's rules too; 0: the end unknown */
 /* cue[0]: words 0-1, one line, 1000-2000 ms */
 
-/* the chunks' tokens in one array, each frame plus its chunk's at_frame */
-long nsen = pk_sentences(m, toks, ntoks, NULL, "en", 1, sen);   /* NULL: no speakers; "en": the language, or NULL; 1: the last */
-/* sen[0]: toks[sen[0].first] up to toks[sen[0].first + sen[0].n] */
+/* the chunks' words in one array: pk_twords(&c->heard, c->at.start, 16000, buf, cap, w + nw) for each */
+long nsen = pk_sentences(w, nw, NULL, "en", 1, sen);   /* NULL: no speakers; "en": the language, or NULL; 1: the last */
+/* sen[0]: w[sen[0].first] up to w[sen[0].first + sen[0].n] */
 
 /* who speaks when: a diarizer's model, beside the recognizer's */
 pk_model *dm = pk_model_load("models/nemotron-3-diarization.pkf", err, sizeof err);
@@ -1570,8 +1571,8 @@ int keep(void *arg, int64_t row, size_t n, const float *p) {   /* rows [row, row
     return 0;
 }
 pk_diar_run(d, samples, n_samples, keep, arg);    /* or pk_diar_feed piece by piece, then pk_diar_finish */
-pk_speakers(dm, p, rows, 1280, spans, nw, spk);   /* spans: words' samples; 1280, the recognizer's frame */
-/* spk to pk_captions, and a word's to each of its tokens for pk_sentences: a change of speaker ends a cue and a sentence */
+pk_speakers(dm, p, rows, spans, nw, spk);         /* spans: words' samples */
+/* spk to pk_captions and pk_sentences: a change of speaker ends a cue and a sentence */
 size_t nst = pk_speaker_segments(dm, p, rows, st);   /* each speaker's stretches of speech */
 ```
 

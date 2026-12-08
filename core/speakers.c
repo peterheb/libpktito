@@ -46,10 +46,15 @@ static void add_mean(const float *p, size_t S, int64_t r0, int64_t r1, float *av
     }
 }
 
-void pk_speakers(const pk_model *d, const float *p, size_t rows, uint32_t frame, const pk_seg *w, size_t n,
-                 int32_t *out) {
+/* NeMo's frame in samples: Parakeet's encoder frame at 16 kHz, which the
+ * rule above was measured with. For a recognizer whose words are placed by
+ * an alignment and not written a little late, the frame before a word is
+ * not measured. */
+#define FRAME 1280
+
+void pk_speakers(const pk_model *d, const float *p, size_t rows, const pk_seg *w, size_t n, int32_t *out) {
     const size_t S = d->dw.n_spk;
-    const int64_t row = row_samples(d), F = frame;
+    const int64_t row = row_samples(d), F = FRAME;
     /* frame j holds the rows that start in it: rows [ceil(j F / row),
      * ceil((j + 1) F / row)); the frames are those that hold a row */
     const int64_t nf = rows ? ((int64_t)rows - 1) * row / F + 1 : 0;

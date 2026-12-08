@@ -189,7 +189,7 @@ static void chunks_case(fz_input *f) {
 
 static void captions_case(fz_input *f) {
     size_t n = fz_u8(f) % (STATE_MAX_WORDS + 1);
-    pk_capword words[STATE_MAX_WORDS];
+    pk_tword words[STATE_MAX_WORDS];
     pk_cue cues[STATE_MAX_WORDS];
     char text[STATE_MAX_WORDS][32];
     static const char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?'-";
@@ -202,12 +202,12 @@ static void captions_case(fz_input *f) {
         int64_t overlap = i ? fz_u32(f) % 401 : 0;
         int64_t start = at > overlap ? at - overlap : 0;
         int64_t dur = 1 + fz_u32(f) % 5001;
-        words[i] = (pk_capword){ text[i], start, start + dur };
+        words[i] = (pk_tword){ text[i], start, start + dur };
         at = start + dur + fz_u32(f) % 1501;
     }
     const int lang = fz_u8(f) % 3;
     int64_t media_end = fz_u8(f) & 1 ? at + fz_u32(f) % 5001 : 0;
-    long nc = pk_captions(words, n, NULL, lang == 0 ? NULL : lang == 1 ? "en" : pk_language(words, n),
+    long nc = pk_captions(words, n, NULL, lang == 0 ? NULL : lang == 1 ? "en" : pk_language_guess(words, n),
                           media_end, cues);
     FZ_ASSERT(nc >= 0 && (size_t)nc <= n);
     int32_t next = 0;
@@ -221,7 +221,7 @@ static void captions_case(fz_input *f) {
         next += cues[i].n;
     }
     FZ_ASSERT(next == (int32_t)n);
-    (void)pk_language(words, n);
+    (void)pk_language_guess(words, n);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

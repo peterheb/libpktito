@@ -255,7 +255,7 @@ static int punctuated(const char *t) {
 
 typedef struct {
     int32_t n;
-    const pk_capword *w;
+    const pk_tword *w;
     int64_t *s, *e;        /* each word's times, made sound: starts in order, ends after starts */
     int64_t *gsum;         /* graphemes of words [0, k) */
     int32_t *b;            /* a cut at boundary k costs this (the spec's B(k)) */
@@ -412,7 +412,7 @@ static void prepare(graph *g, int english, int64_t media_end) {
     int64_t last = 0;
     g->gsum[0] = 0;
     for (int32_t i = 0; i < g->n; i++) {
-        const pk_capword *w = &g->w[i];
+        const pk_tword *w = &g->w[i];
         g->s[i] = i ? max64(w->start, g->s[i - 1]) : max64(w->start, 0);
         g->e[i] = max64(w->end, g->s[i] + 1);
         last = max64(last, g->e[i]);
@@ -437,7 +437,7 @@ static int earlier(const int32_t *parent, int32_t p, int32_t q, int32_t *tp, int
     return np < nq;
 }
 
-long pk_captions(const pk_capword *w, size_t count, const int32_t *speaker, const char *lang, int64_t media_end,
+long pk_captions(const pk_tword *w, size_t count, const int32_t *speaker, const char *lang, int64_t media_end,
                  pk_cue *out) {
     if (count == 0)
         return 0;

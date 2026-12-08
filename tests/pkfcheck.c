@@ -49,6 +49,8 @@
  * WAV_OUT, if given, gets the 35 s recording the engine checks used, for
  * `make check-c` to put through ./pktito-c as well.
  */
+#include "asr.h"
+#include "cohere.h"
 #include "model.h"
 #include "pkf.h"
 #include "vmath.h"
@@ -996,11 +998,11 @@ static void slim_cases(void) {
             for (size_t i = 0; i < sizeof x / sizeof x[0]; i++)
                 x[i] = 0.1f * sinf(0.05f * (float)i);
             pk_asr *a = pk_asr_new(m, 2);
-            const pk_tok *t;
+            pk_heard t;
             g_cases++;
             if (pk_model_has_encoder(m))
                 FAIL("a slim file: an encoder of its own");
-            else if (!a || pk_asr_run(a, x, sizeof x / sizeof x[0], &t) != -1)
+            else if (!a || pk_asr_run(a, x, sizeof x / sizeof x[0], NULL, &t) != -1)
                 FAIL("a slim file with no accelerator's encoder: pk_asr_run did not refuse");
 #ifdef PK_QNN
             g_cases++;
@@ -1299,11 +1301,11 @@ static float *audio(size_t n) {
 }
 
 /* the text of a run, whole and cut at every size up to it */
-static void text_checks(const pk_model *m, const pk_tok *t, long nt, const char *what) {
-    size_t len = pk_text(m, t, (size_t)nt, NULL, 0);
+static void text_checks(const pk_model *m, const pk_ftok *t, long nt, const char *what) {
+    size_t len = pk_ftext(m, t, (size_t)nt, NULL, 0);
     char *full = malloc(len + 1);
     g_cases++;
-    if (pk_text(m, t, (size_t)nt, full, len + 1) != len || strlen(full) != len
+    if (pk_ftext(m, t, (size_t)nt, full, len + 1) != len || strlen(full) != len
         || !utf8_ok((const unsigned char *)full, len)) {
         FAIL("%s: the text is not %zu bytes of UTF-8", what, len);
         free(full);
@@ -1312,7 +1314,7 @@ static void text_checks(const pk_model *m, const pk_tok *t, long nt, const char 
     char *cut = malloc(len + 2);
     for (size_t cap = 1; cap <= len + 1; cap += 1 + cap / 8) {
         memset(cut, 0x7F, len + 2);
-        pk_text(m, t, (size_t)nt, cut, cap);
+        pk_ftext(m, t, (size_t)nt, cut, cap);
         size_t k = strlen(cut);
         g_cases++;
         if (k >= cap || memcmp(cut, full, k) || !utf8_ok((const unsigned char *)cut, k)
@@ -1323,20 +1325,58 @@ static void text_checks(const pk_model *m, const pk_tok *t, long nt, const char 
     free(full);
 }
 
-static void run(pk_asr *a, const pk_model *m, const float *x, size_t n, const char *what) {
-    const pk_tok *t;
-    long nt = pk_asr_run(a, x, n, &t);
+/* What was heard, whole: its text UTF-8 of the length it says, each word
+ * a stretch of the text after the last word's, with its tokens and their
+ * times; every token in a word */
+static int heard_whole(const pk_heard *h, const char *what) {
     g_cases++;
-    if (nt < 0) {
+    if (!h->text || strlen(h->text) != h->text_len || !utf8_ok((const unsigned char *)h->text, h->text_len)) {
+        FAIL("%s: what was heard has no text of its length in UTF-8", what);
+        return 0;
+    }
+    long tok = 0;
+    int32_t at = 0;
+    for (long i = 0; i < h->n_words; i++) {
+        const pk_word *w = &h->words[i];
+        g_cases++;
+        if (w->text < at || w->len < 0 || (size_t)w->text + (size_t)w->len > h->text_len || w->tok != tok || w->ntok <= 0
+            || w->tok + w->ntok > h->n_toks || w->start < 0 || w->said < w->start || w->end < w->said
+            || !utf8_ok((const unsigned char *)h->text + w->text, (size_t)w->len)) {
+            FAIL("%s: word %ld of what was heard", what, i);
+            return 0;
+        }
+        at = w->text + w->len;
+        tok += w->ntok;
+    }
+    g_cases++;
+    if (tok != h->n_toks) {
+        FAIL("%s: %ld of %ld tokens are in words", what, tok, h->n_toks);
+        return 0;
+    }
+    return 1;
+}
+
+static void run(pk_asr *a, const pk_model *m, const float *x, size_t n, const char *what) {
+    pk_heard h;
+    long nt = pk_asr_run(a, x, n, NULL, &h);
+    g_cases++;
+    if (nt < 0 || nt != h.n_toks) {
         FAIL("%s: pk_asr_run failed", what);
         return;
     }
-    for (long i = 0; i < nt; i++)
-        if (t[i].id < 0 || t[i].id >= (int32_t)m->vocab || t[i].frame < 0 || t[i].dur < 0) {
-            FAIL("%s: token %ld is %d at frame %d for %d", what, i, t[i].id, t[i].frame, t[i].dur);
+    pk_ftok *t = malloc(((size_t)nt + 1) * sizeof *t);
+    for (long i = 0; i < nt; i++) {
+        if (h.toks[i].id < 0 || h.toks[i].id >= (int32_t)m->vocab || h.toks[i].start < 0
+            || h.toks[i].end < h.toks[i].start) {
+            FAIL("%s: token %ld is %d from %d to %d", what, i, h.toks[i].id, h.toks[i].start, h.toks[i].end);
+            free(t);
             return;
         }
-    text_checks(m, t, nt, what);
+        t[i] = (pk_ftok){ h.toks[i].id, 0, 0 };
+    }
+    if (heard_whole(&h, what))
+        text_checks(m, t, nt, what);
+    free(t);
 }
 
 static void engine_cases(const pk_model *m, int deep) {
@@ -1396,7 +1436,7 @@ static void engine_cases(const pk_model *m, int deep) {
     if (!len || !utf8_ok((const unsigned char *)p, len)) FAIL("pk_piece(5)");
 
     /* every piece, alone and in runs, through the text */
-    pk_tok t[64];
+    pk_ftok t[64];
     for (uint32_t i = 0; i < m->vocab; i++) {
         t[0].id = (int32_t)i;
         t[0].frame = t[0].dur = 0;
@@ -1834,7 +1874,7 @@ static void speakers_cases(const pk_model *m) {
     for (size_t i = 0; i < n; i++)
         at[i] = (pk_seg){ w[i].start, w[i].end };
     for (int which = 0; which < 2; which++) {
-        pk_speakers(m, which ? q : p, R, (uint32_t)F, at, n, out);
+        pk_speakers(m, which ? q : p, R, at, n, out);
         for (size_t i = 0; i < n; i++)
             if (w[i].which == which) {
                 g_cases++;
@@ -1842,7 +1882,7 @@ static void speakers_cases(const pk_model *m) {
                     FAIL("pk_speakers, %s: speaker %d, not %d", w[i].what, (int)out[i], w[i].want);
             }
     }
-    pk_speakers(m, p, 0, (uint32_t)F, at, n, out);
+    pk_speakers(m, p, 0, at, n, out);
     for (size_t i = 0; i < n; i++) {
         g_cases++;
         if (out[i])
@@ -2354,7 +2394,7 @@ static void cohere_run_checks(pk_cohere *c, const pk_model *m, const float *x, s
             t = any;
         }
         o.language = langs[pass % 3];
-        const pk_tok *toks;
+        const pk_ftok *toks;
         const pk_cohere_word *w;
         const long nw = pk_cohere_align(c, &o, t, count, &toks, &w);
         g_cases++;
@@ -2419,20 +2459,30 @@ static void cohere_engine_cases(const pk_model *m, int deep) {
         pk_cohere_opts o;
         pk_cohere_defaults(&o);
         const uint32_t *ids;
-        const pk_tok *got, *want = NULL;
+        const pk_ftok *want = NULL;
+        pk_heard got;
         const long n = pk_cohere_run(c, y, 4 * 16000, &o, &ids);
         if (n > 0)
             pk_cohere_align(c, &o, ids, (size_t)n, &want, NULL);
         g_cases++;
-        if (!a || pk_asr_run(a, y, 4 * 16000, &got) != n || (n > 0 && want && memcmp(got, want, (size_t)n * sizeof *got)))
+        int differ = !a || pk_asr_run(a, y, 4 * 16000, NULL, &got) != n;
+        for (long i = 0; !differ && want && i < n; i++)
+            differ = got.toks[i].id != want[i].id || got.toks[i].start != 160 * want[i].frame
+                     || got.toks[i].end != 160 * (want[i].frame + want[i].dur);
+        if (differ)
             FAIL("pk_asr_run and the engine differ");
+        if (!differ)
+            heard_whole(&got, "a Cohere model's transcriber");
         char err[128];
         const pk_ask xx = { "xx", NULL, PK_STYLE_DEFAULT }, ctx = { NULL, "words", PK_STYLE_DEFAULT },
                      ja = { "ja", NULL, PK_STYLE_CLEAN };
         pk_model_caps caps;
         pk_model_caps_get(m, &caps);
         g_cases++;
-        if (!a || pk_asr_ask(a, &xx) != -1 || pk_asr_ask(a, &ctx) != -1 || pk_asr_ask(a, &ja) != (pk_cohere_language(m, "ja") ? 0 : -1) || pk_asr_ask(a, NULL)
+        if (!a || pk_asr_run(a, y, 16000, &xx, &got) != -1 || pk_asr_run(a, y, 16000, &ctx, &got) != -1
+            || (pk_asr_run(a, y, 16000, &ja, &got) < 0) != (pk_asr_check(m, &ja, NULL, 0) != 0)
+            || (!pk_asr_check(m, &ja, NULL, 0) && (!got.language || strcmp(got.language, "ja")))
+            || pk_asr_run(a, y, 16000, NULL, &got) < 0 || got.language
             || pk_asr_check(m, &xx, err, sizeof err) != -1 || !err[0] || caps.task != PK_TASK_ASR || !caps.streams
             || !caps.takes_language || strcmp(caps.family, "cohere-asr") || strlen(caps.id) != 64
             || pk_asr_set_gpu(a, 1) != -1)

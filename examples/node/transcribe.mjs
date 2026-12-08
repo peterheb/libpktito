@@ -49,7 +49,17 @@ koffi.struct("pk_seg_params", {
   min_silence_at_max_speech_ms: "double",
   use_max_poss_sil_at_max_speech: "int",
 });
-koffi.struct("pk_tok", { id: "int32_t", frame: "int32_t", dur: "int32_t" });
+// What was heard in a stretch: its text, and its words and tokens, which
+// this example leaves as the pointers they are
+koffi.struct("pk_heard", {
+  text: "const char *",
+  text_len: "size_t",
+  language: "const char *",
+  words: "void *",
+  n_words: "long",
+  toks: "void *",
+  n_toks: "long",
+});
 // A recording as the library reads it, a stretch at a time through read;
 // pk_audio_floats makes one over samples in memory, which must outlive it.
 // (wait is for a recording still being read; none for one in memory).
@@ -95,12 +105,9 @@ const pk = {
     "int pk_asr_use_encoder(pk_asr *a, const char *path, char *err, size_t errlen)",
   ),
   asr_run: lib.func(
-    "long pk_asr_run(pk_asr *a, const float *x, size_t n, _Out_ const pk_tok **toks)",
+    "long pk_asr_run(pk_asr *a, const float *x, size_t n, void *ask, _Out_ pk_heard *out)",
   ),
   asr_free: lib.func("void pk_asr_free(pk_asr *a)"),
-  text: lib.func(
-    "size_t pk_text(const pk_model *m, const pk_tok *t, size_t n, char *out, size_t cap)",
-  ),
 };
 const PK_VAD_SAMPLES = 512;
 
@@ -174,21 +181,19 @@ function main(argv) {
     console.error(`${argv[2]}: ${cstr(err)}`);
     return 1;
   }
-  const t = [null];
-  const text = Buffer.alloc(65536);
+  const heard = {};
   for (let i = 0; i < nc; i++) {
     const start = Number(chunk[2 * i]),
       end = Number(chunk[2 * i + 1]);
-    const nt = pk.asr_run(a, x.subarray(start, end), end - start, t);
+    const nt = pk.asr_run(a, x.subarray(start, end), end - start, null, heard);
     if (nt < 0) {
       console.error(
         "no transcript: out of memory, or the encoder could not run (a slim model has none of its own)",
       );
       return 1;
     }
-    pk.text(m, t[0], nt, text, text.length);
     process.stdout.write(
-      `${(start / rate).toFixed(2)} ${(end / rate).toFixed(2)} ${cstr(text)}\n`,
+      `${(start / rate).toFixed(2)} ${(end / rate).toFixed(2)} ${heard.text}\n`,
     );
   }
   pk.asr_free(a);

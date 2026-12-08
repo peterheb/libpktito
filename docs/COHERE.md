@@ -268,9 +268,9 @@ Not tried:
 ## What a merge still needs
 
 - The transcriber is pk_asr, as any recognizer's (docs/API-1.0.md):
-  pk_asr_new takes this model, pk_asr_ask its language and style, and its
-  tokens carry the alignment's times in frames of 10 ms
-  (pk_model_frame_seconds). So --json, --speakers, --stream, sentences and
+  pk_asr_new takes this model, pk_asr_run a pk_ask with its language and
+  style, and what it hears is a pk_heard as Parakeet's, its words' times
+  the alignment's, in samples (multiples of 160, 10 ms). So --json, --speakers, --stream, sentences and
   subtitles are the CLI's one path, and tests/data/test.cohere-nano.json
   is ref's document, which avx512-vnni (9950X) and neon-sme (M4 Pro) write
   byte for byte, 2026-12-07. Still this family's alone: pktito-c bench's

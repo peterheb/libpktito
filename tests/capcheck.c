@@ -34,14 +34,14 @@ typedef struct {
     uint8_t safe[MAXW + 1], cut[MAXW + 1], turn[MAXW + 1];
 } tgraph;
 
-static void make_spk(tgraph *t, const pk_capword *w, const int32_t *spk, int n, int english, int64_t media_end) {
+static void make_spk(tgraph *t, const pk_tword *w, const int32_t *spk, int n, int english, int64_t media_end) {
     memset(t, 0, sizeof *t);
     t->g = (graph){ .n = n, .w = w, .s = t->s, .e = t->e, .gsum = t->gsum, .b = t->b, .csum = t->csum,
                     .safe = t->safe, .cut = t->cut, .spk = spk, .turn = t->turn };
     prepare(&t->g, english, media_end);
 }
 
-static void make(tgraph *t, const pk_capword *w, int n, int english, int64_t media_end) {
+static void make(tgraph *t, const pk_tword *w, int n, int english, int64_t media_end) {
     make_spk(t, w, NULL, n, english, media_end);
 }
 
@@ -65,19 +65,19 @@ static void fixtures(void) {
 
     /* basic phrase: one cue 1000-2000, "Hello world.", 12 characters (the
      * spec writes its words text,start,end) */
-    pk_capword basic[] = { { "Hello", 1000, 1300 }, { "world.", 1400, 1800 } };
+    pk_tword basic[] = { { "Hello", 1000, 1300 }, { "world.", 1400, 1800 } };
     long n = pk_captions(basic, 2, NULL, "en", 4000, c);
     CHECK(n == 1 && c[0].start == 1000 && c[0].end == 2000 && c[0].chars == 12 && c[0].line2 == 0 && !c[0].flags,
           "basic phrase: %ld cues, %lld-%lld, %d characters", n, (long long)c[0].start, (long long)c[0].end, c[0].chars);
 
     /* a required pause: two cues 1000-2000 and 3000-4000 */
-    pk_capword pause[] = { { "Hello.", 1000, 1600 }, { "Again.", 3000, 3600 } };
+    pk_tword pause[] = { { "Hello.", 1000, 1600 }, { "Again.", 3000, 3600 } };
     n = pk_captions(pause, 2, NULL, "en", 5000, c);
     CHECK(n == 2 && c[0].start == 1000 && c[0].end == 2000 && c[1].start == 3000 && c[1].end == 4000,
           "required pause: %ld cues", n);
 
     /* a short reply on its own: the minimum-duration tail, 800 ms after speech */
-    pk_capword yes[] = { { "Yes.", 1000, 1200 } };
+    pk_tword yes[] = { { "Yes.", 1000, 1200 } };
     n = pk_captions(yes, 1, NULL, "en", 4000, c);
     CHECK(n == 1 && c[0].start == 1000 && c[0].end == 2000 && !c[0].flags, "short reply: %lld-%lld",
           (long long)c[0].start, (long long)c[0].end);
@@ -88,7 +88,7 @@ static void fixtures(void) {
 
     /* rapid speech: no readable track, every word kept; the three as one cue
      * are 32 characters in 450 ms, 71.1 a second */
-    pk_capword rapid[] = { { "abcdefghij", 0, 150 }, { "abcdefghij", 150, 300 }, { "abcdefghij", 300, 450 } };
+    pk_tword rapid[] = { { "abcdefghij", 0, 150 }, { "abcdefghij", 150, 300 }, { "abcdefghij", 300, 450 } };
     n = pk_captions(rapid, 3, NULL, "en", 450, c);
     int kept = 0, slow = 1;
     for (long k = 0; k < n; k++) {
@@ -104,7 +104,7 @@ static void fixtures(void) {
     /* two full lines: 42 / 42, 85 characters, 0-5200; not refused by a sum of 84 */
     static char w42[43];
     memset(w42, 'a', 42);
-    pk_capword full[] = { { w42, 0, 2500 }, { w42, 2500, 5000 } };
+    pk_tword full[] = { { w42, 0, 2500 }, { w42, 2500, 5000 } };
     make(&t, full, 2, 1, 6000);
     ed = cand(&t, 0, 2);
     CHECK(ed.ok && ed.line2 == 1 && ed.chars == 85 && ed.end == 5200, "two full lines: line2 %d, %d characters, end %lld",
@@ -114,26 +114,26 @@ static void fixtures(void) {
     const int64_t gaps[] = { 249, 250, 499, 500, 999, 1000 };
     const int32_t costs[] = { 60, 40, 40, 10, 10, 10 }, crosses[] = { 0, 30, 30, 80, 80, 80 };
     for (int k = 0; k < 6; k++) {
-        pk_capword two[] = { { "x", 0, 100 }, { "y", 100 + gaps[k], 200 + gaps[k] } };
+        pk_tword two[] = { { "x", 0, 100 }, { "y", 100 + gaps[k], 200 + gaps[k] } };
         make(&t, two, 2, 0, 0);
         CHECK(t.b[1] == costs[k] && t.csum[1] == crosses[k] && t.cut[1] == (gaps[k] >= 1000),
               "pause of %lld ms: cost %d, cross %lld, cut %d", (long long)gaps[k], t.b[1], (long long)t.csum[1], t.cut[1]);
     }
 
     /* no detector: the word gap is the pause, 1600 ms, required */
-    pk_capword gonow[] = { { "Go", 0, 200 }, { "now.", 1800, 2200 } };
+    pk_tword gonow[] = { { "Go", 0, 200 }, { "now.", 1800, 2200 } };
     make(&t, gonow, 2, 1, 0);
     CHECK(t.cut[1], "Go now.: the 1600 ms gap is a required cut");
 
     /* an overlap chain: no cut after A or B, a cut after C; A-C's audio ends at 2000 */
-    pk_capword chain[] = { { "A", 0, 2000 }, { "B", 500, 700 }, { "C", 1000, 1300 }, { "D", 2100, 2400 } };
+    pk_tword chain[] = { { "A", 0, 2000 }, { "B", 500, 700 }, { "C", 1000, 1300 }, { "D", 2100, 2400 } };
     make(&t, chain, 4, 1, 0);
     ed = cand(&t, 0, 3);
     CHECK(!t.safe[1] && !t.safe[2] && t.safe[3] && ed.ok && ed.end == 2100, "overlap chain: safe %d %d %d, A-C ends %lld",
           t.safe[1], t.safe[2], t.safe[3], (long long)ed.end);
 
     /* touching ends: a boundary; a millisecond's overlap: none */
-    pk_capword touch[] = { { "A", 0, 300 }, { "B", 300, 600 } };
+    pk_tword touch[] = { { "A", 0, 300 }, { "B", 300, 600 } };
     make(&t, touch, 2, 1, 0);
     CHECK(t.safe[1], "touching ends: a boundary");
     touch[0].end = 301;
@@ -143,7 +143,7 @@ static void fixtures(void) {
     /* a 43-grapheme word: no layout holds it; a cue of its own, forced, whole */
     static char w43[44];
     memset(w43, 'a', 43);
-    pk_capword longw[] = { { w43, 0, 1000 } };
+    pk_tword longw[] = { { w43, 0, 1000 } };
     n = pk_captions(longw, 1, NULL, "en", 0, c);
     CHECK(n == 1 && c[0].n == 1 && c[0].chars == 43 && (c[0].flags & PK_CUE_FORCED), "a 43-grapheme word: forced");
 
@@ -151,7 +151,7 @@ static void fixtures(void) {
     static char w30[31], w20[21];
     memset(w30, 'a', 30);
     memset(w20, 'a', 20);
-    pk_capword lengths[] = { { w30, 0, 1000 }, { w30, 1000, 2000 }, { w20, 2000, 3000 } };
+    pk_tword lengths[] = { { w30, 0, 1000 }, { w30, 1000, 2000 }, { w20, 2000, 3000 } };
     make(&t, lengths, 3, 0, 0);
     CHECK(!cand(&t, 0, 3).ok, "30, 30, 20: no cue holds all three");
     n = pk_captions(lengths, 3, NULL, NULL, 0, c);
@@ -167,7 +167,7 @@ static void fixtures(void) {
     for (int k = 0; k < 43; k++)
         memcpy(acc43 + 3 * k, "e\xCC\x81", 3);
     memcpy(acc42, acc43, 42 * 3);
-    pk_capword a42[] = { { acc42, 0, 3000 } }, a43[] = { { acc43, 0, 3000 } };
+    pk_tword a42[] = { { acc42, 0, 3000 } }, a43[] = { { acc43, 0, 3000 } };
     n = pk_captions(a42, 1, NULL, NULL, 0, c);
     CHECK(n == 1 && c[0].chars == 42 && !(c[0].flags & PK_CUE_FORCED), "42 accented e's fit a line");
     n = pk_captions(a43, 1, NULL, NULL, 0, c);
@@ -196,7 +196,7 @@ static void fixtures(void) {
         { "so,", "next", 1, 300, 0, 30 },     /* a comma at a weak one */
     };
     for (size_t k = 0; k < sizeof costs53 / sizeof *costs53; k++) {
-        pk_capword two[] = { { costs53[k].before, 0, 300 }, { costs53[k].after, 300 + costs53[k].gap, 600 + costs53[k].gap } };
+        pk_tword two[] = { { costs53[k].before, 0, 300 }, { costs53[k].after, 300 + costs53[k].gap, 600 + costs53[k].gap } };
         make(&t, two, 2, costs53[k].english, 0);
         CHECK(t.b[1] == costs53[k].b && t.csum[1] == costs53[k].cross, "%s | %s: B %d, cross %lld, not %d and %d",
               costs53[k].before, costs53[k].after, t.b[1], (long long)t.csum[1], costs53[k].b, costs53[k].cross);
@@ -206,7 +206,7 @@ static void fixtures(void) {
      * end at its last word: V 4 x ceil(400^2 / 1000) = 640 for its 400 ms
      * short of a second; Q 40 + 60 to cross the sentence's end + 4 x
      * ceil(600 / 100) = 124, short of the easy 1200 ms */
-    pk_capword yesno[] = { { "Yes.", 0, 300 }, { "No.", 300, 600 } };
+    pk_tword yesno[] = { { "Yes.", 0, 300 }, { "No.", 300, 600 } };
     make(&t, yesno, 2, 1, 0);
     ed = cand(&t, 0, 2);
     CHECK(ed.ok && ed.end == 600 && ed.v == 640 && ed.q == 124, "Yes. No.: end %lld, V %lld, Q %lld",
@@ -215,7 +215,7 @@ static void fixtures(void) {
     /* test.wav's cue at 51 s: "to" is the rest of "going to", and the line
      * breaks before the object, 24 / 23, by 60 + 1 + 2 = 63 against 60 + 7
      * for 11 / 36 before "to" */
-    pk_capword tax[] = { { "Who's", 51030, 51350 }, { "going", 51350, 51510 }, { "to", 51510, 51590 },
+    pk_tword tax[] = { { "Who's", 51030, 51350 }, { "going", 51350, 51510 }, { "to", 51510, 51590 },
                          { "implement", 51590, 52070 }, { "a", 52070, 52230 }, { "4%", 52230, 52630 },
                          { "global", 52790, 53350 }, { "wealth", 53350, 53910 }, { "tax?", 53910, 54710 } };
     make(&t, tax, 9, 1, 0);
@@ -226,7 +226,7 @@ static void fixtures(void) {
     /* the pause marker: cut at a pause in mid-sentence, a cue is flagged
      * for its ellipsis, which it counts; not after punctuation, at a pause
      * too short to cut at, or at the recording's end */
-    pk_capword soi[] = { { "So", 54710, 55030 }, { "I", 55030, 55350 }, { "when", 56550, 56800 }, { "I", 56800, 56900 },
+    pk_tword soi[] = { { "So", 54710, 55030 }, { "I", 55030, 55350 }, { "when", 56550, 56800 }, { "I", 56800, 56900 },
                          { "think.", 56900, 57400 } };
     n = pk_captions(soi, 5, NULL, "en", 60000, c);
     CHECK(n == 2 && c[0].n == 2 && (c[0].flags & PK_CUE_PAUSE) && c[0].chars == 5 && !(c[1].flags & PK_CUE_PAUSE),
@@ -238,11 +238,11 @@ static void fixtures(void) {
     soi[2].start = 56300;
     n = pk_captions(soi, 5, NULL, "en", 60000, c);
     CHECK(!(c[0].flags & PK_CUE_PAUSE), "a pause under a second is not cut at: no ellipsis");
-    pk_capword tail[] = { { "and", 0, 300 }, { "then", 300, 700 } };
+    pk_tword tail[] = { { "and", 0, 300 }, { "then", 300, 700 } };
     n = pk_captions(tail, 2, NULL, "en", 5000, c);
     CHECK(n == 1 && !(c[0].flags & PK_CUE_PAUSE), "the recording's end: no ellipsis");
     /* 42 graphemes before the pause fit a line, but not with the ellipsis */
-    pk_capword w42p[] = { { w42, 0, 2500 }, { "next.", 4000, 4500 } };
+    pk_tword w42p[] = { { w42, 0, 2500 }, { "next.", 4000, 4500 } };
     make(&t, w42p, 2, 1, 6000);
     ed = cand(&t, 0, 1);
     CHECK(ed.ok && ed.chars == 43 && (ed.flags & PK_CUE_FORCED) && (ed.flags & PK_CUE_PAUSE),
@@ -253,7 +253,7 @@ static void fixtures(void) {
     CHECK(ed.ok && ed.chars == 2 && (ed.flags & PK_CUE_PAUSE), "a word cut at a pause: 2 characters, flagged");
 
     /* English: no cue ends on "the" */
-    pk_capword store[] = { { "I", 0, 200 }, { "went", 200, 500 }, { "to", 500, 600 }, { "the", 600, 700 }, { "store.", 700, 1100 } };
+    pk_tword store[] = { { "I", 0, 200 }, { "went", 200, 500 }, { "to", 500, 600 }, { "the", 600, 700 }, { "store.", 700, 1100 } };
     make(&t, store, 5, 1, 0);
     CHECK(t.b[4] >= 300, "English: a cut after \"the\" costs %d", t.b[4]);
     make(&t, store, 5, 0, 0);
@@ -261,14 +261,14 @@ static void fixtures(void) {
 
     /* gap closing: a gap of 249 ms to the next cue is closed, 250 is not */
     for (int64_t gap = 249; gap <= 250; gap++) {
-        pk_capword hi[] = { { "Hi.", 0, 800 }, { "There.", 1000 + gap, 1500 + gap } };
+        pk_tword hi[] = { { "Hi.", 0, 800 }, { "There.", 1000 + gap, 1500 + gap } };
         make(&t, hi, 2, 1, 0);
         ed = cand(&t, 0, 1);
         CHECK(ed.ok && ed.end == (gap < 250 ? 1000 + gap : 1000), "a gap of %lld: ends %lld", (long long)gap, (long long)ed.end);
     }
 
     /* unsound times are made sound, not refused: a track still */
-    pk_capword bad[] = { { "b", 500, 400 }, { "a", 300, 300 }, { "c", 900, 1200 } };
+    pk_tword bad[] = { { "b", 500, 400 }, { "a", 300, 300 }, { "c", 900, 1200 } };
     n = pk_captions(bad, 3, NULL, "en", 0, c);
     CHECK(n >= 1 && c[n - 1].first + c[n - 1].n == 3, "unsound times: %ld cues", n);
     CHECK(pk_captions(bad, 0, NULL, "en", 0, c) == 0, "no words: no cues");
@@ -277,9 +277,9 @@ static void fixtures(void) {
 /* ------------------------------------------------------------------ 11.3 --- */
 
 static void greedy(void) {
-    pk_capword w[9];
+    pk_tword w[9];
     for (int k = 0; k < 9; k++)
-        w[k] = (pk_capword){ "abcdefgh", 500 * k, 500 * k + 500 };
+        w[k] = (pk_tword){ "abcdefgh", 500 * k, 500 * k + 500 };
     pk_cue c[9];
     long n = pk_captions(w, 9, NULL, "en", 4500, c);
     tgraph t;
@@ -312,7 +312,7 @@ static int same_cues(const pk_cue *a, long na, const pk_cue *b, long nb) {
 static void speakers(void) {
     pk_cue c[MAXW], o[MAXW];
     /* a change of speaker ends a cue, with no ellipsis of its own */
-    pk_capword hw[] = { { "Hello", 1000, 1300 }, { "world.", 1400, 1800 } };
+    pk_tword hw[] = { { "Hello", 1000, 1300 }, { "world.", 1400, 1800 } };
     const int32_t two[] = { 0, 1 }, same[] = { 3, 3 };
     long n = pk_captions(hw, 2, two, "en", 4000, c);
     CHECK(n == 2 && c[0].n == 1 && c[1].first == 1 && !(c[0].flags & PK_CUE_PAUSE) && c[0].end <= c[1].start,
@@ -321,12 +321,12 @@ static void speakers(void) {
     long no = pk_captions(hw, 2, NULL, "en", 4000, o);
     CHECK(same_cues(c, n, o, no), "one speaker: not the cues without speakers");
     /* words said over each other: no cue may end between them, so none does */
-    pk_capword over[] = { { "Hello", 1000, 1500 }, { "world.", 1400, 1800 } };
+    pk_tword over[] = { { "Hello", 1000, 1500 }, { "world.", 1400, 1800 } };
     n = pk_captions(over, 2, two, "en", 4000, c);
     no = pk_captions(over, 2, NULL, "en", 4000, o);
     CHECK(same_cues(c, n, o, no) && n == 1, "a change of speaker over a word: %ld cues", n);
     /* a pause of a second or more mid-sentence keeps its ellipsis */
-    pk_capword so[] = { { "So", 1000, 1200 }, { "I", 1300, 1400 }, { "yes.", 2600, 2900 } };
+    pk_tword so[] = { { "So", 1000, 1200 }, { "I", 1300, 1400 }, { "yes.", 2600, 2900 } };
     const int32_t turn[] = { 0, 0, 1 };
     n = pk_captions(so, 3, turn, "en", 5000, c);
     no = pk_captions(so, 3, NULL, "en", 5000, o);
@@ -398,7 +398,7 @@ static const char *const VOCAB[] = { "the", "to", "and", "of", "Dr.", "J.", "wai
 
 static void random_tracks(void) {
     char text[MAXW][24];
-    pk_capword w[MAXW];
+    pk_tword w[MAXW];
     pk_cue c[MAXW];
     int32_t spk[MAXW], one[MAXW];
     tgraph t;
@@ -413,7 +413,7 @@ static void random_tracks(void) {
             if (k)
                 at += gap;
             const int64_t start = at < 0 ? 0 : at, len = 30 + rnd(rnd(4) ? 700 : 3000);
-            w[k] = (pk_capword){ text[k], start, start + len };
+            w[k] = (pk_tword){ text[k], start, start + len };
             at = start + len;
         }
         const int64_t media_end = rnd(3) ? 0 : at + rnd(2000);
@@ -486,12 +486,12 @@ static void random_tracks(void) {
 /* a long transcript, timed */
 static void long_track(void) {
     enum { N = 20000 };
-    static pk_capword w[N];
+    static pk_tword w[N];
     static pk_cue c[N];
     int64_t at = 0;
     for (int k = 0; k < N; k++) {
         const int64_t len = 120 + rnd(400);
-        w[k] = (pk_capword){ VOCAB[rnd(sizeof VOCAB / sizeof *VOCAB)], at, at + len };
+        w[k] = (pk_tword){ VOCAB[rnd(sizeof VOCAB / sizeof *VOCAB)], at, at + len };
         at += len + (rnd(8) ? rnd(150) : rnd(1500));
     }
     clock_t t0 = clock();

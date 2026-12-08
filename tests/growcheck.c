@@ -1,7 +1,7 @@
 /* growcheck [--all] [--npu ENCODER] MODEL WAV...: pk_asr_transcribe of a recording still
  * being read (pk_audio's n < 0 and wait) against the same recording read
  * whole. Each chunk's final tokens are the whole recording's, bit for bit,
- * its place and at_frame too, however much of the recording is there at
+ * its place too, however much of the recording is there at
  * each wait: no more than was asked for, all of it, or any amount between;
  * with and without the retry and the context, at two chunk lengths, on
  * every core (with lanes, where there are eight) and on one thread. A
@@ -31,7 +31,6 @@ typedef struct {
     pk_seg at[MOST];
     pk_tok *t[MOST];
     long nt[MOST];
-    int32_t at_frame[MOST];
     int times[MOST], provisional[MOST], retried[MOST];
     int counted;                /* a first coming had its n: the recording ended before its first chunk was cut */
     int order_ok, late_ok, counts_ok;
@@ -61,11 +60,11 @@ static int on_out(void *arg, const pk_chunk_out *c) {
         s->counts_ok &= c->n == 0 && c->total == 0;
     s->times[i]++;
     free(s->t[i]);
-    s->t[i] = malloc(((size_t)c->count + 1) * sizeof *c->toks);
-    memcpy(s->t[i], c->toks, (size_t)c->count * sizeof *c->toks);
-    s->nt[i] = c->count;
+    s->t[i] = malloc(((size_t)c->heard.n_toks + 1) * sizeof *c->heard.toks);
+    if (c->heard.n_toks)
+        memcpy(s->t[i], c->heard.toks, (size_t)c->heard.n_toks * sizeof *c->heard.toks);
+    s->nt[i] = c->heard.n_toks;
     s->at[i] = c->at;
-    s->at_frame[i] = c->at_frame;
     s->retried[i] = c->retried;
     s->n = i + 1 > s->n ? i + 1 : s->n;
     return s->stop_after && s->calls == s->stop_after;
@@ -83,7 +82,7 @@ static int same(const seen *a, const seen *b) {
         return 0;
     for (size_t i = 0; i < a->n; i++)
         if (a->nt[i] != b->nt[i] || a->at[i].start != b->at[i].start || a->at[i].end != b->at[i].end
-            || a->at_frame[i] != b->at_frame[i] || a->retried[i] != b->retried[i]
+            || a->retried[i] != b->retried[i]
             || memcmp(a->t[i], b->t[i], (size_t)a->nt[i] * sizeof *a->t[i]))
             return 0;
     return 1;

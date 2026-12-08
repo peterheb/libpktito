@@ -146,7 +146,7 @@ static long entry(const char *w) {
 
 /* Each language's score for words [0, n), into score[LANG_N], weighted or
  * every common word 100; the number of words, punctuation alone not one. */
-static size_t scores(const pk_capword *w, size_t n, int weighted, int64_t *score) {
+static size_t scores(const pk_tword *w, size_t n, int weighted, int64_t *score) {
     memset(score, 0, LANG_N * sizeof *score);
     size_t words = 0;
     char buf[WORD_MAX];
@@ -177,7 +177,7 @@ static int winner(const int64_t *score, size_t words, int64_t margin) {
     return (int)best;
 }
 
-const char *pk_language(const pk_capword *w, size_t n) {
+const char *pk_language_guess(const pk_tword *w, size_t n) {
     int64_t score[LANG_N];
     int l = winner(score, scores(w, n, 1, score), LANG_MARGIN);
     return l < 0 ? NULL : PK_LANG_CODES[l];

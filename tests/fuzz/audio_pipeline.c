@@ -42,68 +42,52 @@ static int duration_ok(int32_t d) {
     return 0;
 }
 
-static void check_text(const pk_tok *tok, size_t n) {
-    size_t len = pk_text(model, tok, n, NULL, 0);
-    FZ_ASSERT(len <= 16 * 1024 * 1024);
-    char *full = malloc(len + 2), *cut = malloc(len + 2);
-    FZ_ASSERT(full && cut);
-    FZ_ASSERT(pk_text(model, tok, n, full, len + 1) == len);
-    FZ_ASSERT(strlen(full) == len && fz_utf8(full, len));
-    static const size_t fixed[] = { 0, 1, 2, 7, 31 };
-    for (size_t i = 0; i < sizeof fixed / sizeof fixed[0] + 1; i++) {
-        size_t cap = i < sizeof fixed / sizeof fixed[0] ? fixed[i] : len / 2 + 1;
-        if (cap > len + 1)
-            cap = len + 1;
-        memset(cut, 0x5a, len + 2);
-        FZ_ASSERT(pk_text(model, tok, n, cut, cap) == len);
-        if (cap) {
-            size_t got = strlen(cut);
-            FZ_ASSERT(got < cap && got <= len && !memcmp(cut, full, got) && fz_utf8(cut, got));
-            FZ_ASSERT((unsigned char)cut[cap] == 0x5a);
-        }
-    }
-    free(cut);
-    free(full);
-}
-
 static void check_asr(const float *x, size_t n, int repeat) {
-    const pk_tok *tok;
-    long got = pk_asr_run(asr, x, n, &tok);
-    FZ_ASSERT(got >= 0);
+    pk_heard h;
+    long got = pk_asr_run(asr, x, n, NULL, &h);
+    FZ_ASSERT(got >= 0 && got == h.n_toks);
+    const int32_t step = (int32_t)(8 * hop);
     size_t nt = (size_t)got, t0 = n / hop;
     uint32_t te = (uint32_t)t0;
     for (int i = 0; i < 3; i++)
         te = (te + 1) / 2;
     for (size_t i = 0; i < nt; i++) {
-        FZ_ASSERT(tok[i].id >= 0 && (uint32_t)tok[i].id < info.vocab);
-        FZ_ASSERT(tok[i].frame >= 0 && (uint32_t)tok[i].frame < te);
-        FZ_ASSERT(tok[i].dur >= 0 && duration_ok(tok[i].dur));
+        const pk_tok *tok = &h.toks[i];
+        FZ_ASSERT(tok->id >= 0 && (uint32_t)tok->id < info.vocab);
+        FZ_ASSERT(tok->start >= 0 && tok->start % step == 0 && (uint32_t)(tok->start / step) < te);
+        FZ_ASSERT(tok->end >= tok->start && (tok->end - tok->start) % step == 0
+                  && duration_ok((tok->end - tok->start) / step));
     }
-    check_text(tok, nt);
+    FZ_ASSERT(h.text_len <= 16 * 1024 * 1024 && strlen(h.text) == h.text_len && fz_utf8(h.text, h.text_len));
 
-    pk_word *word = malloc((nt ? nt : 1) * sizeof *word);
-    FZ_ASSERT(word);
-    size_t nw = pk_words(model, tok, nt, word), next = 0;
-    FZ_ASSERT(nw <= nt);
-    for (size_t i = 0; i < nw; i++) {
-        FZ_ASSERT(word[i].tok == (int32_t)next && word[i].ntok > 0);
-        FZ_ASSERT(word[i].start >= 0 && word[i].end >= word[i].start);
-        next += (size_t)word[i].ntok;
+    size_t next = 0;
+    int32_t at = 0;
+    FZ_ASSERT((size_t)h.n_words <= nt);
+    for (long i = 0; i < h.n_words; i++) {
+        const pk_word *w = &h.words[i];
+        FZ_ASSERT(w->tok == (int32_t)next && w->ntok > 0);
+        FZ_ASSERT(w->start >= 0 && w->said >= w->start && w->end >= w->said);
+        FZ_ASSERT(w->text >= at && w->len >= 0 && (size_t)w->text + (size_t)w->len <= h.text_len
+                  && fz_utf8(h.text + w->text, (size_t)w->len));
+        at = w->text + w->len;
+        next += (size_t)w->ntok;
     }
     FZ_ASSERT(next == nt);
-    free(word);
 
     if (repeat) {
         pk_tok *copy = malloc((nt ? nt : 1) * sizeof *copy);
-        FZ_ASSERT(copy);
+        char *text = malloc(h.text_len + 1);
+        FZ_ASSERT(copy && text);
         if (nt)
-            memcpy(copy, tok, nt * sizeof *copy);
-        const pk_tok *again;
-        long n_again = pk_asr_run(asr, x, n, &again);
-        FZ_ASSERT(n_again == got);
+            memcpy(copy, h.toks, nt * sizeof *copy);
+        memcpy(text, h.text, h.text_len + 1);
+        pk_heard again;
+        long n_again = pk_asr_run(asr, x, n, NULL, &again);
+        FZ_ASSERT(n_again == got && !strcmp(text, again.text));
         if (nt)
-            FZ_ASSERT(!memcmp(copy, again, nt * sizeof *copy));
+            FZ_ASSERT(!memcmp(copy, again.toks, nt * sizeof *copy));
         free(copy);
+        free(text);
     }
 }
 

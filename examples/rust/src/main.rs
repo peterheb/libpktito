@@ -87,11 +87,17 @@ struct PkSeg {
     end: i64,
 }
 
+/// What was heard in a stretch: its text, and its words and tokens, which
+/// this example leaves as the pointers they are.
 #[repr(C)]
-struct PkTok {
-    id: i32,
-    frame: i32,
-    dur: i32,
+struct PkHeard {
+    text: *const c_char,
+    text_len: usize,
+    language: *const c_char,
+    words: *const c_void,
+    n_words: c_long,
+    toks: *const c_void,
+    n_toks: c_long,
 }
 
 // A recording as the library reads it, a stretch at a time through `read`;
@@ -147,7 +153,13 @@ extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
-    fn pk_asr_run(a: *mut PkAsr, x: *const f32, n: usize, toks: *mut *const PkTok) -> c_long;
+    fn pk_asr_run(
+        a: *mut PkAsr,
+        x: *const f32,
+        n: usize,
+        ask: *const c_void,
+        out: *mut PkHeard,
+    ) -> c_long;
     fn pk_asr_free(a: *mut PkAsr);
     #[allow(dead_code)]
     fn pk_gpu_describe(out: *mut PkGpuInfo);
@@ -159,8 +171,6 @@ extern "C" {
     fn pk_diar_set_gpu(d: *mut PkDiar, mode: c_int) -> c_int;
     #[allow(dead_code)]
     fn pk_diar_gpu(d: *const PkDiar, out: *mut PkGpuInfo) -> c_int;
-    fn pk_text(m: *const PkModel, t: *const PkTok, n: usize, out: *mut c_char, cap: usize)
-        -> usize;
 }
 
 /// A path as the library takes one: UTF-8 on every system, which on Unix is
@@ -263,21 +273,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-        let mut t: *const PkTok = std::ptr::null();
-        let mut text = vec![0 as c_char; 65536];
+        let mut heard: PkHeard = std::mem::zeroed();
         for c in &chunk[..nc] {
             let xs = &x[c.start as usize..c.end as usize];
-            let nt = pk_asr_run(a, xs.as_ptr(), xs.len(), &mut t);
+            let nt = pk_asr_run(a, xs.as_ptr(), xs.len(), std::ptr::null(), &mut heard);
             if nt < 0 {
                 eprintln!("no transcript: out of memory, or the encoder could not run (a slim model has none of its own)");
                 return ExitCode::from(1);
             }
-            pk_text(m, t, nt as usize, text.as_mut_ptr(), text.len());
             println!(
                 "{:.2} {:.2} {}",
                 c.start as f64 / rate as f64,
                 c.end as f64 / rate as f64,
-                CStr::from_ptr(text.as_ptr()).to_string_lossy()
+                CStr::from_ptr(heard.text).to_string_lossy()
             );
         }
         pk_asr_free(a);

@@ -12,6 +12,7 @@
  * no such check: every byte is a valid one.
  */
 #include "model.h"
+#include "cohere.h"
 #include "env.h"
 #include "gpu.h"
 #include "kernels.h"
@@ -1640,6 +1641,8 @@ int pk_asr_check(const pk_model *m, const pk_ask *ask, char *err, size_t errlen)
     if (ask->language && !c.takes_language)
         return no(err, errlen, m, "is not told a language: it writes the one it hears");
     if (ask->language && (!*ask->language || strlen(ask->language) > 15 || !has_language(c.languages, ask->language)))
+        return no(err, errlen, m, "has no such language (pktito-c info lists them)");
+    if (ask->language && m->co && !pk_cohere_language(m, ask->language))    /* listed, with no token to say it by */
         return no(err, errlen, m, "has no such language (pktito-c info lists them)");
     if (ask->context && !c.takes_context)
         return no(err, errlen, m, "takes no words to expect");

@@ -309,12 +309,12 @@ typedef struct pk_steps {
     /* the jobs: the chunks handed out, and chunk i's tokens as put, ct[i]
      * and cn[i] of them (-1 until then), kept until the seam takes them */
     size_t given;
-    pk_tok **ct;
+    pk_ftok **ct;
     long *cn;
     /* Of a recording still being read, whose retries wait for its end
      * (late): the tokens of each chunk that may have one, as the seam left
      * them, kn[i] of them (-1: none kept), and the frames of its head */
-    pk_tok **kt;
+    pk_ftok **kt;
     long *kn;
     int64_t *khead;
     size_t jcap;                /* chunks ct, cn, kt, kn and khead have room for */
@@ -329,27 +329,29 @@ typedef struct pk_steps {
     int failed;                     /* a call returned -1: the run is over */
     long nst, k;
     int out, retried;
-    pk_tok *t;                  /* the chunk's tokens, n of them, its retries' among them */
+    pk_ftok *t;                  /* the chunk's tokens, n of them, its retries' among them */
     size_t n, tcap;
-    pk_word *w;
+    pk_fword *w;
     size_t wcap;
     int32_t (*st)[2];           /* the stretches to hear again, in frames */
     size_t stcap;
     char *text;
     size_t textcap;
+    pk_hbuf hb, in;             /* a chunk as it is handed out, and a job's tokens as they come in */
+    char language[16];          /* the language asked, "" for none: what a chunk's heard says */
     /* the last chunk's first SEAM_KEEP words past its cut, for the seam:
      * their tokens, each token's sample, and where each word starts */
-    pk_tok seam[SEAM_TOKS];
+    pk_ftok seam[SEAM_TOKS];
     int64_t seam_at[SEAM_TOKS];
     int seam_word[SEAM_KEEP + 1], nseam;
     /* the last chunk's last word before its cut where the word runs past
      * it: its tokens, and the sample it ends at */
-    pk_tok tail[SEAM_TOKS];
+    pk_ftok tail[SEAM_TOKS];
     int ntail;
     int64_t tail_end;
     /* the last chunk's last word where its window ended at its cut and the
      * word near it: its tokens, and the cut */
-    pk_tok edge[SEAM_TOKS];
+    pk_ftok edge[SEAM_TOKS];
     int nedge;
     int64_t edge_cut;
 } run;
@@ -388,10 +390,10 @@ static int jobs(run *r, size_t i) {
     size_t cap = r->jcap ? r->jcap : 16;
     while (cap <= i)
         cap *= 2;
-    pk_tok **ct = realloc(r->ct, cap * sizeof *ct);
+    pk_ftok **ct = realloc(r->ct, cap * sizeof *ct);
     if (ct)
         r->ct = ct;
-    pk_tok **kt = realloc(r->kt, cap * sizeof *kt);
+    pk_ftok **kt = realloc(r->kt, cap * sizeof *kt);
     if (kt)
         r->kt = kt;
     long *cn = realloc(r->cn, cap * sizeof *cn);
@@ -431,10 +433,10 @@ static void chunk(run *r, size_t i, pk_seg *c, pk_seg *win) {
 }
 
 /* Whether a word's text ends a sentence */
-static int ends_sentence(run *r, const pk_tok *t, const pk_word *w) {
+static int ends_sentence(run *r, const pk_ftok *t, const pk_fword *w) {
     const pk_model *m = r->m;
     size_t len;
-    while ((len = pk_text(m, t + w->tok, (size_t)w->ntok, r->text, r->textcap)) >= r->textcap) {
+    while ((len = pk_ftext(m, t + w->tok, (size_t)w->ntok, r->text, r->textcap)) >= r->textcap) {
         size_t cap = r->textcap;
         if (grow((void **)&r->text, &cap, 2 * r->textcap, 1))
             return -1;
@@ -451,7 +453,7 @@ static int ends_sentence(run *r, const pk_tok *t, const pk_word *w) {
  * yet, the floor not being known, and the segments from `open` on taken
  * for all speech (power). Every stretch the recording's end leaves is one
  * of those, since the floor and the segments' ends only take away. */
-static long stretches(run *r, const pk_seg *ch, const pk_tok *t, long nt, int64_t head, int most,
+static long stretches(run *r, const pk_seg *ch, const pk_ftok *t, long nt, int64_t head, int most,
                       int64_t open) {
     const double all = most ? 0 : r->floor;
     const pk_model *m = r->m;
@@ -472,7 +474,7 @@ static long stretches(run *r, const pk_seg *ch, const pk_tok *t, long nt, int64_
         r->st[1][0] = (int32_t)mid, r->st[1][1] = (int32_t)frames;
         return 2;
     }
-    size_t nw = pk_words(m, t, (size_t)nt, r->w);
+    size_t nw = pk_fwords(m, t, (size_t)nt, r->w);
     int64_t near;           /* the chunk's speech, for a passage read softly */
     const double ce = power(r->buf, ch->start, r->sp, r->ns, ch->start, ch->end, open, &near);
     const double floor = near && ce / (double)near * RETRY_NEAR < all ? ce / (double)near * RETRY_NEAR : all;
@@ -549,7 +551,7 @@ static int punct(const pk_model *m, int32_t id) {
 
 /* Whether na tokens a and nb tokens b have the same letters, the space
  * before a word and punctuation left out, and in case too where exact */
-static int same_letters(const pk_model *m, const pk_tok *a, int na, const pk_tok *b, int nb,
+static int same_letters(const pk_model *m, const pk_ftok *a, int na, const pk_ftok *b, int nb,
                         int exact) {
     uint32_t l[2][48];
     size_t k[2] = { 0, 0 };
@@ -570,7 +572,7 @@ static int same_letters(const pk_model *m, const pk_tok *a, int na, const pk_tok
 
 /* Whether na tokens a are the end of nb tokens b and shorter, case and
  * punctuation aside, of EDGE_LETTERS letters or more */
-static int end_of(const pk_model *m, const pk_tok *a, int na, const pk_tok *b, int nb) {
+static int end_of(const pk_model *m, const pk_ftok *a, int na, const pk_ftok *b, int nb) {
     uint32_t l[2][48];
     size_t k[2] = { 0, 0 };
     for (int side = 0; side < 2; side++)
@@ -603,7 +605,7 @@ static void put(run *r, const pk_seg *ch, size_t k, int q0, int qn, int64_t spf)
 static size_t seam(run *r, const pk_seg *ch, size_t n, int64_t *head) {
     const pk_model *m = r->m;
     const int64_t spf = llround(pk_model_frame_seconds(m) * pk_model_rate(m));
-    const size_t nw = pk_words(m, r->t, n, r->w);
+    const size_t nw = pk_fwords(m, r->t, n, r->w);
     for (size_t j = 0; j < nw && j < SEAM_WORDS; j++) {
         const int64_t at = ch->start + (int64_t)r->w[j].start * spf;
         const size_t k0 = (size_t)r->w[j].tok;
@@ -643,9 +645,9 @@ static size_t seam(run *r, const pk_seg *ch, size_t n, int64_t *head) {
 static size_t repeat(run *r, const pk_seg *ch, size_t n) {
     const pk_model *m = r->m;
     const int64_t spf = llround(pk_model_frame_seconds(m) * pk_model_rate(m));
-    if (!pk_words(m, r->t, n, r->w))
+    if (!pk_fwords(m, r->t, n, r->w))
         return n;
-    const pk_word *w = &r->w[0];
+    const pk_fword *w = &r->w[0];
     if (ch->start + (int64_t)w->start * spf >= r->tail_end
         || !same_letters(m, r->t + w->tok, w->ntok, r->tail, r->ntail, 0))
         return n;
@@ -672,9 +674,9 @@ static int gap_piece(run *r, const pk_seg *ch) {
  * covered */
 static size_t cut_word(run *r, const pk_seg *ch, size_t n, int64_t *head) {
     const pk_model *m = r->m;
-    if (ch->start != r->edge_cut || !gap_piece(r, ch) || !pk_words(m, r->t, n, r->w))
+    if (ch->start != r->edge_cut || !gap_piece(r, ch) || !pk_fwords(m, r->t, n, r->w))
         return n;
-    const pk_word *w = &r->w[0];
+    const pk_fword *w = &r->w[0];
     if (w->start >= EDGE_FRAMES || !end_of(m, r->t + w->tok, w->ntok, r->edge, r->nedge))
         return n;
     const size_t drop = (size_t)(w->tok + w->ntok);
@@ -686,7 +688,7 @@ static size_t cut_word(run *r, const pk_seg *ch, size_t n, int64_t *head) {
 /* Chunk at's tokens toks[0, nt): into r->t the words that start before its
  * cut, through the seam with the chunk before, and its stretches to hear
  * again into r->st. 0, or -1 if memory runs out. */
-static int take_chunk(run *r, const pk_tok *toks, long nt) {
+static int take_chunk(run *r, const pk_ftok *toks, long nt) {
     chunk(r, r->at, &r->cc, &r->cw);
     const pk_seg *ch = &r->cc;
     const pk_model *m = r->m;
@@ -700,19 +702,19 @@ static int take_chunk(run *r, const pk_tok *toks, long nt) {
     /* of what the chunk was heard in, the words that start before its cut,
      * and the first SEAM_KEEP after it for the next chunk's seam */
     const pk_seg *wn = &r->cw;
-    pk_tok next[SEAM_TOKS];
+    pk_ftok next[SEAM_TOKS];
     int64_t next_at[SEAM_TOKS];
     int next_word[SEAM_KEEP + 1] = { 0 }, nnext = 0;
-    const pk_word *last = NULL;
+    const pk_fword *last = NULL;
     size_t n = 0;
     if (wn->end == ch->end) {
         if (nt)
             memcpy(r->t, toks, (size_t)nt * sizeof *toks);
         n = (size_t)nt;
     } else if (nt) {
-        const size_t nw = pk_words(m, toks, (size_t)nt, r->w);
+        const size_t nw = pk_fwords(m, toks, (size_t)nt, r->w);
         for (size_t j = 0; j < nw; j++) {
-            const pk_word *w = &r->w[j];
+            const pk_fword *w = &r->w[j];
             if (ch->start + (int64_t)w->start * spf < ch->end) {
                 memcpy(r->t + n, toks + w->tok, (size_t)w->ntok * sizeof *toks);
                 n += (size_t)w->ntok;
@@ -728,7 +730,7 @@ static int take_chunk(run *r, const pk_tok *toks, long nt) {
         }
     }
     /* the last word kept, for the next chunk, where it runs past the cut */
-    pk_tok tail[SEAM_TOKS];
+    pk_ftok tail[SEAM_TOKS];
     int ntail = 0;
     int64_t tail_end = 0;
     if (last && ch->start + (int64_t)last->end * spf > ch->end && last->ntok <= SEAM_TOKS) {
@@ -756,9 +758,9 @@ static int take_chunk(run *r, const pk_tok *toks, long nt) {
     r->tail_end = tail_end;
     /* the last word, where the chunk was heard to its cut alone though the
      * context is on: with it off every chunk is, and stays NeMo's */
-    const size_t nw = r->ctx && wn->end == ch->end && n ? pk_words(m, r->t, n, r->w) : 0;
+    const size_t nw = r->ctx && wn->end == ch->end && n ? pk_fwords(m, r->t, n, r->w) : 0;
     if (nw) {
-        const pk_word *w = &r->w[nw - 1];
+        const pk_fword *w = &r->w[nw - 1];
         if (ch->start + (int64_t)w->end * spf > ch->end - (int64_t)(EDGE_END_S * pk_model_rate(m))
             && w->ntok <= SEAM_TOKS) {
             memcpy(r->edge, r->t + w->tok, (size_t)w->ntok * sizeof *r->t);
@@ -818,7 +820,7 @@ static int stretch(run *r, pk_seg *at) {
  * the same frame */
 static void finish(run *r) {
     for (size_t j = 1; j < r->n; j++) {
-        const pk_tok v = r->t[j];
+        const pk_ftok v = r->t[j];
         size_t q = j;
         for (; q > 0 && r->t[q - 1].frame > v.frame; q--)
             r->t[q] = r->t[q - 1];
@@ -830,7 +832,7 @@ static void finish(run *r) {
 /* A stretch heard again, at: its count tokens into the chunk's, their
  * frames from the chunk's start, and the stretch charged to the budget if
  * it gave none. 0, or -1 if memory runs out. */
-static int heard_again(run *r, const pk_seg *at, const pk_tok *toks, long count) {
+static int heard_again(run *r, const pk_seg *at, const pk_ftok *toks, long count) {
     if (grow((void **)&r->t, &r->tcap, r->n + (size_t)count, sizeof *r->t))
         return -1;
     if (count == 0)
@@ -1134,7 +1136,7 @@ static run *run_new(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o) {
     pk_model_caps caps;
     pk_model_caps_get(m, &caps);
     if ((caps.max_chunk_s > 0 && o->max_chunk_s > caps.max_chunk_s) || (o->retry && !caps.retry)
-        || (o->context && !caps.context) || pk_asr_ask(a, &o->ask))
+        || (o->context && !caps.context) || pk_asr_set_ask(a, &o->ask))
         return NULL;
     const int rate = pk_model_rate(m);
     const int64_t max_len = (int64_t)(o->max_chunk_s * rate);
@@ -1148,6 +1150,8 @@ static run *run_new(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o) {
         pk_steps_free(r);
         return NULL;
     }
+    if (o->ask.language)        /* pk_asr_set_ask took it: 15 bytes at most */
+        snprintf(r->language, sizeof r->language, "%s", o->ask.language);
     r->m = m;
     r->a = a;
     r->x = *x;
@@ -1208,7 +1212,15 @@ int pk_steps_job(pk_steps *r, pk_job *j) {
     return 0;
 }
 
-int pk_steps_put(pk_steps *r, const pk_job *j, const pk_tok *toks, long count) {
+static int steps_put(pk_steps *r, const pk_job *j, const pk_ftok *toks, long count);
+
+int pk_steps_put(pk_steps *r, const pk_job *j, const pk_heard *heard) {
+    if (!heard || pk_heard_ftoks(r->m, heard, &r->in))
+        return steps_put(r, j, NULL, -1);
+    return steps_put(r, j, r->in.ft, heard->n_toks);
+}
+
+static int steps_put(pk_steps *r, const pk_job *j, const pk_ftok *toks, long count) {
     if (r->failed || count < 0)
         return fail(r);
     if (j->retry) {
@@ -1242,9 +1254,10 @@ int pk_steps_put(pk_steps *r, const pk_job *j, const pk_tok *toks, long count) {
 /* The chunk the seam is at, done, as fn has it. Of a recording still being
  * read (late), how many chunks there are and how long they are is not
  * known yet. */
-static pk_chunk_out chunk_out(run *r) {
-    return (pk_chunk_out){ r->at, r->late ? 0 : r->nc, r->cc, r->t, (long)r->n, r->retried, r->done,
-                           r->late ? 0 : r->total, pk_frame_of(r->m, r->cc.start), r->maybe };
+static int chunk_out(run *r, pk_chunk_out *out) {
+    *out = (pk_chunk_out){ r->at, r->late ? 0 : r->nc, r->cc, { 0 }, r->retried, r->done,
+                           r->late ? 0 : r->total, r->maybe };
+    return pk_heard_of(r->m, r->language[0] ? r->language : NULL, r->t, (long)r->n, &r->hb, &out->heard);
 }
 
 int pk_steps_take(pk_steps *r, pk_chunk_out *out) {
@@ -1252,7 +1265,8 @@ int pk_steps_take(pk_steps *r, pk_chunk_out *out) {
         return -1;
     if (r->state != DONE)
         return 0;
-    *out = chunk_out(r);
+    if (chunk_out(r, out))
+        return fail(r);
     r->at++;
     r->state = AWAIT;
     return 1;
@@ -1265,6 +1279,8 @@ void pk_steps_free(pk_steps *r) {
         free(r->ct[i]);
         free(r->kt[i]);
     }
+    pk_hbuf_free(&r->hb);
+    pk_hbuf_free(&r->in);
     free(r->ct);
     free(r->cn);
     free(r->kt);
@@ -1297,21 +1313,21 @@ typedef struct {
     void *arg;
 } own;
 
-static int each(void *arg, size_t i, const pk_tok *toks, long nt, float *spare) {
+static int each(void *arg, size_t i, const pk_ftok *toks, long nt, float *spare) {
     own *w = arg;
     pk_job chunk_job = { i, 0, { 0, 0 } }, j;
     pk_seg c;
     pk_chunk_out out;
     int rc;
     chunk(w->r, i, &c, &chunk_job.at);
-    if (pk_steps_put(w->r, &chunk_job, toks, nt))
+    if (steps_put(w->r, &chunk_job, toks, nt))
         return -1;
     while ((rc = pk_steps_job(w->r, &j)) == 1) {    /* chunk i's retries: every chunk is out */
         const size_t len = (size_t)(j.at.end - j.at.start);
         if (room(w->r, len) || pk_audio_read(&w->r->x, j.at.start, w->r->buf, len))
             return -1;
         const long more = pk_retry_run(w->a, w->r->buf, len, spare);
-        if (more < 0 || pk_steps_put(w->r, &j, w->a->toks, more))
+        if (more < 0 || steps_put(w->r, &j, w->a->toks, more))
             return -1;
     }
     if (rc < 0 || pk_steps_take(w->r, &out) != 1)
@@ -1380,8 +1396,8 @@ static int late(own *w) {
         if (rc == 0) {
             finish(r);
             r->done = r->total;
-            const pk_chunk_out out = chunk_out(r);
-            rc = w->fn(w->arg, &out) ? 1 : 0;
+            pk_chunk_out out;
+            rc = chunk_out(r, &out) ? -1 : w->fn(w->arg, &out) ? 1 : 0;
         }
     }
     pk_os_rethrottle(was);
