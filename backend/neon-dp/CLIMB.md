@@ -5332,3 +5332,35 @@ Parakeet v3's there is 3.504 s.
 Not done: the encoder, which is 2.22 s of the Pi 5's 3.9 and has had no
 climb on Arm; a Pi 4 and a Pi 3B+ (905 MB, under nano's 634 MB peak with
 little to spare) are not measured.
+
+## 2026-12-08 - Cohere nano's encoder on a Pi 5, by pass (a measurement)
+
+pi5a, efcdca2 with timers round co_encode's calls (not committed), one
+cold run of test.wav each, the sum over its three chunks:
+
+| pass                                   | 4 threads | 1 thread |
+| -------------------------------------- | --------- | -------- |
+| products                               | 1.442 s   | 5.329    |
+| subsampling                            | 0.230     | 0.425    |
+| gate (silu, multiply, quantize)        | 0.188     | 0.338    |
+| attention                              | 0.186     | 0.702    |
+| queries and keys normed, rotated, packed | 0.075   | 0.092    |
+| RMS norm and quantize                  | 0.057     | 0.089    |
+| depthwise convolution                  | 0.025     | 0.079    |
+| GLU                                    | 0.019     | 0.039    |
+| quantize                               | 0.016     | 0.031    |
+
+The products are 64% of the encoder at four threads and 3.7 times as
+fast as at one: they are Parakeet's kernel, which has had its climb
+here. The passes after them are 0.80 s and share badly: the gate and the
+subsampling are 1.8 times as fast on four threads as on one, the
+queries' and keys' pass 1.2 times. A chunk's gate reads and writes 3 MB
+of floats that four threads' products have just written, more than the
+A76s' 2 MB shared cache holds.
+
+No hypothesis is tried from this. Where a climb would start: the gate
+inside the product's tiles (docs/COHERE.md, "What a climb has"), which
+is a kernel of its own in every backend and takes the pass over memory
+away, 0.19 s of the minute's 3.9 at most; then the subsampling's items.
+The tokens, 1.31 s, read 73 MB of weights each at 7.3 ms, which is 10
+GB/s and the board's memory.
