@@ -142,11 +142,17 @@ typedef struct {
     int32_t  start, end;
 } co_word;
 
+/* The tokens each side of co_generate's race times (core/cohere_decoder.c) */
+#define CO_TOK_RACE 8
+
 struct pk_cohere {
     const pk_model *m;
     const pk_coherew *w;
     pk_pool *pool;
     int nth;
+    int tok_wide;                  /* the threads a token runs on; 0 until co_generate's race says */
+    double tok_took[2][CO_TOK_RACE];   /* the race's tokens: on every thread, on two */
+    uint32_t tok_n[2];
     co_thread *tws;
     pk_cohere_times times;
 

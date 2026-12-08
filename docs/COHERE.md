@@ -294,6 +294,13 @@ summed 5 dB under, `songbed10` and `songbed0` a song under the speech at
 - `musicgaps`' errors are the songs' own words, which every model here
   writes (9 007 words against the speech's 7 228); the 2B model writes
   half as many of them.
+- Chunks of 35 s at most (`--max-chunk 35`, the model's limit) for the
+  default's 30, pktito's cut, nano: long40 1.92% in 300 chunks for 1.90%
+  in 345, gapless 2.57% for 2.64%, babble5 7.28% for 7.68%, songbed10
+  3.03% for 2.92%, songbed0 6.50% for 6.50%, and no word in the
+  instruments. Nothing in it argues for the longer chunk, whose memory
+  and whose wait for a first word are a sixth more. `musicgaps` is 23.73%
+  for 27.95%, by 279 fewer of the songs' words.
 - Under a song as loud as the speech, nano's WER is a third of
   Parakeet v2's (6.50% against 18.26%), and under other speech two
   thirds.
@@ -319,6 +326,22 @@ them as fast as sixteen (1.21 ms a token at 2 threads, 1.09 at 16), and
 one core multiplies a column at 164 GB/s of weights from its cache and 55
 to 60 from memory (backend/avx2/CLIMB.md, 2026-12-07, which also has the
 encoder's climb, from 0.175 s to 0.127 at 16 threads).
+
+The other boards, 2026-12-08, the same recording and `pktito-c bench`,
+each writing ref's document byte for byte:
+
+| board (backend) | nano | of it the encoder, the tokens | Parakeet v3 --cpu |
+| --- | --- | --- | --- |
+| M4 Pro (neon-sme), 8 threads | 0.350 s (171x) | 0.205, 0.092 (0.51 ms each) | |
+| i9-12900HK (avx2-vnni), 6 | 0.852 s (70x) | 0.458, 0.282 (1.57 ms) | 0.745 s |
+| Pi 5 (neon-dp-a76), 4 | 3.90 s (15x) | 2.22, 1.31 (7.29 ms) | 3.504 s |
+
+The threads are a core of every kind but the slowest, and the tokens run
+on two of them where a race on a transcriber's first sixteen finds two
+quicker, which of these boards is the Pi 5 alone
+(backend/neon/CLIMB.md, backend/avx2/CLIMB.md and
+backend/neon-dp/CLIMB.md of that day: before them the M4 Pro took
+0.54 s, the 12900HK 0.97 and the Pi 5 4.3 to 4.6).
 
 ## The larger model
 
@@ -355,8 +378,12 @@ frames an item. Tried and rejected: a token's products with each thread
 its own rows of every matrix, faster on the 9950X's two caches and slower
 on a 12900HK.
 
-Not measured on Arm, where every one of those is still to be confirmed.
-Not tried:
+None of those was measured apart on Arm: the M4 Pro, the Pi 5 and the
+12900HK have the whole run's times above, and the two changes to the
+threads that came of them. Not tried:
+
+- the encoder on Arm, which is 2.22 s of the Pi 5's 3.9 and has had no
+  climb there;
 
 - the products are no faster at 16 threads than at 8 (0.092 s of the
   encoder's 0.127), where Parakeet's gain a fifth;
@@ -377,8 +404,9 @@ Not tried:
   style, and what it hears is a pk_heard as Parakeet's, its words' times
   the alignment's, in samples (multiples of 160, 10 ms). So --json, --speakers, --stream, sentences and
   subtitles are the CLI's one path, and tests/data/test.cohere-nano.json
-  is ref's document, which avx512-vnni (9950X) and neon-sme (M4 Pro) write
-  byte for byte, 2026-12-07. Still this family's alone: pktito-c bench's
+  is ref's document, which avx512-vnni (9950X), avx2-vnni (12900HK),
+  neon-sme (M4 Pro) and neon-dp-a76 (Pi 5) write byte for byte,
+  2026-12-08. Still this family's alone: pktito-c bench's
   stage times, and the pk_cohere_* names, which docs/API-1.0.md retires.
 - Chinese characters in byte pieces have no time of their own (above,
   "Text that is not European"): 15% of nano's Chinese words on FLEURS.
@@ -390,8 +418,6 @@ Not tried:
   (tests/sentcheck --eval).
 - --stream: the stretches are heard as Parakeet's are; the 1000 ms pause
   was chosen on Parakeet's WER and is not measured for this model.
-- A chunk of 35 s against 30 is not measured (below, "The recording's
-  cut": the two cuts are, as each is).
 - `make check`: the Python half has no Cohere reference of its own; the
   comparisons with transformers above are run by hand
   (tools/cohere_golden.py, tools/cohere_quantcheck.py).

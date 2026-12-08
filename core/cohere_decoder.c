@@ -333,9 +333,32 @@ static uint32_t argmax(const float *x, uint32_t n) {
     return best;
 }
 
+static double median(double *t, uint32_t n) {
+    for (uint32_t i = 1; i < n; i++)
+        for (uint32_t j = i; j > 0 && t[j - 1] > t[j]; j--) {
+            const double x = t[j];
+            t[j] = t[j - 1];
+            t[j - 1] = x;
+        }
+    return (t[(n - 1) / 2] + t[n / 2]) / 2;
+}
+
 /* Greedy, as transformers' generate is with this checkpoint's
  * generation_config: the likeliest token each time, until the end token or
- * max_new. */
+ * max_new.
+ *
+ * A token's products are a few matrices read once each, and how many
+ * threads read them fastest is the board's memory more than its cores: a
+ * Pi 5's four A76s take 9.40 ms a token, two of them 7.35 and one 7.96,
+ * where an M4 Pro's eight P cores take 0.51 for two's 0.78, a 12900HK's
+ * six 1.57 for 2.08 and a 9950X's sixteen 1.07 for 1.23
+ * (backend/neon-dp/CLIMB.md, 2026-12-08). So a transcriber's first tokens
+ * race the two, CO_TOK_RACE each in turns of two, and the rest run on two
+ * where two were quicker by CO_TOK_BY, a tenth: the Pi 5's are by a
+ * fifth, and without the tenth a 9950X, whose threads are still waking in
+ * a race's turns, chose two in two runs of three and lost its 13%. The
+ * tokens are the same on any count. */
+#define CO_TOK_BY 1.1
 long co_generate(pk_cohere *c, const uint32_t *prompt, size_t P, size_t max_new) {
     const pk_coherew *w = c->w;
     if (!P || P + max_new > w->max_tokens)
@@ -350,15 +373,33 @@ long co_generate(pk_cohere *c, const uint32_t *prompt, size_t P, size_t max_new)
     c->times.prefill += pk_os_now() - t0;
     t0 = pk_os_now();
     size_t n = 0, pos = P;
+    int rc = 0;
+    if (c->nth <= 2)
+        c->tok_wide = c->nth;
+    pk_pool_set_active(c->pool, c->tok_wide ? c->tok_wide : c->nth);
     for (;;) {
         const uint32_t id = argmax(c->logits, w->V);
         if (id == w->tok_eos || n == max_new)
             break;
         c->ids[n++] = id;
         embed_row(c->h, w, id);
-        if (pass(c, 1, pos++) || head(c, c->h, 1))
-            return -1;
+        /* the race: tokens in turns of two, on every thread and on two */
+        const int side = (int)(n / 2) % 2, racing = !c->tok_wide && c->tok_n[side] < CO_TOK_RACE;
+        if (!c->tok_wide)
+            pk_pool_set_active(c->pool, side ? 2 : c->nth);
+        const double s0 = racing ? pk_os_now() : 0;
+        if ((rc = pass(c, 1, pos++) || head(c, c->h, 1)))
+            break;
+        if (racing)
+            c->tok_took[side][c->tok_n[side]++] = pk_os_now() - s0;
+        if (!c->tok_wide && c->tok_n[0] == CO_TOK_RACE && c->tok_n[1] == CO_TOK_RACE) {
+            c->tok_wide = median(c->tok_took[1], CO_TOK_RACE) * CO_TOK_BY < median(c->tok_took[0], CO_TOK_RACE) ? 2 : c->nth;
+            pk_pool_set_active(c->pool, c->tok_wide);
+        }
     }
+    pk_pool_set_active(c->pool, c->nth);
+    if (rc)
+        return -1;
     c->times.generate += pk_os_now() - t0;
     c->times.tokens += n;
     return (long)n;

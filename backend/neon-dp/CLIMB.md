@@ -5260,3 +5260,75 @@ level everywhere: M5 Ultra 0.914 to 0.911, GB10 2.518 to 2.512 (gcc) and
 2.494 to 2.498 (clang), base M4 3.467 to 3.463. test.wav on the GB10's
 twenty cores, the case 2026-11-03's whole-width rule lost by 5.5 to 7.3%:
 gcc 0.304 to 0.297 s, clang 0.299 to 0.294; base M4 0.350 to 0.350.
+
+## 2026-12-08 - Cohere nano on a Pi 5: the tokens' threads (a measurement, and a hypothesis)
+
+pi5a (four A76s, neon-dp-a76, the governor ondemand, 61.5 C and not
+throttled), b748865, tests/data/test.wav (60 s, three chunks, 180
+tokens), `pktito-c bench -t N`, best of 3. The document is ref's byte
+for byte.
+
+| threads        | whole   | encoder | tokens            | word times |
+| -------------- | ------- | ------- | ----------------- | ---------- |
+| 1              | 9.356 s | 6.957   | 1.423 (7.90 ms)   | 0.684      |
+| 2              | 5.543   | 3.663   | 1.312 (7.29)      | 0.371      |
+| 3              | 4.569   | 2.632   | 1.505 (8.36)      | 0.264      |
+| 4, the default | 4.286 to 4.598 | 2.22 | 1.694 to 2.002 (9.41 to 11.12) | 0.216 |
+
+Parakeet v3 --cpu, the same recording: 3.504 s. The encoder is 3.1 times
+as fast on four as on one; a token is slower on four than on one, and no
+quicker than 8% on two. On the M4 Pro's eight P cores a token is 2.4
+times as fast as on one (backend/neon/CLIMB.md of this day), on the
+12900HK's six 2.2 times, on the 9950X's sixteen 1.4 times.
+
+Hypothesis: the tokens on fewer of the pool's threads than the encoder
+(pk_pool_set_active round co_generate's loop, as pk_decode's products
+have), the count to be found by trying each on the four boards with a
+temporary PKTITO_CO_TOK. If the Pi 5 is best on one or two and the
+others on all, the count is not a constant, and is either a rule from
+the board (its fast cores, its caches) or a race on the first tokens as
+the encoder's is (core/encoder.c). Expected on the Pi 5: 2.22 + 1.31 s
+and the rest, 3.9 s for 4.3 to 4.6.
+
+## 2026-12-08 - Cohere nano: the tokens' threads, by a race (result: kept)
+
+With a temporary PKTITO_CO_TOK=k (pk_pool_set_active round co_generate's
+loop, the encoder on the pool's every thread), test.wav, a token's time:
+
+| the tokens on | Pi 5 (of 4)  | M4 Pro (of 8 P) | 12900HK (of 6 P) | 9950X (of 16) |
+| ------------- | ------------ | --------------- | ---------------- | ------------- |
+| 1             | 7.96, 8.00 ms| 1.26            | 3.39             | 1.54          |
+| 2             | 7.35, 7.37   | 0.78            | 2.08             | 1.23          |
+| 3             | 8.38, 8.40   |                 | 1.84             |               |
+| 4             | 9.40, 9.41   | 0.59            | 1.66             | 1.22          |
+| 6             |              | 0.52            | 1.57             | 1.14          |
+| 8             |              | 0.51            |                  | 1.11          |
+| 12            |              |                 |                  | 1.02          |
+| 16            |              |                 |                  | 1.07          |
+
+The Pi 5 alone is best on two, and the whole minute 3.925 s on them for
+4.296 on four (two runs each, within 0.004 s). So the count is not a
+constant, and it is a race: a transcriber's first tokens in turns of two
+on every thread and on two, eight each, and the rest on two where their
+median was quicker by a tenth (core/cohere_decoder.c). Without the tenth
+the 9950X chose two in two runs of three (1.22 and 1.25 ms a token for
+1.09).
+
+After, `pktito-c bench`, four runs each, the document ref's on each:
+
+| board   | before                  | after                      |
+| ------- | ----------------------- | -------------------------- |
+| Pi 5    | 4.286 to 4.598 s        | 3.922, 3.903, 3.904, 3.850 |
+| M4 Pro  | 0.350, 0.350            | 0.351, 0.349, 0.351, 0.349 |
+| 12900HK | 0.851, 0.852, 0.852     | 0.851, 0.851, 0.855, 0.853 |
+| 9950X   | 0.362, 0.365, 0.359, 0.366 | 0.366, 0.373, 0.367, 0.377 |
+
+The 9950X's rows are the two binaries in turn. Its 2% is the race
+itself, sixteen of a minute's 180 tokens in turns that wake and rest
+fourteen threads, paid once a transcriber; a recording of an hour pays
+the same sixteen. KEPT: the Pi 5's minute is 9% to 15% shorter, and
+Parakeet v3's there is 3.504 s.
+
+Not done: the encoder, which is 2.22 s of the Pi 5's 3.9 and has had no
+climb on Arm; a Pi 4 and a Pi 3B+ (905 MB, under nano's 634 MB peak with
+little to spare) are not measured.
