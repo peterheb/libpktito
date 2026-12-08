@@ -486,7 +486,8 @@ Done, on the 9950X (backend/avx2/CLIMB.md, 2026-12-07): the CTC head for
 the transcript's rows alone; the queries' and keys' pass 16 frames an
 item; the residual added by the last product's kernel; a norm, or the
 feed-forward's gate, and its quantize as one item; the subsampling 8
-frames an item. Tried and rejected: a token's products with each thread
+frames an item (2 since 2026-12-08: 1.1% of a Pi 5's minute, 1.6% of the
+9950X's, backend/neon-dp/CLIMB.md). Tried and rejected: a token's products with each thread
 its own rows of every matrix, faster on the 9950X's two caches and slower
 on a 12900HK.
 
@@ -494,8 +495,10 @@ None of those was measured apart on Arm: the M4 Pro, the Pi 5 and the
 12900HK have the whole run's times above, and the two changes to the
 threads that came of them. Not tried:
 
-- the encoder on Arm, which is 2.22 s of the Pi 5's 3.9 and has had no
-  climb there;
+- the encoder on Arm, which is 2.12 s of the Pi 5's 3.72. Its passes are
+  timed there (backend/neon-dp/CLIMB.md, 2026-12-08), the subsampling's
+  items are its one gain, and the gate inside the product's tiles was
+  tried from core and is level;
 
 - the products are no faster at 16 threads than at 8 (0.092 s of the
   encoder's 0.127), where Parakeet's gain a fifth;

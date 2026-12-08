@@ -112,14 +112,18 @@ void       pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out);
 /* Activations are int8 in blocks of this many inputs, as Parakeet's
  * encoder's are (README, "Why int8") */
 #define CO_QB 32
-/* Encoder frames an item of the subsampling makes: 8, so that a 20 s chunk
- * is 32 items and not 16, one a thread on a 9950X with nothing for the
- * thread that finishes early (the encoder of test.wav 0.135 s at 16
- * frames, 0.127 at 8 and 0.123 at 4 on 16 threads; 0.675, 0.678 and
- * 0.687 on 1, an item's edge rows being made again by its neighbour:
- * backend/avx2/CLIMB.md, 2026-12-07). And the queries an item of an
+/* Encoder frames an item of the subsampling makes: 2. Fewer rows of the
+ * first stage for a thread to hold, and more items than threads, against
+ * an item's edge rows being made again by its neighbour. Cohere nano,
+ * test.wav, pktito-c bench, 8 frames an item against 2, 2026-12-08: a Pi 5
+ * at 4 threads 3.760 to 3.774 s and 3.712 to 3.735; a 9950X at 16 threads
+ * 0.369 to 0.374 and 0.362 to 0.369 (its encoder 0.127 to 0.129 and 0.121
+ * to 0.123); a 12900HK at 6 threads level, 0.855 to 0.858 both. On one
+ * thread 2 is the slower by 0.6% (9950X 1.071 and 1.078 s, 12900HK 2.466
+ * and 2.480). backend/neon-dp/CLIMB.md, 2026-12-08; the 8 before it,
+ * backend/avx2/CLIMB.md, 2026-12-07. And the queries an item of an
  * attention takes. */
-#define CO_SUB_BLOCK 8
+#define CO_SUB_BLOCK 2
 #define CO_ATT_BLOCK 16
 /* The longest chunk, in seconds: the checkpoint's own (max_audio_clip_s) */
 #define CO_MAX_CHUNK_S 35

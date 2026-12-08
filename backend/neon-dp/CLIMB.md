@@ -5453,3 +5453,54 @@ Not tried: the two products and the gate a chunk of frames at a time
 (co_product_here's shape). It reads both matrices through once per chunk
 of frames where a 64-row slice now stays in cache for every frame, which
 is more memory than the floats it would save.
+
+## 2026-12-08 - the gate in the product's tiles: the entry above corrected, and the subsampling's items again (a hypothesis)
+
+The "before" binary of the entry above was not this tree's: it was the
+one left on the board by the subsampling's trial (two entries up), built
+with CO_SUB_BLOCK 2. Against a build of the tree as it is, the binaries
+turn about, four rounds, pi5a, the board idle:
+
+| | whole | encoder (one run) |
+| --- | --- | --- |
+| the tree, CO_SUB_BLOCK 8      | 3.760, 3.771, 3.774, 3.768 s | 2.165 |
+| the gate in the tiles         | 3.754, 3.750, 3.771, 3.767   |       |
+| the tree with CO_SUB_BLOCK 2  | 3.721, 3.712, 3.730, 3.735   | 2.120 |
+
+So the gate in the tiles is level with the tree, not slower: 0.008 s in
+the mean, inside the spread. It stays REJECTED, as no gain for a second
+int8 room, and what the entry above says of the gate's time holds: with
+its floats in the thread's cache the time did not fall.
+
+And the subsampling at two frames an item is 0.04 s quicker than at
+eight in every round, 1.1%, where the trial's four runs spread over
+0.07 s and it was put down as inside them; today's runs spread over
+0.02. Hypothesis: CO_SUB_BLOCK 2 (or 4) costs the 9950X at 16 threads
+and the 12900HK at 6 nothing, so the constant can be the Pi 5's best for
+every board, the one-thread run's 0.035 s on the Pi 5 (0.3% of it)
+paid. The bits are the same: a row's arithmetic is its own. To measure:
+pktito-c bench, nano, test.wav, 8 against 4 and 2 on each board.
+
+## 2026-12-08 - the subsampling's items again (result: kept)
+
+Cohere nano, test.wav, `pktito-c bench` (best of 3 a run), the binaries
+turn about, each board idle:
+
+| board, threads | 8 frames an item | 4 | 2 |
+| --- | --- | --- | --- |
+| Pi 5, 4 (above)        | 3.760, 3.771, 3.774, 3.768 s | | 3.721, 3.712, 3.730, 3.735 |
+| 9950X, 16              | 0.371, 0.369, 0.370, 0.371, 0.374 | 0.368, 0.360, 0.369, 0.364, 0.368 | 0.363, 0.364, 0.363, 0.362, 0.369 |
+| 9950X's encoder        | 0.127, 0.129, 0.127, 0.128, 0.127 | 0.126, 0.123, 0.124, 0.124, 0.124 | 0.121, 0.122, 0.121, 0.122, 0.123 |
+| 12900HK, 6             | 0.855, 0.857, 0.857, 0.857 | 0.856, 0.854, 0.856, 0.854 | 0.855, 0.856, 0.856, 0.858 |
+| 9950X, 1 (one run)     | 1.071 | | 1.078 |
+| 9950X, 4 (one run)     | 0.462 | | 0.468 |
+| 12900HK, 1 (one run)   | 2.466 | | 2.480 |
+
+The hypothesis holds at each board's own count: 1.1% of the Pi 5's
+minute, 1.6% of the 9950X's (4% of its encoder), nothing on the
+12900HK. Below a board's count it costs 0.6% on one thread and, in one
+run, 1.3% on four of the 9950X's sixteen. KEPT: CO_SUB_BLOCK is 2, the
+documents the same bytes. The trial two entries up had the Pi 5's gain
+right and its spread wrong.
+
+Not measured: the M4 Pro; the 2B model; 1 frame an item.
