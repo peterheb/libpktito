@@ -10,6 +10,10 @@ holds choose()'s rules to:
     python3 tools/catalog.py           write core/catalog.c and tests/rules-catalog.c
     python3 tools/catalog.py --check   change nothing; exit 1 if either isn't its
                                        JSON, or a JSON breaks a rule
+    python3 tools/catalog.py --measured MODEL LANGUAGE wer|cer RATE SET DATE EDITION
+                                       write MODEL's row for LANGUAGE in models.json
+                                       (RATE a fraction: 0.0192), then the C; a
+                                       measuring tool's to call, with what it measured
 
 A model has:
 - a name;
@@ -20,6 +24,15 @@ A model has:
 - what it needs: the lowest pktito that loads its files (absent: any);
 - an about line;
 - the languages a transcriber writes (absent: any);
+- released, the day or month its vendor published the checkpoint
+  (2025-08 or 2025-08-14; absent: not written), which a converter cannot
+  know and a person writes once;
+- family, its files' architecture as the .pkf header names it (absent: not
+  written), so an app knows what a model can be asked without loading it;
+- measured, a row a language: the error rate the model's files were
+  measured at (wer, or cer over characters; a fraction), the set, the day
+  (at) and the edition it was measured on. --measured writes a row; a
+  language with none was not measured;
 - its credit, which the apps' About shows (pktito-app, About, Models): who
   it is by, its licence and the licence's page, its source page, what
   pktito changed of it (absent: nothing; int8: weights rounded to int8),
@@ -39,9 +52,12 @@ The rules:
 - A file is its bytes and a SHA-256, the same wherever its name appears.
 - A QNN chip is five numbers, with the systems it runs on.
 - A language is one of core/langwords.h's.
+- A measured row is of a language the model lists and an edition it has,
+  and every model's row for a language is of the same set, so that
+  core/editions.c's ed_best compares like with like.
 - Where models/ holds one of a model's .pkf files, its metadata must agree:
-  its licence and card with license and source, and its languages with
-  languages.
+  its licence and card with license and source, its languages with
+  languages, and its header's architecture with family.
 
 Which edition fits which device is core/editions.c's to say, and
 tests/editioncheck's to check, against tests/editions.tsv and
@@ -85,7 +101,7 @@ def languages_core():
 
 def pkf_meta(path):
     """a .pkf's metadata: core/pkf.h's header gives where its key\\0value\\0
-    pairs are"""
+    pairs are, and names its architecture, here as the key "arch" """
     with open(path, "rb") as f:
         h = f.read(256)
         if len(h) < 160 or h[:4] != PKF_MAGIC:
@@ -94,7 +110,9 @@ def pkf_meta(path):
         f.seek(off)
         raw = f.read(size)
     p = raw.split(b"\0")
-    return {p[i].decode(): p[i + 1].decode() for i in range(0, len(p) - 1, 2)}
+    meta = {p[i].decode(): p[i + 1].decode() for i in range(0, len(p) - 1, 2)}
+    meta["arch"] = h[8:40].split(b"\0")[0].decode()
+    return meta
 
 
 def check(d, src, langs):
@@ -154,6 +172,7 @@ def check(d, src, langs):
     names = [m["name"] for m in d["models"]]
     if len(set(names)) != len(names):
         fail("a model's name twice")
+    sets = {}  # a language's rows are of one set, whichever model's
     for m in d["models"]:
         name = m["name"]
         if not re.fullmatch(r"[a-z0-9.-]+", name):
@@ -169,6 +188,39 @@ def check(d, src, langs):
             fail(f"{name}: languages {m['languages']!r}, not core/langwords.h's")
         if m["task"] in VOICES and "languages" in m:
             fail(f"{name}: {VOICES[m['task']]} hears voices, not words: no languages")
+        if "released" in m and not re.fullmatch(
+            r"\d{4}-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?", str(m["released"])
+        ):
+            fail(f"{name}: released {m['released']!r}, a day or a month, 2025-08-14")
+        if "family" in m and not re.fullmatch(r"[a-z0-9-]{1,31}", str(m["family"])):
+            fail(f"{name}: family {m['family']!r}, a .pkf header's architecture")
+        for lang, row in m.get("measured", {}).items():
+            where = f"{name}: measured {lang}"
+            if lang not in m.get("languages", []):
+                fail(f"{where}: not one of its languages")
+            if set(row) not in (
+                {"wer", "set", "at", "edition"},
+                {"cer", "set", "at", "edition"},
+            ):
+                fail(f"{where}: a row is wer or cer, set, at and edition")
+            rate = row.get("wer", row.get("cer"))
+            if (
+                isinstance(rate, bool)
+                or not isinstance(rate, (int, float))
+                or not 0 <= rate <= 10
+            ):
+                fail(f"{where}: rate {rate!r}, a fraction: 0.0192 is 1.92%")
+            if not isinstance(row["set"], str) or not row["set"]:
+                fail(f"{where}: no set")
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row["at"])):
+                fail(f"{where}: at {row['at']!r}, the day it was measured")
+            if row["edition"] not in [e["id"] for e in m["editions"]]:
+                fail(f"{where}: edition {row['edition']!r} isn't one of its editions")
+            kind = (row["set"], "cer" in row)
+            if sets.setdefault(lang, kind) != kind:
+                fail(
+                    f"{where}: its set {row['set']!r}, where another model's row is of {sets[lang][0]!r}"
+                )
         if not re.fullmatch(r"[A-Za-z0-9.-]+", m.get("license", "")):
             fail(f"{name}: license {m.get('license')!r}, a licence's short name")
         credit(m, name)
@@ -249,6 +301,10 @@ def check_files(d, src):
                 sys.exit(
                     f"{where}: its languages {meta.get('languages')!r}, not {m.get('languages')!r}"
                 )
+            if "family" in m and meta["arch"] != m["family"]:
+                sys.exit(
+                    f"{where}: its architecture {meta['arch']!r}, not {m['family']!r}"
+                )
             seen.append(e["model"]["file"])
     return seen
 
@@ -325,6 +381,21 @@ def write(d, src, prefix):
             out.append("    },")
         out.append("};")
         out.append("")
+    for i, m in enumerate(d["models"]):
+        if "languages" in m:
+            out.append(
+                f"static const char *const languages{i}[] = {{ {', '.join(c_str(x) for x in m['languages'])}, NULL }};"
+            )
+        if m.get("measured"):
+            out.append(f"static const ed_measured measured{i}[] = {{")
+            for lang, row in sorted(m["measured"].items()):
+                rate = row.get("wer", row.get("cer"))
+                out.append(
+                    f"    {{ {c_str(lang)}, {float(rate)!r}, {int('cer' in row)}, {c_str(row['set'])}, "
+                    f"{c_str(row['at'])}, {c_str(row['edition'])} }},"
+                )
+            out.append("};")
+    out.append("")
     out.append(f"const ed_model {prefix}catalog[] = {{")
     for i, m in enumerate(d["models"]):
         out.append("    {")
@@ -336,14 +407,51 @@ def write(d, src, prefix):
             f"        .needs = {c_str(m.get('needs'))},",
             f"        .editions = model{i},",
             f"        .n_editions = {len(m['editions'])},",
+            f"        .by = {c_str(m['by'])},",
+            f"        .released = {c_str(m.get('released'))},",
+            f"        .family = {c_str(m.get('family'))},",
         ]
+        if "languages" in m:
+            out.append(f"        .languages = languages{i},")
+        if m.get("measured"):
+            out += [
+                f"        .measured = measured{i},",
+                f"        .n_measured = {len(m['measured'])},",
+            ]
         out.append("    },")
     out.append("};")
     out.append(f"const int {prefix}n_models = {len(d['models'])};")
     return "\n".join(out) + "\n"
 
 
+def measured(args):
+    """--measured: MODEL's row for LANGUAGE in models.json. Python's JSON as
+    it writes it; scripts/fmt.sh puts the file back in its own form."""
+    if len(args) != 7 or args[2] not in ("wer", "cer"):
+        sys.exit(__doc__)
+    name, lang, unit, rate, the_set, at, edition = args
+    source = CATALOGS[0][0]
+    d = json.loads(source.read_text(encoding="utf-8"))
+    m = next((m for m in d["models"] if m["name"] == name), None)
+    if m is None:
+        sys.exit(f"models.json: no model {name}")
+    m.setdefault("measured", {})[lang] = {
+        unit: float(rate),
+        "set": the_set,
+        "at": at,
+        "edition": edition,
+    }
+    m["measured"] = dict(sorted(m["measured"].items()))
+    check(d, "models.json", languages_core())
+    source.write_text(
+        json.dumps(d, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
 def main():
+    if sys.argv[1:2] == ["--measured"]:
+        measured(sys.argv[2:])
+        del sys.argv[1:]
     if sys.argv[1:] not in ([], ["--check"]):
         sys.exit(__doc__)
     langs = languages_core()

@@ -9,17 +9,17 @@ to break things once, before 1.0. What is built is marked at the end.
 
 ## What the three families make different
 
-| | Parakeet TDT | Cohere Transcribe 2 | Qwen3-ASR |
-|---|---|---|---|
-| a token's time | its encoder frame and a duration, 80 ms | none; the aligner gives each a 10 ms frame | none |
-| a word's time | its tokens' | two heads on the encoder and an alignment, 10 ms | a second model file (a forced aligner), 80 ms |
-| a word | tokens grouped at U+2581 | the same, but a token in ja and zh | split from the text; a character in CJK |
-| a piece | UTF-8 | UTF-8, or one byte (`<0xNN>`) | raw bytes, part of a character at times |
-| what the caller may say | nothing | language, or none; verbatim or clean | language, words to expect |
-| the language of a chunk | guessed from its words (25 languages) | asked, or the model's | asked, or the model writes it |
-| a chunk | 30.72 s by measurement, no limit | 35 s at most | 30.72 s |
-| streaming | yes | no | no |
-| silence | writes nothing | not measured | writes a word: chunks without speech are skipped |
+|                         | Parakeet TDT                            | Cohere Transcribe 2                              | Qwen3-ASR                                        |
+| ----------------------- | --------------------------------------- | ------------------------------------------------ | ------------------------------------------------ |
+| a token's time          | its encoder frame and a duration, 80 ms | none; the aligner gives each a 10 ms frame       | none                                             |
+| a word's time           | its tokens'                             | two heads on the encoder and an alignment, 10 ms | a second model file (a forced aligner), 80 ms    |
+| a word                  | tokens grouped at U+2581                | the same, but a token in ja and zh               | split from the text; a character in CJK          |
+| a piece                 | UTF-8                                   | UTF-8, or one byte (`<0xNN>`)                    | raw bytes, part of a character at times          |
+| what the caller may say | nothing                                 | language, or none; verbatim or clean             | language, words to expect                        |
+| the language of a chunk | guessed from its words (25 languages)   | asked, or the model's                            | asked, or the model writes it                    |
+| a chunk                 | 30.72 s by measurement, no limit        | 35 s at most                                     | 30.72 s                                          |
+| streaming               | yes                                     | no                                               | no                                               |
+| silence                 | writes nothing                          | not measured                                     | writes a word: chunks without speech are skipped |
 
 So nothing downstream may be written against tokens: not their times, not
 their grouping into words, not their text one at a time. What every family
@@ -160,7 +160,7 @@ size that happens to differ.
 - What `pk_model_caps` says is params in the file where a converter
   knows it (the chunk a model is measured at, its limit, its time step),
   so a new family is a converter and a binder, not an edit to every `if
-  (arch ==`.
+(arch ==`.
 
 ## The JSON document, "pktito/2"
 
@@ -222,13 +222,26 @@ and zh by their writing.
 
 Peter, 2026-12-07, for 1.0: Manage models lists every model; the first
 run picks the best model for the person's language; each model shows its
-vendor and release date. Not built. The shape proposed:
+vendor and release date. Built in the engine, 2026-12-08, as far as the
+published models go ("What of it is built" below). The shape:
 
 ```json
-{"name": "cohere-transcribe-2.0-nano", "task": "transcribe", "family": "cohere-asr",
- "by": "Cohere", "released": "2026-..",
- "languages": ["ar", "de", "..."],
- "measured": {"de": {"wer": 0.0, "set": "fleurs-de_de test", "at": "2026-12-..", "edition": "cpu"}}}
+{
+  "name": "cohere-transcribe-2.0-nano",
+  "task": "transcribe",
+  "family": "cohere-asr",
+  "by": "Cohere",
+  "released": "2026-..",
+  "languages": ["ar", "de", "..."],
+  "measured": {
+    "de": {
+      "wer": 0.0,
+      "set": "fleurs-de_de test",
+      "at": "2026-12-..",
+      "edition": "cpu"
+    }
+  }
+}
 ```
 
 - `by` is there already and is the vendor. `released` is the date the
@@ -254,18 +267,47 @@ vendor and release date. Not built. The shape proposed:
 const ed_model *ed_best(const char *language, const ed_device *d, int (*can_run)(const ed_edition *));
 ```
 
-  A hand-written `"best": {"de": ...}` would go stale with the next model
-  added; the rows it would be made from do not.
+A hand-written `"best": {"de": ...}` would go stale with the next model
+added; the rows it would be made from do not.
+
+### What of it is built (2026-12-08)
+
+- models.json takes `released`, `family` and `measured`, and
+  tools/catalog.py holds them to their rules: a row is of a language the
+  model lists and an edition it has, every model's row for a language is
+  of the same set (so two rows compare), and `family` is the .pkf
+  header's architecture where models/ holds the file. `python3
+tools/catalog.py --measured MODEL LANGUAGE wer|cer RATE SET DATE
+EDITION` writes a row. A rate is a fraction (0.0192), not the 0.0 of the
+  sketch above's percent.
+- core/editions.h: `ed_model` has `by`, `released`, `family`, `languages`
+  and its rows; `ed_best(catalog, n, language, device, can_run)` is the
+  rule, as written above, with the spread a constant, `ED_BEST_SPREAD`,
+  0.1 point. tests/editioncheck holds it to tests/best-rules.tsv (seven
+  made-up models, a row for each clause) and tests/best.tsv (models.json),
+  both in make check-c, and written for pktito-app's cargo test to read
+  as it reads editions.tsv.
+- The five published models have their `family`. Parakeet v2 and v3 have
+  rows from the runs of 2026-12-08 in docs/COHERE.md: English on
+  LibriSpeech test-clean (1.92% and 2.16%, so `ed_best("en")` is v2), and
+  v3's eight FLEURS dev languages. `pktito-c models --all` prints each
+  model's vendor and rows.
+- Not built: `released` for any model (no date is written: a person's to
+  give, from the vendor's page); wercheck.py calling `--measured` itself;
+  pktito-c choosing by `ed_best` where two recognizers are in models/ (it
+  still asks for -m); pktito-app's editions.rs, which mirrors
+  core/editions.c; and an entry for any Cohere or Qwen file, none being
+  published.
 
 ## What is built (branch `cohere`, 2026-12-07)
 
 Steps 1 to 3 of the order below:
 
 - `pk_model_caps_get`, `pk_ask`, `pk_asr_check`, `pk_transcribe_defaults(m,
-  o)` and `pk_transcribe_opts.ask`; a Cohere model inside `pk_asr`; the
+o)` and `pk_transcribe_opts.ask`; a Cohere model inside `pk_asr`; the
   CLI's one path, with what a model cannot take refused.
 - `pk_heard`, `pk_word` and `pk_tok` in samples, from `pk_asr_run(a, x, n,
-  ask, &heard)`, `pk_asr_run_chunks`, `pk_steps_put` and each
+ask, &heard)`, `pk_asr_run_chunks`, `pk_steps_put` and each
   `pk_chunk_out`. `pk_text`, `pk_words`, `pk_asr_ask`, `at_frame` and
   every `pk_cohere_*` name are gone from pktito.h. Frames stay inside the
   engine (`pk_ftok`).

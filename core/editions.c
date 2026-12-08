@@ -101,6 +101,56 @@ const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run
     return top ? top : cpu;
 }
 
+const ed_measured *ed_row(const ed_model *m, const char *language) {
+    for (int i = 0; i < m->n_measured; i++)
+        if (!strcmp(m->measured[i].language, language))
+            return &m->measured[i];
+    return NULL;
+}
+
+static int lists(const ed_model *m, const char *language) {
+    int n = 0, has = 0;
+    for (; m->languages && m->languages[n]; n++)
+        has |= !strcmp(m->languages[n], language);
+    return has ? n : 0;              /* how many it lists, where this is one */
+}
+
+static uint64_t download(const ed_edition *e) { return e->model.bytes + (e->encoder.file ? e->encoder.bytes : 0); }
+
+const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
+                        int (*can_run)(const ed_edition *)) {
+    /* the lowest rate of those that may be chosen, for the spread to be from */
+    double low = -1;
+    for (int i = 0; i < n; i++) {
+        const ed_model *m = &catalog[i];
+        const ed_measured *r = ed_row(m, language);
+        if (m->task == ED_TRANSCRIBE && r && lists(m, language) && ed_choose(m, d, can_run, 0)
+            && (low < 0 || r->rate < low))
+            low = r->rate;
+    }
+    const ed_model *best = NULL;
+    uint64_t best_bytes = 0;
+    double best_rate = 0;
+    int best_langs = 0;
+    for (int i = 0; i < n; i++) {
+        const ed_model *m = &catalog[i];
+        const int langs = lists(m, language);
+        const ed_edition *e = m->task == ED_TRANSCRIBE && langs ? ed_choose(m, d, can_run, 0) : NULL;
+        if (!e)
+            continue;
+        const uint64_t bytes = download(e);
+        if (low >= 0) {             /* by the rows */
+            const ed_measured *r = ed_row(m, language);
+            if (!r || r->rate > low + ED_BEST_SPREAD)
+                continue;
+            if (!best || bytes < best_bytes || (bytes == best_bytes && r->rate < best_rate))
+                best = m, best_bytes = bytes, best_rate = r->rate;
+        } else if (!best || langs > best_langs || (langs == best_langs && bytes < best_bytes))
+            best = m, best_bytes = bytes, best_langs = langs;
+    }
+    return best;
+}
+
 const ed_edition *ed_cpu(const ed_model *m) {
     for (int i = 0; i < m->n_editions; i++)
         if (m->editions[i].kind == ED_CPU)

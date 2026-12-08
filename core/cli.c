@@ -2842,7 +2842,16 @@ static int models(const opts *o, const char *argv0) {
             printf("\n%s, %s%s", m->name, m->about, m->task == ED_DIARIZE ? "; a diarizer"
                    : m->task == ED_EMBED ? "; a speaker embedder" : "");
             caveats(m->status == ED_PREVIEW, m->needs, "-m names it");
+            printf("\n  by %s", m->by);
+            if (m->released)
+                printf(", released %s", m->released);
             printf("\n");
+            /* what it was measured at, a language a line: ed_best's rows */
+            for (int k = 0; k < m->n_measured; k++) {
+                const ed_measured *r = &m->measured[k];
+                printf("  %s: %.2f%% %s on %s (%s, the %s edition)\n", r->language, 100 * r->rate,
+                       r->cer ? "CER" : "WER", r->set, r->at, r->edition);
+            }
             for (int k = 0; k < m->n_editions; k++) {
                 const ed_edition *e = &m->editions[k];
                 printf("  %-13s %s: ", e->id, e->about);

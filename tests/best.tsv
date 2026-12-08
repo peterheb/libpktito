@@ -1,0 +1,13 @@
+# ed_best on models.json: the transcriber for a language, "-" for none.
+# English is Parakeet v2's, 1.92% on LibriSpeech test-clean against v3's
+# 2.16%; every other language Parakeet writes is v3's alone. A row here
+# goes stale when a model is added or measured again, and is then written
+# again from what ed_best says and why. Both test suites read this file.
+language	system	os	qnn	model
+en	linux	0.0	-	parakeet-tdt-0.6b-v2
+en	macos	15.0	-	parakeet-tdt-0.6b-v2
+en	android	36.0	69,79,8,1,0	parakeet-tdt-0.6b-v2
+de	linux	0.0	-	parakeet-tdt-0.6b-v3
+el	windows	0.0	-	parakeet-tdt-0.6b-v3
+uk	linux	0.0	-	parakeet-tdt-0.6b-v3
+ja	linux	0.0	-	-

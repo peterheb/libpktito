@@ -33,6 +33,8 @@ run ./tests/capcheck
 run ./tests/langcheck
 run ./tests/editioncheck tests/editions.tsv
 run ./tests/editioncheck tests/editions-rules.tsv
+run ./tests/editioncheck --best tests/best.tsv
+run ./tests/editioncheck --best-rules tests/best-rules.tsv
 run ./tests/chunkcheck
 run env PKTITO_GPU=0 ./tests/transcheck "$MODEL" tests/data/test.wav
 run env PKTITO_GPU=0 ./tests/growcheck "$MODEL" tests/data/test.wav

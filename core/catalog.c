@@ -250,6 +250,24 @@ static const ed_edition model4[] = {
     },
 };
 
+static const char *const languages0[] = { "en", NULL };
+static const ed_measured measured0[] = {
+    { "en", 0.0192, 0, "LibriSpeech test-clean, 2620 recordings", "2026-12-08", "cpu" },
+};
+static const char *const languages1[] = { "en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et", "fi", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "sv", "ru", "uk", NULL };
+static const ed_measured measured1[] = {
+    { "de", 0.0574, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
+    { "el", 0.369, 0, "FLEURS dev, 271 recordings", "2026-12-08", "cpu" },
+    { "en", 0.0216, 0, "LibriSpeech test-clean, 2620 recordings", "2026-12-08", "cpu" },
+    { "es", 0.0358, 0, "FLEURS dev, 408 recordings", "2026-12-08", "cpu" },
+    { "fr", 0.0509, 0, "FLEURS dev, 289 recordings", "2026-12-08", "cpu" },
+    { "it", 0.0275, 0, "FLEURS dev, 391 recordings", "2026-12-08", "cpu" },
+    { "nl", 0.0857, 0, "FLEURS dev, 171 recordings", "2026-12-08", "cpu" },
+    { "pl", 0.0616, 0, "FLEURS dev, 338 recordings", "2026-12-08", "cpu" },
+    { "pt", 0.0481, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
+};
+static const char *const languages2[] = { "en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et", "fi", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "sv", "ru", "uk", NULL };
+
 const ed_model ed_catalog[] = {
     {
         .name = "parakeet-tdt-0.6b-v2",
@@ -259,6 +277,12 @@ const ed_model ed_catalog[] = {
         .needs = NULL,
         .editions = model0,
         .n_editions = 7,
+        .by = "NVIDIA",
+        .released = NULL,
+        .family = "parakeet-tdt",
+        .languages = languages0,
+        .measured = measured0,
+        .n_measured = 1,
     },
     {
         .name = "parakeet-tdt-0.6b-v3",
@@ -268,6 +292,12 @@ const ed_model ed_catalog[] = {
         .needs = NULL,
         .editions = model1,
         .n_editions = 7,
+        .by = "NVIDIA",
+        .released = NULL,
+        .family = "parakeet-tdt",
+        .languages = languages1,
+        .measured = measured1,
+        .n_measured = 9,
     },
     {
         .name = "parakeet-ultra",
@@ -277,6 +307,10 @@ const ed_model ed_catalog[] = {
         .needs = NULL,
         .editions = model2,
         .n_editions = 7,
+        .by = "Moondream",
+        .released = NULL,
+        .family = "parakeet-tdt",
+        .languages = languages2,
     },
     {
         .name = "nemotron-3-diarization",
@@ -286,6 +320,9 @@ const ed_model ed_catalog[] = {
         .needs = "0.9.8",
         .editions = model3,
         .n_editions = 1,
+        .by = "NVIDIA",
+        .released = NULL,
+        .family = "sortformer",
     },
     {
         .name = "redimnet2-b4-vox2-lm",
@@ -295,6 +332,9 @@ const ed_model ed_catalog[] = {
         .needs = "0.9.9",
         .editions = model4,
         .n_editions = 1,
+        .by = "Palabra.ai",
+        .released = NULL,
+        .family = "redimnet2",
     },
 };
 const int ed_n_models = 5;

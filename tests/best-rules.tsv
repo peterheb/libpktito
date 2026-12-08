@@ -1,0 +1,18 @@
+# ed_best on the made-up models of tests/editions-rules.json: the model
+# for a language, "-" for none. en: rules-best-small's 1.99% is within
+# ED_BEST_SPREAD of rules-best-en's 1.92%, the lowest, and it is the
+# smaller download; rules-best-many's 2.16% is not. de: the lowest rate,
+# the preview's 1.00% and the too-new model's 2.00% never chosen. fr: no
+# model has a row, so the one listing the most languages. it: the same,
+# over a smaller download that lists fewer. pl: one model lists it. sv
+# and fi: only models that may not be chosen list them. ja: none does.
+# Both test suites read this file.
+language	system	os	qnn	model
+en	linux	0.0	-	rules-best-small
+de	linux	0.0	-	rules-best-small
+fr	linux	0.0	-	rules-best-norows
+it	linux	0.0	-	rules-best-norows
+pl	linux	0.0	-	rules-best-norows-small
+sv	linux	0.0	-	-
+fi	linux	0.0	-	-
+ja	linux	0.0	-	-

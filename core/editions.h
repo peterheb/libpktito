@@ -39,12 +39,33 @@ typedef struct {
     const char *note;                 /* what models.json says of it, or NULL */
 } ed_edition;
 
+/* The error rate a model was measured at in one language: one row a
+ * language, written by tools/catalog.py --measured from a run of the
+ * model's files, never by hand. Every model's row for a language is of
+ * the same set (tools/catalog.py), so two rows compare. */
+typedef struct {
+    const char *language;             /* "de" */
+    double rate;                      /* errors over the references' words: 0.0192 is 1.92% */
+    int cer;                          /* over their characters instead (ja, zh, ko) */
+    const char *set;                  /* "librispeech test-clean" */
+    const char *at;                   /* the day it was measured, "2026-12-08" */
+    const char *edition;              /* the edition it was measured on, "cpu" */
+} ed_measured;
+
 typedef struct {
     const char *name, *about;
     int task, status;                 /* ED_TRANSCRIBE, ED_DIARIZE or ED_EMBED; ED_STABLE or ED_PREVIEW */
     const char *needs;                /* the lowest pktito that loads its files; NULL: any */
     const ed_edition *editions;
     int n_editions;
+    const char *by;                   /* who the model is by: its vendor */
+    const char *released;             /* the day or month its checkpoint was published,
+                                         "2025-08" or "2025-08-14"; NULL: not written */
+    const char *family;               /* its files' architecture, as pk_model_caps.family:
+                                         what it can be asked, without loading it; NULL: not written */
+    const char *const *languages;     /* a transcriber's, NULL-ended; NULL: not said */
+    const ed_measured *measured;      /* a row a language it was measured in */
+    int n_measured;
 } ed_model;
 
 /* core/catalog.c, written from models.json by tools/catalog.py */
@@ -79,6 +100,24 @@ int ed_may(const ed_model *m, const ed_edition *e, int named);
  * mistake (tests/editioncheck looks for one), and the first is taken. NULL
  * when none may: a preview model not named, or one too new. */
 const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run)(const ed_edition *), int named);
+
+/* Error rates closer than this are one rate to ed_best: 0.1 point, where
+ * the sampling error of LibriSpeech test-clean's 52,576 words at 2% is
+ * 0.06 (sqrt(p (1 - p) / n)). */
+#define ED_BEST_SPREAD 0.001
+
+/* The transcriber for a language on d, of catalog's n models: of those
+ * that list the language and have an edition ed_choose gives unnamed (so
+ * no preview, and none too new), the lowest measured error rate; of those
+ * within ED_BEST_SPREAD of it, the smallest download (the chosen edition's
+ * files), then the lower rate, then the first. Where none has a row for
+ * the language: the one that lists the most languages, then the smallest
+ * download, then the first. NULL where no model lists it. */
+const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
+                        int (*can_run)(const ed_edition *));
+
+/* m's row for a language, or NULL */
+const ed_measured *ed_row(const ed_model *m, const char *language);
 
 /* m's CPU edition: every model has one (tools/catalog.py) */
 const ed_edition *ed_cpu(const ed_model *m);

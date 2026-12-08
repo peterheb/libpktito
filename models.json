@@ -202,7 +202,16 @@
             }
           }
         }
-      ]
+      ],
+      "family": "parakeet-tdt",
+      "measured": {
+        "en": {
+          "wer": 0.0192,
+          "set": "LibriSpeech test-clean, 2620 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      }
     },
     {
       "name": "parakeet-tdt-0.6b-v3",
@@ -431,7 +440,64 @@
             }
           }
         }
-      ]
+      ],
+      "family": "parakeet-tdt",
+      "measured": {
+        "de": {
+          "wer": 0.0574,
+          "set": "FLEURS dev, 363 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "el": {
+          "wer": 0.369,
+          "set": "FLEURS dev, 271 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "en": {
+          "wer": 0.0216,
+          "set": "LibriSpeech test-clean, 2620 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "es": {
+          "wer": 0.0358,
+          "set": "FLEURS dev, 408 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "fr": {
+          "wer": 0.0509,
+          "set": "FLEURS dev, 289 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "it": {
+          "wer": 0.0275,
+          "set": "FLEURS dev, 391 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "nl": {
+          "wer": 0.0857,
+          "set": "FLEURS dev, 171 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pl": {
+          "wer": 0.0616,
+          "set": "FLEURS dev, 338 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pt": {
+          "wer": 0.0481,
+          "set": "FLEURS dev, 386 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      }
     },
     {
       "name": "parakeet-ultra",
@@ -665,7 +731,8 @@
             }
           }
         }
-      ]
+      ],
+      "family": "parakeet-tdt"
     },
     {
       "name": "nemotron-3-diarization",
@@ -694,7 +761,8 @@
             }
           }
         }
-      ]
+      ],
+      "family": "sortformer"
     },
     {
       "name": "redimnet2-b4-vox2-lm",
@@ -724,7 +792,8 @@
             }
           }
         }
-      ]
+      ],
+      "family": "redimnet2"
     }
   ]
 }

@@ -183,6 +183,241 @@
           }
         }
       ]
+    },
+    {
+      "name": "rules-best-en",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["en"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-en",
+      "family": "parakeet-tdt",
+      "measured": {
+        "en": {
+          "wer": 0.0192,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      },
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-en.pkf",
+            "bytes": 600,
+            "sha256": "62555147553d48105d787046742233099f3a62c92a0d2c0ada26a1790ee86d19"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rules-best-many",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["en", "de", "fr"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-many",
+      "family": "parakeet-tdt",
+      "measured": {
+        "en": {
+          "wer": 0.0216,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "de": {
+          "wer": 0.0574,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      },
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-many.pkf",
+            "bytes": 700,
+            "sha256": "f8f94a32590a00234f3ad1245fff1488b6509990f1cbccdefda0e4dcd1876e3f"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rules-best-small",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["en", "de"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-small",
+      "family": "parakeet-tdt",
+      "measured": {
+        "en": {
+          "wer": 0.0199,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "de": {
+          "wer": 0.05,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      },
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-small.pkf",
+            "bytes": 300,
+            "sha256": "21b7f8a8ee64ba7b9b5faec7c8ce381279b3d051dd8b5cbba0f1922c34648f6a"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rules-best-norows",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["en", "de", "fr", "it"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-norows",
+      "family": "parakeet-tdt",
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-norows.pkf",
+            "bytes": 900,
+            "sha256": "27eb27e369df6ad1b6ee8df4b850210fae0b95502417256f81b5e0207690e322"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rules-best-norows-small",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["it", "pl"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-norows-small",
+      "family": "parakeet-tdt",
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-norows-small.pkf",
+            "bytes": 100,
+            "sha256": "5fc5f09785ff1bf85cd537fefecb7d7003371e5b7d6b14a4a3b5932b9fc2c600"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rules-best-preview",
+      "task": "transcribe",
+      "status": "preview",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["de", "it", "pl", "sv"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-preview",
+      "family": "parakeet-tdt",
+      "measured": {
+        "de": {
+          "wer": 0.01,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      },
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-preview.pkf",
+            "bytes": 50,
+            "sha256": "097fafb1386fbe39cd335ae7c410ba8c332e3628b50eae70470fd7e47408a3a0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rules-best-too-new",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["de", "it", "pl", "sv", "fi"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-too-new",
+      "family": "parakeet-tdt",
+      "needs": "99.0.0",
+      "measured": {
+        "de": {
+          "wer": 0.02,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      },
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-too-new.pkf",
+            "bytes": 50,
+            "sha256": "ff94c1ccc5399c77d4d41624731e36385b2c32f66d354e552ac808a2ce1a87bb"
+          }
+        }
+      ]
     }
   ]
 }
