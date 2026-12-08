@@ -409,7 +409,64 @@ static void failing_reads(void) {
     free(x);
 }
 
+/* The speech the chunks are cut from, where Silero's answer changed after
+ * its v6.2.3 (utils_vad.py at 446da2a, 2026-11-26; tests/segcheck.py holds
+ * every case to the Python, and these two are here for a run without it).
+ *
+ * A cut forced at max_speech with no pause to cut at: speech the model
+ * holds (0.45: under the 0.5 that starts speech, over the 0.35 that ends
+ * it) for 40 s after a second it is sure of goes on in the next segment.
+ * Before, the cut ended the speech until 0.5 came again: 0 to 9.95 s and
+ * 40.96 to 43.01 s were kept, 12.0 s of the 43.
+ *
+ * And the iterator's start, whose pad stops at the end before it: with a
+ * pad of 300 ms and a gap of 160 ms, the second start is the first end. */
+static void silero_cases(void) {
+    enum { N = 31 + 1250 + 62 + 31 };
+    static float p[N];
+    int n = 0;
+    for (int i = 0; i < 31; i++)
+        p[n++] = 0.9f;
+    for (int i = 0; i < 1250; i++)
+        p[n++] = 0.45f;
+    for (int i = 0; i < 62; i++)
+        p[n++] = 0.9f;
+    for (int i = 0; i < 31; i++)
+        p[n++] = 0.01f;
+    pk_seg_params sp;
+    pk_seg_defaults(&sp);
+    sp.max_speech_s = 10;
+    static pk_seg out[2 * N + 1];
+    static const pk_seg WANT[] = { { 0, 158720 }, { 158720, 317440 }, { 317440, 476160 }, { 476160, 634880 }, { 634880, 688096 } };
+    const size_t k = pk_segments(p, N, RATE, 0, &sp, out, 2 * N + 1);
+    int same = k == 5;
+    for (size_t i = 0; same && i < 5; i++)
+        same = out[i].start == WANT[i].start && out[i].end == WANT[i].end;
+    cases++;
+    if (!same)
+        FAIL("segments: speech held across a forced cut, %zu segments, the first ending at %lld", k, (long long)out[0].end);
+
+    pk_seg_defaults(&sp);
+    sp.speech_pad_ms = 300;
+    pk_vad_iter it;
+    pk_vad_iter_init(&it, RATE, &sp);
+    static const int64_t EVENTS[] = { 0, 9920, 9920, 17600 };
+    int e = 0, ok = 1;
+    for (int i = 0; i < 35; i++) {
+        int64_t at = 0;
+        const int what = pk_vad_iter_step(&it, i < 10 || (i >= 15 && i < 25) ? 0.9f : 0.01f, &at);
+        if (what != PK_VAD_NONE) {
+            ok &= e < 4 && at == EVENTS[e] && what == (e % 2 ? PK_VAD_END : PK_VAD_START);
+            e++;
+        }
+    }
+    cases++;
+    if (!ok || e != 4)
+        FAIL("iterator: a start padded back past the end before it, %d events", e);
+}
+
 int main(void) {
+    silero_cases();
     edge_cases();
     failing_reads();
     quiet = calloc(LONGEST, sizeof *quiet);
