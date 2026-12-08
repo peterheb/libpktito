@@ -259,7 +259,8 @@ published models go ("What of it is built" below). The shape:
   language, have a row for it and have an edition that fits the device
   (`ed_choose`), the lowest error rate; within the run-to-run spread of
   it, the smaller download. No row for the language: the model with the
-  most languages that lists it. core/editions.c holds the rule and
+  most languages that lists it, then the later released, then the
+  smaller download. core/editions.c holds the rule and
   tests/editioncheck holds it to a table, as it does `ed_choose`, so
   pktito-c and the apps pick the same model:
 
@@ -287,11 +288,30 @@ EDITION` writes a row. A rate is a fraction (0.0192), not the 0.0 of the
   made-up models, a row for each clause) and tests/best.tsv (models.json),
   both in make check-c, and written for pktito-app's cargo test to read
   as it reads editions.tsv.
-- The five published models have their `family`. Parakeet v2 and v3 have
-  rows from the runs of 2026-12-08 in docs/COHERE.md: English on
-  LibriSpeech test-clean (1.92% and 2.16%, so `ed_best("en")` is v2), and
-  v3's eight FLEURS dev languages. `pktito-c models --all` prints each
-  model's vendor and rows.
+- The five published models have their `family`. The three Parakeets
+  have rows from runs of 2026-12-08, each recording whole on the CPU:
+  English on LibriSpeech test-clean (v2 1.92%, Ultra 2.04%, v3 2.16%, so
+  `ed_best("en")` is v2, Ultra being 0.12 from it), and eight FLEURS dev
+  languages for v3 and Ultra, Ultra the lower in each:
+
+  | FLEURS dev | recordings | v3     | Ultra  |
+  | ---------- | ---------- | ------ | ------ |
+  | de         | 363        | 5.74%  | 4.71%  |
+  | el         | 271        | 36.90% | 33.50% |
+  | es         | 408        | 3.58%  | 3.16%  |
+  | fr         | 289        | 5.09%  | 4.83%  |
+  | it         | 391        | 2.75%  | 2.10%  |
+  | nl         | 171        | 8.57%  | 7.15%  |
+  | pl         | 338        | 6.16%  | 5.71%  |
+  | pt         | 386        | 4.81%  | 3.86%  |
+
+  So every language the two share is Ultra's: these eight by their rows,
+  and the other sixteen, which have none, by its release, the two listing
+  the same 25 languages in files 128 bytes apart. Before Ultra had rows
+  the rule gave v3 for each, the one model measured, where pktito-app
+  offers Ultra in v3's place. `pktito-c models --all` prints each model's
+  vendor and rows.
+
 - pktito-c with several recognizers in models/ and no -m takes
   `--language`'s best of them (`ed_best` over the ones found): v2 for
   `--language en`, v3 for `--language de`, where it stopped and asked for
@@ -302,7 +322,8 @@ EDITION` writes a row. A rate is a fraction (0.0192), not the 0.0 of the
   2026-12-08: Parakeet v2 2025-05-01 and v3 2025-08-14 (each card's
   "Release Date"), Nemotron-3-Diarization 2026-09-23 (its card's), and
   ReDimNet2 2026-03-04 (the day its v1.0.0 release was published on
-  GitHub). Parakeet Ultra's card states none and it has none here.
+  GitHub). Parakeet Ultra's card states none; its is 2026-09-23, the day
+  of its repository's one commit, which holds the weights.
 - tests/wercheck.py writes a row itself: `--retry --measured LANGUAGE SET`
   calls `catalog.py --measured` with the WER it found, SET and the count
   of recordings, the day, and the CPU's edition. A row on another set than

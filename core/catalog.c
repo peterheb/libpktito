@@ -267,6 +267,17 @@ static const ed_measured measured1[] = {
     { "pt", 0.0481, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages2[] = { "en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et", "fi", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "sv", "ru", "uk", NULL };
+static const ed_measured measured2[] = {
+    { "de", 0.0471, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
+    { "el", 0.335, 0, "FLEURS dev, 271 recordings", "2026-12-08", "cpu" },
+    { "en", 0.0204, 0, "LibriSpeech test-clean, 2620 recordings", "2026-12-08", "cpu" },
+    { "es", 0.0316, 0, "FLEURS dev, 408 recordings", "2026-12-08", "cpu" },
+    { "fr", 0.0483, 0, "FLEURS dev, 289 recordings", "2026-12-08", "cpu" },
+    { "it", 0.021, 0, "FLEURS dev, 391 recordings", "2026-12-08", "cpu" },
+    { "nl", 0.0715, 0, "FLEURS dev, 171 recordings", "2026-12-08", "cpu" },
+    { "pl", 0.0571, 0, "FLEURS dev, 338 recordings", "2026-12-08", "cpu" },
+    { "pt", 0.0386, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
+};
 
 const ed_model ed_catalog[] = {
     {
@@ -308,9 +319,11 @@ const ed_model ed_catalog[] = {
         .editions = model2,
         .n_editions = 7,
         .by = "Moondream",
-        .released = NULL,
+        .released = "2026-09-23",
         .family = "parakeet-tdt",
         .languages = languages2,
+        .measured = measured2,
+        .n_measured = 9,
     },
     {
         .name = "nemotron-3-diarization",

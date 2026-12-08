@@ -111,8 +111,12 @@ const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run
  * no preview, and none too new), the lowest measured error rate; of those
  * within ED_BEST_SPREAD of it, the smallest download (the chosen edition's
  * files), then the lower rate, then the first. Where none has a row for
- * the language: the one that lists the most languages, then the smallest
- * download, then the first. NULL where no model lists it. */
+ * the language: the one that lists the most languages, then the latest
+ * released (a model with no date before any with one), then the smallest
+ * download, then the first. NULL where no model lists it. The release
+ * comes before the size because Parakeet Ultra and v3 list the same 25
+ * languages in files 128 bytes apart (models.json, 2026-12-08), and Ultra,
+ * the later, has the lower rate in each of the nine they were measured in. */
 const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
                         int (*can_run)(const ed_edition *));
 

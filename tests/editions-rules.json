@@ -263,7 +263,7 @@
       "task": "transcribe",
       "status": "stable",
       "about": "a made-up model for ed_best's rules",
-      "languages": ["en", "de"],
+      "languages": ["en", "de", "cs"],
       "by": "nobody",
       "license": "MIT",
       "license_url": "https://example.invalid/license",
@@ -296,7 +296,8 @@
             "sha256": "21b7f8a8ee64ba7b9b5faec7c8ce381279b3d051dd8b5cbba0f1922c34648f6a"
           }
         }
-      ]
+      ],
+      "released": "2026-02"
     },
     {
       "name": "rules-best-norows",
@@ -329,7 +330,7 @@
       "task": "transcribe",
       "status": "stable",
       "about": "a made-up model for ed_best's rules",
-      "languages": ["it", "pl"],
+      "languages": ["it", "pl", "cs"],
       "by": "nobody",
       "license": "MIT",
       "license_url": "https://example.invalid/license",
@@ -348,7 +349,8 @@
             "sha256": "5fc5f09785ff1bf85cd537fefecb7d7003371e5b7d6b14a4a3b5932b9fc2c600"
           }
         }
-      ]
+      ],
+      "released": "2025-08-14"
     },
     {
       "name": "rules-best-preview",

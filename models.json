@@ -734,7 +734,64 @@
           }
         }
       ],
-      "family": "parakeet-tdt"
+      "family": "parakeet-tdt",
+      "released": "2026-09-23",
+      "measured": {
+        "de": {
+          "wer": 0.0471,
+          "set": "FLEURS dev, 363 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "el": {
+          "wer": 0.335,
+          "set": "FLEURS dev, 271 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "en": {
+          "wer": 0.0204,
+          "set": "LibriSpeech test-clean, 2620 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "es": {
+          "wer": 0.0316,
+          "set": "FLEURS dev, 408 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "fr": {
+          "wer": 0.0483,
+          "set": "FLEURS dev, 289 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "it": {
+          "wer": 0.021,
+          "set": "FLEURS dev, 391 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "nl": {
+          "wer": 0.0715,
+          "set": "FLEURS dev, 171 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pl": {
+          "wer": 0.0571,
+          "set": "FLEURS dev, 338 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pt": {
+          "wer": 0.0386,
+          "set": "FLEURS dev, 386 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      }
     },
     {
       "name": "nemotron-3-diarization",

@@ -160,13 +160,13 @@ static const ed_measured measured4[] = {
     { "de", 0.0574, 0, "a made-up set", "2026-12-08", "cpu" },
     { "en", 0.0216, 0, "a made-up set", "2026-12-08", "cpu" },
 };
-static const char *const languages5[] = { "en", "de", NULL };
+static const char *const languages5[] = { "en", "de", "cs", NULL };
 static const ed_measured measured5[] = {
     { "de", 0.05, 0, "a made-up set", "2026-12-08", "cpu" },
     { "en", 0.0199, 0, "a made-up set", "2026-12-08", "cpu" },
 };
 static const char *const languages6[] = { "en", "de", "fr", "it", NULL };
-static const char *const languages7[] = { "it", "pl", NULL };
+static const char *const languages7[] = { "it", "pl", "cs", NULL };
 static const char *const languages8[] = { "de", "it", "pl", "sv", NULL };
 static const ed_measured measured8[] = {
     { "de", 0.01, 0, "a made-up set", "2026-12-08", "cpu" },
@@ -252,7 +252,7 @@ const ed_model ed_rules_catalog[] = {
         .editions = model5,
         .n_editions = 1,
         .by = "nobody",
-        .released = NULL,
+        .released = "2026-02",
         .family = "parakeet-tdt",
         .languages = languages5,
         .measured = measured5,
@@ -280,7 +280,7 @@ const ed_model ed_rules_catalog[] = {
         .editions = model7,
         .n_editions = 1,
         .by = "nobody",
-        .released = NULL,
+        .released = "2025-08-14",
         .family = "parakeet-tdt",
         .languages = languages7,
     },

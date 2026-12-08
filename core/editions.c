@@ -117,6 +117,17 @@ static int lists(const ed_model *m, const char *language) {
 
 static uint64_t download(const ed_edition *e) { return e->model.bytes + (e->encoder.file ? e->encoder.bytes : 0); }
 
+/* Whether a was released after b: 1, -1 for before, 0 where they cannot
+ * be told apart. A model with no date is before any with one; a month and
+ * a day in it ("2025-08", "2025-08-14") are not told apart. */
+static int newer(const char *a, const char *b) {
+    if (!a || !b)
+        return (a != NULL) - (b != NULL);
+    const size_t la = strlen(a), lb = strlen(b);
+    const int c = strncmp(a, b, la < lb ? la : lb);
+    return (c > 0) - (c < 0);
+}
+
 const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
                         int (*can_run)(const ed_edition *)) {
     /* the lowest rate of those that may be chosen, for the spread to be from */
@@ -132,6 +143,7 @@ const ed_model *ed_best(const ed_model *catalog, int n, const char *language, co
     uint64_t best_bytes = 0;
     double best_rate = 0;
     int best_langs = 0;
+    const char *best_at = NULL;
     for (int i = 0; i < n; i++) {
         const ed_model *m = &catalog[i];
         const int langs = lists(m, language);
@@ -145,8 +157,11 @@ const ed_model *ed_best(const ed_model *catalog, int n, const char *language, co
                 continue;
             if (!best || bytes < best_bytes || (bytes == best_bytes && r->rate < best_rate))
                 best = m, best_bytes = bytes, best_rate = r->rate;
-        } else if (!best || langs > best_langs || (langs == best_langs && bytes < best_bytes))
-            best = m, best_bytes = bytes, best_langs = langs;
+        } else {                    /* by what the models say of themselves */
+            const int later = best ? newer(m->released, best_at) : 0;
+            if (!best || langs > best_langs || (langs == best_langs && (later > 0 || (!later && bytes < best_bytes))))
+                best = m, best_bytes = bytes, best_langs = langs, best_at = m->released;
+        }
     }
     return best;
 }
