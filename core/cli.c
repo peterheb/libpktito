@@ -174,7 +174,9 @@ static const char *usage_options =
     "      --max-chunk S   longest chunk, in seconds (the model's own: 30.72 for\n"
     "                      Parakeet); longer audio is cut at pauses\n"
     "      --language CODE the language spoken, such as en, for a model that is\n"
-    "                      told it (pktito-c info); without it the model tells\n"
+    "                      told it (pktito-c info); without it the model tells.\n"
+    "                      With several models in models/ and no -m, it picks\n"
+    "                      the one measured best for it (pktito-c models --all)\n"
     "      --clean         leave out fillers and repeats, for a model that can\n"
     "                      An option a model cannot take is refused.\n"
     "      --no-retry      don't retranscribe speech that gave no words\n"
@@ -569,14 +571,24 @@ static int named_only(const ed_model *m, char *why, size_t cap) {
  * else models/ beside pktito-c, each of models.json's transcribers that
  * pktito-c takes unasked in its edition for this machine where that
  * edition is all there (a slim file and its encoder), else its whole .pkf,
- * the CPU's; one model, or -m says which */
+ * the CPU's; one model, or -m says which, or --language does: of two or
+ * more there, the catalog's best for that language (ed_best: the lowest
+ * measured error rate, as pktito-c models --all prints them) */
 static int want_dev;    /* the command line's --cpu, --gpu or --npu, for find_model */
+static const char *want_language;   /* its --language, or NULL */
+/* --language chose the model, and the model is not told one (Parakeet
+ * writes what it hears): the flag has done its work, and is the
+ * document's language without being asked of the model, which would
+ * refuse it (pk_asr_check) */
+static int language_chose, language_unasked;
 
 static const char *find_model(const char *argv0, char *found, size_t cap) {
     char dir[4096], p[4608], slim_alone[4608] = "", skipped[4608 + 64] = "";
     for (int d = 0; d < 2; d++) {
         models_dir(d, argv0, dir, sizeof dir);
         int n = 0;
+        static ed_model have[8];        /* the models found, and each one's file */
+        static char at[8][4608];
         for (int i = 0; i < ed_n_models; i++) {
             const ed_model *m = &ed_catalog[i];
             char pick[4608] = "", why[64];
@@ -600,13 +612,24 @@ static const char *find_model(const char *argv0, char *found, size_t cap) {
             snprintf(p, sizeof p, "%s%s.pkf", dir, m->name);
             if (!pick[0] && file_size(p) >= 0)
                 snprintf(pick, sizeof pick, "%s", p);
-            if (pick[0] && n++)
-                die("two models, %s and %s: say which with -m", found, pick);
-            if (pick[0])
-                snprintf(found, cap, "%s", pick);
+            if (pick[0] && n < 8) {
+                have[n] = *m;
+                snprintf(at[n++], sizeof at[0], "%s", pick);
+            }
         }
-        if (n)
+        int k = 0;
+        if (n > 1) {
+            const ed_model *best = want_language ? ed_best(have, n, want_language, device(), can_run) : NULL;
+            if (!best)
+                die("two models, %s and %s: say which with -m%s", at[0], at[1],
+                    want_language ? "" : ", or the language spoken with --language");
+            k = (int)(best - have);
+            language_chose = 1;
+        }
+        if (n) {
+            snprintf(found, cap, "%s", at[k]);
             return found;
+        }
     }
     if (slim_alone[0])
         die("%s runs only with its NPU's encoder beside it, in a build with that NPU: pktito-c models says "
@@ -636,6 +659,9 @@ static pk_model *load_model(const char *flag, const char *argv0) {
     if (pk_model_speakers(m))
         die("%s is a diarizer's model, which says who speaks when, not what is said: --diarizer takes it", p);
     model_path = p;
+    pk_model_caps caps;
+    pk_model_caps_get(m, &caps);
+    language_unasked = language_chose && !caps.takes_language;
     return m;
 }
 
@@ -1026,7 +1052,7 @@ static double max_chunk_of(const opts *o, const pk_model *m) {
 
 /* --language and --clean, as the library is asked them */
 static pk_ask ask_of(const opts *o) {
-    return (pk_ask){ o->language, NULL, o->clean ? PK_STYLE_CLEAN : PK_STYLE_DEFAULT };
+    return (pk_ask){ language_unasked ? NULL : o->language, NULL, o->clean ? PK_STYLE_CLEAN : PK_STYLE_DEFAULT };
 }
 
 /* What pk_asr_transcribe is asked for m: the model's own, less what the
@@ -3150,6 +3176,7 @@ int main(int argc, char **argv) {
         die("cannot read the command line");
     parse(argc, argv, &o);
     want_dev = o.dev;
+    want_language = o.language;
     if (!strcmp(o.cmd, "models")) {
         const int rc = models(&o, argv[0]);
         free(o.ins);

@@ -178,6 +178,19 @@ rc 1 env PKTITO_GPU=0 ./pktito-c --gpu -m "$MODEL" tests/data/test.wav
 [ "$has_gpu" = 0 ] || PKTITO_GPU=0 ./pktito-c --gpu -m "$MODEL" tests/data/test.wav 2>&1 | grep -q 'PKTITO_GPU=0' \
   || { echo "pktito-c: FAIL - PKTITO_GPU=0 --gpu did not name the variable"; exit 1; }
 echo "pktito-c: ends 2 for a command line it cannot act on and 1 for a run that failed; PKTITO_GPU=0 keeps --gpu off the GPU"
+
+# With both of NVIDIA's recognizers in models/ and no -m, --language picks
+# the catalog's best for it (ed_best: tests/best.tsv says v2 for English,
+# v3 for German), and nothing else does.
+if [ -f models/parakeet-tdt-0.6b-v2.pkf ] && [ -f models/parakeet-tdt-0.6b-v3.pkf ] && [ -z "${PKTITO_MODEL:-}" ]; then
+  picked() { ./pktito-c info $1 2>/dev/null | sed -n 's/^model  *\([^,]*\),.*/\1/p'; }
+  [ "$(picked "--language en")" = parakeet-tdt-0.6b-v2 ] && [ "$(picked "--language de")" = parakeet-tdt-0.6b-v3 ] \
+    && [ -z "$(picked "")" ] && [ -z "$(picked "--language ja")" ] \
+    || { echo "pktito-c: --language does not pick the model tests/best.tsv says"; exit 1; }
+  ./pktito-c --language en tests/data/test.wav > /dev/null 2>&1 \
+    || { echo "pktito-c: --language en, with two models: the run failed"; exit 1; }
+  echo "pktito-c: with two models and no -m, --language picks the one measured best for it"
+fi
 # the speaker embedder has the CPU's path alone: embed, and bench with its model, take --cpu
 # and refuse --gpu and --npu, and every option that is a transcript's; --at and --seconds are
 # its own, refused of a transcript and of bench with a recognizer's model; a model of the

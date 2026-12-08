@@ -292,12 +292,16 @@ EDITION` writes a row. A rate is a fraction (0.0192), not the 0.0 of the
   LibriSpeech test-clean (1.92% and 2.16%, so `ed_best("en")` is v2), and
   v3's eight FLEURS dev languages. `pktito-c models --all` prints each
   model's vendor and rows.
+- pktito-c with several recognizers in models/ and no -m takes
+  `--language`'s best of them (`ed_best` over the ones found): v2 for
+  `--language en`, v3 for `--language de`, where it stopped and asked for
+  -m. A Parakeet is not told a language, so there the flag has chosen
+  the model and is the document's language, and is not asked of it.
+  tests/check-c.sh holds the choice where both files are.
 - Not built: `released` for any model (no date is written: a person's to
   give, from the vendor's page); wercheck.py calling `--measured` itself;
-  pktito-c choosing by `ed_best` where two recognizers are in models/ (it
-  still asks for -m); pktito-app's editions.rs, which mirrors
-  core/editions.c; and an entry for any Cohere or Qwen file, none being
-  published.
+  pktito-app's editions.rs, which mirrors core/editions.c; and an entry
+  for any Cohere or Qwen file, none being published.
 
 ## What is built (branch `cohere`, 2026-12-07)
 
