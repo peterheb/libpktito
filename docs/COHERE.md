@@ -251,6 +251,38 @@ marks. Measured on nano's transcripts of FLEURS's 60 recordings a language
 Not looked at: Arabic's line as a right-to-left one (the cues' text is in
 reading order, which a player lays out), and the 2B model's transcripts.
 
+## FLEURS's whole dev sets
+
+Every recording of thirteen languages' dev sets (tools/corpus.py fleurs,
+`--count 0`), the int8 files, the language told to the Cohere models,
+pktito's cut, 2026-12-08 on the 9950X. WER, and the characters' error
+rate for Japanese, Korean and Chinese; the references are FLEURS's raw
+transcriptions through tools/pktito_tools/wer.py's normalizer.
+
+| language | recordings | words or characters | nano   | 2B     | Parakeet v3 |
+| -------- | ---------- | ------------------- | ------ | ------ | ----------- |
+| ar       | 295        | 5 325               | 11.66% | 10.59% |             |
+| de       | 363        | 7 410               | 4.35%  | 3.16%  | 5.74%       |
+| el       | 271        | 6 062               | 8.40%  | 4.88%  | 36.90%      |
+| es       | 408        | 10 125              | 2.88%  | 2.09%  | 3.58%       |
+| fr       | 289        | 6 644               | 4.23%  | 2.63%  | 5.09%       |
+| it       | 391        | 8 752               | 1.78%  | 1.18%  | 2.75%       |
+| ja       | 266        | 12 820              | 3.18%  | 1.61%  |             |
+| ko       | 226        | 10 419              | 4.68%  | 3.71%  |             |
+| nl       | 171        | 3 733               | 6.08%  | 4.66%  | 8.57%       |
+| pl       | 338        | 5 938               | 5.61%  | 2.80%  | 6.16%       |
+| pt       | 386        | 8 461               | 3.62%  | 2.78%  | 4.81%       |
+| vi       | 361        | 10 422              | 5.01%  | 3.40%  |             |
+| zh       | 409        | 14 729              | 8.03%  | 6.20%  |             |
+
+Nano is ahead of Parakeet v3 in each of the eight languages both have,
+and the 2B model ahead of nano in all thirteen. Parakeet v3's Greek is
+its own: it leaves the final sigma off words ("Οι άραβε έφεραν επίση"),
+and 48 of its 271 transcripts are more than half wrong, some written as
+another language. The sets of 60 above are a seventh of these, and agree
+with them to within a point and a half but for Chinese (6.18% of 60,
+8.03% of 409) and Vietnamese (7.00% of 60, 5.01% of 361).
+
 ## The language, told or not
 
 The prompt has a place for the language, and a token for "not told"
@@ -418,7 +450,11 @@ test.wav: 1.23 s on 16 threads (49x; encoder 0.697 s, tokens 0.488 s at
 variants were not measured: int8 everywhere is nano's choice carried over,
 and held.
 
-The other boards, 2026-12-08 (8c40d9f, the file reconverted): the
+On the 9950X at 8c40d9f, after nano's climbs and with the words' times,
+2026-12-08: 1.01 and 1.03 s on 16 threads (59x; encoder 0.527 s, tokens
+0.42 to 0.44 at 2.34 to 2.43 ms each, word times 0.019).
+
+The other boards, the same day (the file reconverted): the
 12900HK (avx2-vnni, its six P cores) and a Pi 5 (neon-dp-a76, four
 threads) write the 9950X's document of test.wav byte for byte. The
 minute takes the 12900HK 3.03 s (19.8x; encoder 2.30 s, tokens 0.58 at
