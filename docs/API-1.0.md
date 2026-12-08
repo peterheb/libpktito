@@ -337,6 +337,11 @@ Against the sketch above, as built:
 
 ### Step 4, as the branches stand (2026-12-08)
 
+Done since, on branch `cohere-qwen` (this branch with `qwen` merged in,
+then Qwen hosted in `pk_asr`): that branch's copy of this file says what
+was built, and its docs/QWEN.md what was measured. What follows is the
+state the merge started from.
+
 `qwen` (e6c452f, nine commits from be9c1f0, 5338 lines) is not rebased
 here: it is another session's, and is left as it is. A merge of it into
 `cohere` conflicts in nine files (`git merge-tree`): Makefile,
