@@ -334,3 +334,40 @@ Against the sketch above, as built:
    through `pk_asr_use_aligner`.
 5. pktito-server and the apps on the new shapes (the Mac session's, after
    0.9.9).
+
+### Step 4, as the branches stand (2026-12-08)
+
+`qwen` (e6c452f, nine commits from be9c1f0, 5338 lines) is not rebased
+here: it is another session's, and is left as it is. A merge of it into
+`cohere` conflicts in nine files (`git merge-tree`): Makefile,
+core/asr.c, core/cli.c, core/model.c, core/model.h, core/pkf.h,
+core/pktito.h, tools/pktito_tools/cli.py and tools/pktito_tools/pkf.py.
+What each meets:
+
+- core/pkf.h, core/model.c: its `PK_U32 = 2` is this branch's
+  `PK_I32 = 2`, a Cohere file's tables. One of them moves; the rule
+  above gives Qwen's 3, and its three tiny files and converter change
+  with it. Its pieces are raw bytes of any length, NUL among them, under
+  types 1 to 5; here a piece that is not UTF-8 alone is type 6 and one
+  byte. The validator needs one rule for both: type 6 of any length,
+  NUL allowed, and no piece of another type that is not UTF-8.
+- The file's metadata: a "qwen3-asr" file is not published either, so it
+  takes the rule a Cohere file has (`languages`, `license`,
+  `source_sha256`, `pktito_min`), and `validate_meta`'s `whole` becomes
+  "not one of the three architectures published before it".
+- core/pktito.h: `pk_qwen`, `pk_qwen_opts`, `pk_qwen_word`,
+  `pk_qwen_chunk` and `pk_qwen_transcribe` are a second transcriber. Its
+  options are `pk_ask`'s (`language` as a BCP 47 code where it has
+  "Chinese", `context`, and `max_new` a cap a caller does not set); its
+  words are `pk_word`s in samples with `glued` from their bytes, as
+  Cohere's; `raw_times` is a state of the aligner's, not a caller's ask.
+  `pk_model_is_qwen` and `pk_qwen_is_aligner` are `pk_model_caps`' task.
+- core/asr.c: `pk_asr_new` hosts it as it hosts Cohere (`m->co`), and
+  `pk_asr_use_aligner` gives a recognizer without word times the
+  aligner's, which is where `PK_TASK_ALIGN` and `times.from` =
+  "aligner" are first needed.
+- core/cli.c: its 382 lines are a path of its own for one family; with
+  the above they go, as Cohere's did (d9c5216).
+- core/transcribe.c, core/vad.c: its 17 lines merge without conflict and
+  are to be read against the cut this branch measured for Cohere
+  (docs/COHERE.md, "The recording's cut").

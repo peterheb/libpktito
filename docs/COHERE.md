@@ -414,10 +414,24 @@ threads that came of them. Not tried:
   dictionary to say where a word ends.
 - Sentences: the rule's frame counts are scaled to 10 ms, and a period has
   no time of its own here, so an abbreviation's period is judged by the
-  pause after it alone. Not measured against texts as Parakeet's was
-  (tests/sentcheck --eval).
-- --stream: the stretches are heard as Parakeet's are; the 1000 ms pause
-  was chosen on Parakeet's WER and is not measured for this model.
+  pause after it alone. On long40 (`tests/sentcheck --eval`, nano,
+  2026-12-08) 1444 ends at every mark become 1391 sentences: 12 joined at
+  a ? or ! before a small letter, 14 at a period before one, and 33 at an
+  abbreviation's period, every one of them a title's or an initial's
+  (Mr., Mrs., Dr., "Littleburn W. Boggs"), which this model writes with
+  the period Parakeet mostly leaves out (5 and 7 there). Of 34 periods
+  shaped like one, the one that ended a sentence did ("C. B. | I cannot
+  deny", a pause of 170 ms). Not read against the texts in the other
+  languages.
+- --stream: the stretches are heard as Parakeet's are, and the 1000 ms
+  pause chosen on Parakeet's WER holds for this model, which the pause
+  moves less. long40, `--stream --pause`, 2026-12-08 (the file whole:
+  nano 1.90%, v2 1.99%):
+
+  | `--pause` | 300   | 500   | 700   | 1000  | 1500  | 2000 ms |
+  | --------- | ----- | ----- | ----- | ----- | ----- | ------- |
+  | nano      | 2.22% | 2.11% | 2.05% | 2.01% | 1.99% | 1.98%   |
+  | v2        |       | 2.29% |       | 2.06% |       | 1.91%   |
 - `make check`: the Python half has no Cohere reference of its own; the
   comparisons with transformers above are run by hand
   (tools/cohere_golden.py, tools/cohere_quantcheck.py).

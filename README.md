@@ -1302,6 +1302,7 @@ way - pktito-app's lines until now - the ends `pk_sentences` takes out are
 | AliceBench, v3                  | 1893 → 1822 | 65                        | 5            | 1                       |
 | long40, v2                      | 1310 → 1288 | 12                        | 5            | 5                       |
 | long40, v3                      | 1332 → 1316 | 9                         | 0            | 7                       |
+| long40, Cohere nano             | 1444 → 1391 | 12                        | 14           | 33                      |
 | FLEURS's six sets, v3           | 420 → 415   | 0                         | 1            | 4                       |
 | LibriVox in seven languages, v3 | 4848 → 4720 | 61                        | 14           | 55                      |
 
