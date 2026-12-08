@@ -4310,3 +4310,50 @@ the edge rows each item makes again.
 8 kept: most of the gain, and nothing a single thread can see. The run
 at 16 threads is 0.366, 0.365 s, where f365e25 was 0.411, 0.408; at 1
 thread 1.068 where it was 1.091, 1.080.
+
+## 2026-12-08 - Cohere nano's threads on the 12900HK, and which of its cores are fast (results: kept)
+
+The hypothesis is backend/neon/CLIMB.md's of this day, from the M4 Pro:
+the transcriber's pool a thread a core of every kind but the slowest.
+The 12900HK (six P, eight E, Ubuntu's Linux 7.0.0-38, gcc 15.2,
+avx2-vnni), e978b93, test.wav, `pktito-c bench -t N`, best of 3:
+
+| threads         | whole   | encoder | tokens          |
+| --------------- | ------- | ------- | --------------- |
+| 1               | 2.423 s | 1.531   | 0.623 (3.46 ms) |
+| 6               | 0.854   | 0.458   | 0.283 (1.57)    |
+| 8               | 0.946   | 0.485   | 0.353 (1.96)    |
+| 12              | 0.937   | 0.437   | 0.394 (2.19)    |
+| 14, the default | 0.971   | 0.455   | 0.413 (2.29)    |
+| 16              | 0.970   | 0.458   | 0.409 (2.27)    |
+| 20              | 0.938   | 0.453   | 0.379 (2.10)    |
+
+As on the M4 Pro, the tokens are quickest on the fast cores alone and
+the encoder gains nothing past them.
+
+With the pool pk_os_cores_but_slowest's, the default stayed 14: under
+this kernel every one of the board's twenty CPUs says cpu_capacity 1024,
+P and E alike, where the kernels before said none and core/os.c read the
+cpufreq maxima (5.0 and 4.9 GHz for the P cores, 3.8 for the E), so
+pk_os_fast_cores and pk_os_cores_but_slowest had been answering "one
+kind" here for every model since the kernel changed. core/os.c now takes
+the cpufreq maxima where every core's capacity is the same. After, three
+runs each:
+
+| | before (14 threads) | after |
+| --- | --- | --- |
+| Cohere nano, test.wav | 0.912, 0.969, 0.966 s | 0.851, 0.852, 0.852 (6 threads) |
+| Parakeet v2, --cpu, best of 5, two rounds | 0.739, 0.726 | 0.770, 0.728 |
+| Parakeet v3, the same | 0.748, 0.744 | 0.745, 0.745 |
+| the diarizer alone, bench --speakers | 0.333, 0.332 | 0.332, 0.332 |
+| B2's embedding of 4 s, best of 20 (mean) | 16.64 ms (17.22), 8 threads | 16.95 (17.48), 6 threads |
+| B4's | 57.40 (57.97), 8 | 58.46 (59.56), 6 |
+
+Parakeet and the diarizer race the fast kind against every core and keep
+what they kept. The embedders' count goes from eight to the six P cores
+and they are 2% slower by it (at -t 8 after: 16.88 and 57.01 ms), which
+is the count's rule (backend/neon/CLIMB.md, 2026-12-06) meeting a board
+it was not measured on. KEPT, both: nano's default is 12% quicker here.
+
+Not done: the embedders' count on a board of six fast cores and eight
+slow, where eight threads are 2% better than six.

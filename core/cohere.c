@@ -209,7 +209,12 @@ pk_cohere *pk_cohere_new(const pk_model *m, int threads) {
         return NULL;
     c->m = m;
     c->w = m->co;
-    c->pool = pk_pool_new(threads > 0 ? threads : pk_os_cores());
+    /* A thread a core of every kind but the slowest: a token's products
+     * are small and each waits for its slowest thread, so an M4 Pro's four
+     * E cores make a token three times as long (1.50 ms on twelve threads,
+     * 0.51 on its eight P) and give the encoder nothing (0.219 s, 0.205):
+     * backend/neon/CLIMB.md, 2026-12-08. */
+    c->pool = pk_pool_new(threads > 0 ? threads : pk_os_cores_but_slowest());
     if (!c->pool) {
         free(c);
         return NULL;
