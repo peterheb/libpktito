@@ -18,7 +18,14 @@
  * code and a transcript's tokens, and its result each word the tokens make,
  * first:count:labels, the alignment head's labels with commas between
  * them (core/cohere_align.c, co_words).
+ *
+ *   cocheck MODEL.pkf --words < lines > words
+ *
+ * And what was heard of a transcript's tokens alone (pk_heard_of): a line
+ * is the tokens, its result the words, each on from the one before with a
+ * space, or with "+" where it is glued to it (pk_twords).
  */
+#include "asr.h"
 #include "cohere.h"
 #include "pktito.h"
 #include "wav.h"
@@ -40,11 +47,28 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cocheck: %s: %s\n", argv[1], m ? "not a Cohere model" : err);
         return 1;
     }
-    const int labels = argc > 2 && !strcmp(argv[2], "--labels");
-    pk_cohere *c = pk_cohere_new(m, argc > 2 && !labels ? atoi(argv[2]) : 0);
+    const int labels = argc > 2 && !strcmp(argv[2], "--labels"), words = argc > 2 && !strcmp(argv[2], "--words");
+    pk_cohere *c = pk_cohere_new(m, argc > 2 && !labels && !words ? atoi(argv[2]) : 0);
     static char line[1 << 16];
     static float x[35 * 16000 + 1];
     static uint32_t ref[4096];
+    while (words && fgets(line, sizeof line, stdin)) {
+        static pk_ftok ft[4096];
+        static pk_tword tw[4096];
+        static char texts[1 << 16];
+        static pk_hbuf hb;
+        pk_heard h;
+        long n = 0;
+        for (char *t = strtok(line, " \t\n"); t && n < 4096; t = strtok(NULL, " \t\n"), n++)
+            ft[n] = (pk_ftok){ (int32_t)strtol(t, NULL, 10), (int32_t)n, 1 };
+        if (pk_heard_of(m, NULL, ft, n, &hb, &h) || pk_twords(&h, 0, 16000, texts, sizeof texts, tw) > sizeof texts) {
+            fprintf(stderr, "cocheck: out of memory, or a line too long\n");
+            return 1;
+        }
+        for (long i = 0; i < h.n_words; i++)
+            printf("%s%s", !i ? "" : tw[i].glued ? "+" : " ", tw[i].text);
+        printf("\n");
+    }
     while (labels && fgets(line, sizeof line, stdin)) {
         char *lang = strtok(line, "\t\n"), *ids = strtok(NULL, "\t\n");
         size_t nref = 0;
@@ -62,7 +86,7 @@ int main(int argc, char **argv) {
         }
         printf("\n");
     }
-    while (fgets(line, sizeof line, stdin)) {
+    while (!words && fgets(line, sizeof line, stdin)) {
         char *wav = strtok(line, "\t\n"), *lang = strtok(NULL, "\t\n"), *ids = strtok(NULL, "\t\n");
         if (!wav || !lang)
             continue;

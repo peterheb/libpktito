@@ -1201,6 +1201,21 @@ of a second cuts in mid-sentence ends in an ellipsis, "So I…", as the
 Netflix and DCMP style guides mark a pause: right whether the speaker
 trailed off, hesitated or broke off, which the times cannot tell apart.
 
+Japanese, Chinese and Korean have their own line and reading rate, from
+Netflix's style guides for subtitles in the language spoken: 16 full-width
+characters a line (18 in Chinese at need), and at most 9, 11 and 14 of
+them a second, a Latin letter, a digit or a space counting half. Japanese
+and Chinese are written without spaces, a word there a character or a few
+(`pk_tword`'s `glued` says no space goes before it), and a line of
+Japanese breaks where the writing shows a phrase starting, after hiragana
+and before a Chinese character or katakana, and not inside a katakana
+word, a number, or before a small kana or a long vowel mark. Of the 208
+line and cue ends in Cohere nano's subtitles of FLEURS's 60 Japanese
+recordings, 194 fall after a mark or before a phrase. Chinese shows no
+such thing: 48 of its 125 fall between two characters, some of them
+inside a word ("目 / 前"), which only a dictionary would know
+(docs/COHERE.md, "Text that is not European").
+
 v3 writes 25 languages and does not say which it heard, so for its
 transcripts the English rules follow the words: `pk_language_guess`
 (core/language.c) scores each language by how many of its commonest
@@ -1211,12 +1226,19 @@ it, and answers when one leads by half again. Its table, each language's
 which the table never saw, English is called English by mistake in none
 of the texts of 20 words or more, and English texts are found 99.6% of the
 time at 20 words, all of them from 50; on v3's own transcripts of FLEURS
-and LibriSpeech, all of them from 20 (`tests/langcheck --eval`). `--json`
-names the language too (below, "JSON").
+and LibriSpeech, all of them from 20 (`tests/langcheck --eval`). Five
+languages more are told by their writing alone, which Cohere Transcribe
+writes: Japanese by its kana, Chinese by Chinese characters without any,
+Korean by Hangul, Arabic by its letters, and Vietnamese by its vowels with
+tone marks. Of FLEURS's 707 dev transcripts in the five, 703 are told and
+none wrongly, and none of 1278 in nine other languages is
+(`tests/langcheck --scripts`). `--json` names the language too (below,
+"JSON").
 
 The track is the library's `pk_captions`, which the desktop app's subtitles
-come from too. It takes the words' language: pktito-c gives it "en" for
-v2's words and `pk_language_guess`'s answer for v3's.
+come from too. It takes the words' language: pktito-c gives it the one
+`--language` told the model, else "en" for v2's words and
+`pk_language_guess`'s answer for another model's.
 
 `make check-c` holds it to the spec's own cases (tests/capcheck.c),
 including the nine words that greedy packing cuts 8 + 1 and this cuts 4 + 5,
@@ -1260,6 +1282,12 @@ each alphabet the models write - Latin, Greek and Cyrillic, whose letters
 have a case and whose words have vowels. German's ordinals, and the small m
 of "mister" and "misses" that the models write at an English sentence's
 start, are the only rules of one language, and `lang` NULL leaves them off.
+Writing with no capitals has neither exception: a sentence ends at 。 ？ ！
+in Japanese and Chinese, at . ? ! in Korean and at . ؟ in Arabic, wherever
+the model wrote one; and Vietnamese's vowels with tone marks are vowels and
+have a case, so "thế." is no abbreviation. In Cohere nano's transcripts of
+FLEURS's 60 recordings in each of those five, every such mark ends a
+sentence (64, 68, 68, 61 and 65 of them).
 A sentence longer than 30 s is broken after the last comma, semicolon,
 colon or dash that leaves a first part of 10 to 20 s, else at the longest
 pause there, as pktito-app breaks them, and is flagged `PK_SENTENCE_LONG`.

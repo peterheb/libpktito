@@ -1334,7 +1334,7 @@ typedef struct {
     size_t n, cap, len, tcap;
 } capwords;
 
-static void cap_add(capwords *c, const char *word, int64_t start, int64_t end, int32_t speaker) {
+static void cap_add(capwords *c, const char *word, int64_t start, int64_t end, int32_t speaker, int glued) {
     size_t l = strlen(word) + 1;
     if (c->n == c->cap) {
         c->cap = c->cap ? 2 * c->cap : 1024;
@@ -1347,7 +1347,7 @@ static void cap_add(capwords *c, const char *word, int64_t start, int64_t end, i
             die("out of memory");
     memcpy(c->text + c->len, word, l);
     /* where the text is, until the buffer stops moving */
-    c->w[c->n++] = (pk_tword){ (const char *)(uintptr_t)c->len, start, end, end };
+    c->w[c->n++] = (pk_tword){ (const char *)(uintptr_t)c->len, start, end, end, glued };
     c->len += l;
 }
 
@@ -1436,8 +1436,10 @@ static void cap_print(capwords *c, int vtt, const char *lang, int64_t media_end,
         else if (vtt && speakers)
             printf("<v " OTHER ">");
         for (int32_t i = cue[k].first; i < cue[k].first + cue[k].n; i++) {
-            if (i > cue[k].first)
-                putchar(i == cue[k].line2 ? '\n' : ' ');
+            if (i > cue[k].first && i == cue[k].line2)
+                putchar('\n');
+            else if (i > cue[k].first && !c->w[i].glued)
+                putchar(' ');
             if (vtt)
                 vtt_text(c->w[i].text);
             else
@@ -1471,7 +1473,7 @@ static void json_captions(sbuf *b, capwords *c, const char *lang, int64_t media_
                 sb_printf(b, ", ");
                 line.n = 0;
                 line.s[0] = 0;
-            } else if (i > cue[k].first)
+            } else if (i > cue[k].first && !c->w[i].glued)
                 sb_put(&line, " ", 1);
             sb_put(&line, c->w[i].text, strlen(c->w[i].text));
         }
@@ -1487,7 +1489,7 @@ static void json_captions(sbuf *b, capwords *c, const char *lang, int64_t media_
 /* A word waiting for its sentence: its text (where in chunk_out.wtext),
  * its times in ms of the recording as pk_twords gives them, which
  * pk_sentences reads; where --json and the subtitles end it (word_ends);
- * its speaker; and whether its chunk's text has no space before it. */
+ * its speaker; and whether no space goes before it (pk_tword's glued). */
 typedef struct {
     size_t text;
     int64_t start, end, said, wend;
@@ -1548,7 +1550,7 @@ static const char *words_language(const capwords *c) {
     if (!w)
         die("out of memory");
     for (size_t i = 0; i < c->n; i++)
-        w[i] = (pk_tword){ c->text + (uintptr_t)c->w[i].text, 0, 0, 0 };
+        w[i] = (pk_tword){ c->text + (uintptr_t)c->w[i].text, 0, 0, 0, 0 };
     const char *lang = pk_language_guess(w, c->n);
     free(w);
     return lang;
@@ -1633,14 +1635,13 @@ static void print_sentences(chunk_out *p, const pk_chunk_out *ch, const pk_tword
                 die("out of memory");
         memcpy(p->wtext + p->wlen, tw[k].text, l);
         p->tail[p->ntail++] = (tailword){ p->wlen, tw[k].start, tw[k].end, tw[k].said, wend ? wend[k] : tw[k].end,
-                                          spk ? spk[k] : 0,
-                                          k > 0 && w->text == h->words[k - 1].text + h->words[k - 1].len };
+                                          spk ? spk[k] : 0, tw[k].glued };
         p->wlen += l;
     }
     if (!p->lang && nw) {           /* the multilingual model's, until its words say */
         if (!json)                  /* --json's words are there already, with their times */
             for (size_t k = 0; k < nw; k++)
-                cap_add(&p->words, tw[k].text, 0, 0, 0);
+                cap_add(&p->words, tw[k].text, 0, 0, 0, tw[k].glued);
         p->lang = words_language(&p->words);
     }
     const size_t n = p->ntail ? p->ntail : 1;
@@ -1650,7 +1651,8 @@ static void print_sentences(chunk_out *p, const pk_chunk_out *ch, const pk_tword
     if (!s || !all || !who)
         die("out of memory");
     for (size_t k = 0; k < p->ntail; k++) {
-        all[k] = (pk_tword){ p->wtext + p->tail[k].text, p->tail[k].start, p->tail[k].end, p->tail[k].said };
+        all[k] = (pk_tword){ p->wtext + p->tail[k].text, p->tail[k].start, p->tail[k].end, p->tail[k].said,
+                             p->tail[k].glue };
         who[k] = p->tail[k].spk;
     }
     long ns = pk_sentences(all, p->ntail, spk ? who : NULL, p->lang, ch->i + 1 == ch->n, s);
@@ -1790,7 +1792,7 @@ static int print_chunk(void *arg, const pk_chunk_out *ch) {
          * file's end, and --json's language */
         word_ends(p, ch, wend);
         for (size_t k = 0; k < nw; k++)
-            cap_add(&p->words, tw[k].text, tw[k].start, wend[k], p->dm ? spk[k] : 0);
+            cap_add(&p->words, tw[k].text, tw[k].start, wend[k], p->dm ? spk[k] : 0, tw[k].glued);
         if (o->json) {
             keep_chunk(p, ch);
             print_sentences(p, ch, tw, p->dm ? spk : NULL, wend);
@@ -2089,7 +2091,7 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
     }
     const char *langs = pk_model_meta(m, "languages");
     chunk_out out = { .o = o, .m = m, .many = many, .rate = rate,
-                      .text = malloc(1 << 16), .cap = 1 << 16, .lang = langs && !strcmp(langs, "en") ? "en" : NULL };
+                      .text = malloc(1 << 16), .cap = 1 << 16, .lang = o->language ? o->language : langs && !strcmp(langs, "en") ? "en" : NULL };
     if (!out.text)
         die("out of memory");
     rows_buf rb = { 0 };

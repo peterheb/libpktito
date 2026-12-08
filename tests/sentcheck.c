@@ -269,6 +269,36 @@ static void rules(void) {
     CHECK(!strcmp(got, "2 4"), "\"Dr.\", then another speaker: %s", got);
     ends_spk(drs, 3, drturn, "en", 0, got, sizeof got);
     CHECK(!strcmp(got, ""), "done 0, the next speaker not yet heard: %s", got);
+
+    /* Japanese and Chinese: a word a character or a few with its marks,
+     * no time for the marks (Cohere's), 。 ？ ！ a sentence's end, a
+     * closing bracket after one no matter */
+    spec ja[] = { { "今日", 0, 4, 0 }, { "は", 4, 5, 0 }, { "雨", 5, 8, 0 }, { "です。", 8, 12, 0 },
+                  { "「本当", 12, 16, 0 }, { "ですか？」", 16, 20, 0 }, { "はい、", 21, 24, 0 }, { "そう", 24, 27, 0 },
+                  { "です", 27, 30, 0 } };
+    ends_of(ja, 9, "ja", 1, got, sizeof got);
+    CHECK(!strcmp(got, "3 5 8"), "Japanese's 。 and ？」: %s", got);
+    spec zh[] = { { "你", 0, 2, 0 }, { "好！", 2, 5, 0 }, { "我", 5, 7, 0 }, { "来", 7, 9, 0 }, { "了，", 9, 11, 0 },
+                  { "走", 11, 13, 0 }, { "吧．", 13, 15, 0 }, { "好", 15, 17, 0 } };
+    ends_of(zh, 8, "zh", 1, got, sizeof got);
+    CHECK(!strcmp(got, "1 6 7"), "Chinese's ！ and ．, not ，: %s", got);
+    /* Arabic's question mark, and its comma no end */
+    spec ar[] = { { "\xD9\x85\xD9\x86", 0, 3, 0 }, { "\xD8\xA3\xD9\x86\xD8\xAA\xD8\x9F", 3, 7, 0 },
+                  { "\xD9\x86\xD8\xB9\xD9\x85\xD8\x8C", 8, 11, 0 }, { "\xD8\xA3\xD9\x86\xD8\xA7.", 11, 14, 0 },
+                  { "\xD8\xB4\xD9\x83\xD8\xB1\xD8\xA7", 15, 18, 0 } };
+    ends_of(ar, 5, "ar", 1, got, sizeof got);
+    CHECK(!strcmp(got, "1 3 4"), "Arabic's \xD8\x9F and period: %s", got);
+    /* Vietnamese: a word whose only vowel has a tone mark (U+1EBF) is no
+     * abbreviation, and a small letter with one after a question is one */
+    spec vi[] = { { "T\xC3\xB4i", 0, 3, 0 }, { "bi\xE1\xBA\xBFt", 3, 6, 0 }, { "th\xE1\xBA\xBF.", 6, 9, 0 },
+                  { "\xE1\xBB\x9E", 9, 11, 0 }, { "\xC4\x91\xC3\xA2u?", 11, 14, 0 },
+                  { "\xE1\xBB\x9F", 14, 16, 0 }, { "nh\xC3\xA0.", 16, 19, 0 } };
+    ends_of(vi, 7, "vi", 1, got, sizeof got);
+    CHECK(!strcmp(got, "2 6"), "Vietnamese's letters: %s", got);
+    CHECK(pk_punct_piece("\xE3\x80\x81", 3) == 1 && pk_punct_piece("\xE3\x80\x8C", 3) == 2
+          && pk_punct_piece("\xE3\x81\x82", 3) == 0 && pk_punct_piece("\xE2\x96\x81,", 4) == 1
+          && pk_punct_piece("\xC2\xBF", 2) == 2 && pk_punct_piece("\"", 1) == 1,
+          "pieces of marks: closing 1, opening 2, a letter 0");
 }
 
 /* ------------------------------------------------ split anywhere, the same --- */

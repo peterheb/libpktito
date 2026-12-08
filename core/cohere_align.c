@@ -30,6 +30,7 @@
  * And the words are the transcript's tokens grouped at their word marks,
  * where transformers decodes the tokens to text and splits that again.
  */
+#include "asr.h"
 #include "cohere.h"
 #include "kernels.h"
 #include "os.h"
@@ -341,25 +342,48 @@ static int no_spaces(const pk_model *m, const char *language, const void *ids, s
 /* The words co_words makes, from tokens that carry their times
  * (token_times): a word's first token starts it and its last ends it.
  * The language is not known here, so text is taken to be without spaces
- * by its letters alone. */
+ * by its letters alone.
+ *
+ * Without spaces a word is a token, as transformers times them, but for
+ * what would leave a word that cannot stand alone: the later bytes of a
+ * character written in byte pieces (a word of half a character has no
+ * text: of FLEURS's 60 Chinese recordings 29 have such a character, and
+ * each lost its chunk's words' texts from there on, 2026-12-08); marks
+ * that close a word ("、" "。" "」"), which go with the word before them as a
+ * comma does in English, and marks that open one, with the word after;
+ * and a piece of Latin letters or digits after another ("20" "19", "Net"
+ * "flix"). */
 size_t co_tok_words(const pk_model *m, const pk_ftok *t, size_t n, pk_fword *out) {
     const int each = no_spaces(m, NULL, t, sizeof *t, n);
     size_t k = 0;
-    int text = 0;                           /* the open word has a byte written */
+    int text = 0;                           /* the open word has a byte written, */
+    int opens = 0;                          /* all of them marks that open, */
+    unsigned char last = 0;                 /* and this its last one */
     for (size_t i = 0; i < n; i++) {
         const unsigned char *s;
         unsigned char one;
         int mark;
         const size_t pn = piece_bytes(m, (uint32_t)t[i].id, &s, &one, &mark);
+        const int is_byte = pn && s == &one;
+        const int punct = pn && !is_byte ? pk_punct_piece((const char *)s, pn) : 0;
+#define ALNUM(c) (((c) >= '0' && (c) <= '9') || (((c) | 32) >= 'a' && ((c) | 32) <= 'z'))
+        const int joins = pn && !mark && (is_byte ? (one & 0xC0) == 0x80
+                                                  : punct == 1 || opens || (ALNUM(last) && ALNUM(s[0])));
+#undef ALNUM
         /* a word with nothing written yet, a mark alone or tokens that
          * write nothing, takes what follows it */
-        if (k == 0 || (text && (mark || (each && pn)))) {
+        if (k == 0 || (text && (mark || (each && pn && !joins)))) {
             out[k++] = (pk_fword){ (int32_t)i, 0, t[i].frame, t[i].frame };
             text = 0;
         }
         if (pn && !text) {
             out[k - 1].start = t[i].frame;
             text = 1;
+            opens = 1;
+        }
+        if (pn) {
+            opens &= punct == 2;
+            last = s[pn - 1];
         }
         out[k - 1].ntok++;
         out[k - 1].end = t[i].frame + t[i].dur;

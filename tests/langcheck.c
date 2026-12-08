@@ -1,6 +1,10 @@
 /* langcheck: core/language.c on texts whose language is known.
  *
  *   tests/langcheck                   the fixtures: exit 0 if every one holds
+ *   tests/langcheck --scripts T.tsv   the languages told by their writing:
+ *                                     for each code of the file's lines
+ *                                     (code, tab, text), how many of its
+ *                                     texts are called each
  *   tests/langcheck --eval HELD.tsv   the measurement: each language's
  *                                     held-out transcripts as texts of 5 to
  *                                     200 words, every word weighted and not
@@ -65,6 +69,15 @@ static void fixtures(void) {
            "вернулись домой, потому что уже было поздно, и мама ждала их к ужину.", "ru");
     expect("THE DOG RAN ACROSS THE STREET AND THE CHILDREN WATCHED IT UNTIL IT WAS GONE INTO THE PARK.", "en");
     expect("So I think.", NULL);                                /* too few words */
+    /* told by their writing: a word a character or a few, as Cohere's are */
+    expect("多 く の 場 合、 海 外 の ギ ャ ップ イ ヤ ー コ ース に 入 学 する", "ja");
+    expect("报 告 总 告 称, 没有 人 能 保 证 目 前 在 伊 拉 克", "zh");
+    expect("이제 과학적 데이터가 거대한 규모의 이 탄소 경제는 지난", "ko");
+    expect("\xD9\x87\xD8\xB0\xD8\xA7 \xD8\xA7\xD9\x84\xD9\x83\xD8\xAA\xD8\xA7\xD8\xA8 "
+           "\xD8\xA7\xD9\x84\xD8\xAC\xD8\xAF\xD9\x8A\xD8\xAF", "ar");
+    expect("Tôi biết rằng những người này đã đến đây từ rất lâu rồi và họ không muốn về.", "vi");
+    expect("今 日", NULL);                                      /* too few letters */
+    expect("Tokyo 2020 was held in 2021, and 東京 was its host city, as everyone there knew.", "en");
     expect("", NULL);
     /* folding and punctuation: "Über" is "über", "«die»" is "die" */
     char buf[WORD_MAX];
@@ -155,7 +168,45 @@ static void eval(const char *path) {
         }
 }
 
+/* --scripts FILE: a line is a language's code, a tab and a text; for each
+ * code, how many of its texts by_script calls each language, or none */
+static void scripts(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); exit(2); }
+    static const char *SAID[] = { "ar", "ja", "ko", "vi", "zh", "none" };
+    struct { char code[3]; long said[6]; } t[64] = { 0 };
+    size_t nt = 0;
+    char line[16384];
+    while (fgets(line, sizeof line, f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab || tab - line != 2)
+            continue;
+        size_t l = 0, n = 0, k = 0;
+        while (l < nt && strncmp(t[l].code, line, 2)) l++;
+        if (l == 64)
+            continue;
+        if (l == nt)
+            memcpy(t[nt++].code, line, 2);
+        pk_tword w[1024];
+        char *p = tab + 1;
+        for (char *x; n < 1024 && (x = word(&p, " \n\r"));)
+            w[n++] = (pk_tword){ x, 0, 0, 0, 0 };
+        const char *got = by_script(w, n);
+        while (k < 5 && (!got || strcmp(got, SAID[k]))) k++;
+        t[l].said[k]++;
+    }
+    fclose(f);
+    printf("texts of    ar     ja     ko     vi     zh   none\n");
+    for (size_t l = 0; l < nt; l++)
+        printf("%s      %6ld %6ld %6ld %6ld %6ld %6ld\n", t[l].code, t[l].said[0], t[l].said[1], t[l].said[2],
+               t[l].said[3], t[l].said[4], t[l].said[5]);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--scripts")) {
+        scripts(argv[2]);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--eval")) {
         eval(argv[2]);
         return 0;

@@ -203,13 +203,20 @@ model has none; a chunk's `tokens` under -v alone, each `{"id", "start",
 ## Text that is not European
 
 Found by the same look, and not model-swap breakage but the same class:
-`pk_sentences` ends a sentence at `. ? !` and the ellipsis alone (no 。？！),
-`pk_captions` measures a line in graphemes of Latin, Greek and Cyrillic
-and breaks it at spaces, and `pk_language` knows 25 languages. With a
-model that writes Japanese these give one sentence a recording and one
-cue a chunk. The functions' shapes above do not change for it; their
-rules do, each by measurement on that language's text, and until then a
-chunk's language from the model stands in for the guess.
+`pk_sentences` ended a sentence at `. ? !` and the ellipsis alone (no 。？！),
+`pk_captions` measured a line in graphemes of Latin, Greek and Cyrillic
+and broke it at spaces, and `pk_language_guess` knew 25 languages. With a
+model that writes Japanese these gave one sentence a recording and a
+space between a line's characters.
+
+Built (2026-12-08; docs/COHERE.md, "Text that is not European", has the
+measurements): the functions' shapes are as above but for one field,
+`pk_tword.glued`, 1 where no space goes between a word and the one before
+it, which a caller joining a line's words reads. `pk_sentences` knows
+Japanese's, Chinese's and Arabic's marks and Vietnamese's letters;
+`pk_captions` has a line and a reading rate for "ja", "zh" and "ko" and
+breaks Japanese before a phrase; `pk_language_guess` tells ar, ja, ko, vi
+and zh by their writing.
 
 ## The catalog (models.json), for PKT-59
 
@@ -252,7 +259,7 @@ const ed_model *ed_best(const char *language, const ed_device *d, int (*can_run)
 
 ## What is built (branch `cohere`, 2026-12-07)
 
-Step 1 of the order below, and step 2's shapes without its CJK rules:
+Steps 1 and 2 of the order below:
 
 - `pk_model_caps_get`, `pk_ask`, `pk_asr_check`, `pk_transcribe_defaults(m,
   o)` and `pk_transcribe_opts.ask`; a Cohere model inside `pk_asr`; the

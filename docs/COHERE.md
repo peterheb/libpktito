@@ -98,7 +98,10 @@ the CTC head of those float32 ("Word times"), the file is 502.0 MB.
 Eight more of the model's languages, 60 FLEURS recordings each, the same
 file against the reference with its dither (2026-12-07). Japanese and
 Chinese are written without spaces, so their WER counts a sentence as a
-word or two and says nothing; the other columns stand:
+word or two and says nothing; the other columns stand. By characters,
+the file's transcripts against FLEURS's texts, both NFKC and without
+marks or spaces (2026-12-08): Japanese 2.45% (69 of 2822), Chinese 6.18%
+(129 of 2089), Korean 4.86% (134 of 2755).
 
 | set | transcripts changed of 60 | WER float32 | WER int8 | log p a token | flips |
 |---|---|---|---|---|---|
@@ -193,6 +196,61 @@ and logarithms are core/vmath.h's.
 Not measured: the times against a hand-made alignment (how good the
 reference's own times are).
 
+## Text that is not European
+
+Five of the model's 14 languages are not written as Parakeet's 25 are, and
+what works on a transcript's words was made for those: Japanese and Chinese
+have no spaces and their own marks, Korean's syllables are full-width,
+Arabic has its own marks and no capitals, Vietnamese's vowels carry tone
+marks. Measured on nano's transcripts of FLEURS's 60 recordings a language
+(dev, the language told; 9950X, 2026-12-08):
+
+|            | words | with no time | sentences | cues | over the rate | lines' and cues' ends | at a mark or a phrase |
+| ---------- | ----- | ------------ | --------- | ---- | ------------- | --------------------- | --------------------- |
+| Japanese   | 2317  | 82           | 64        | 150  | 0             | 208                   | 194                   |
+| Chinese    | 1994  | 295          | 68        | 129  | 0             | 125                   | 77                    |
+| Korean     | 874   | 0            | 68        | 150  | 0             |                       |                       |
+| Arabic     | 1067  | 0            | 61        | 127  | 0             |                       |                       |
+| Vietnamese | 1639  | 0            | 65        | 210  | 1             |                       |                       |
+
+- **Words.** transformers times a token of Japanese or Chinese as a word,
+  and so does core/cohere_align.c. What was heard (`pk_heard`) keeps a
+  token a word but where that leaves one that cannot stand alone: the
+  later bytes of a character written in byte pieces, a mark that closes
+  ("、" "。" "」", with the word before) or opens (with the word after), and
+  a piece of Latin letters or digits after another. Before this a
+  character in byte pieces was three words of no text, and each word after
+  it in its chunk lost its text too, in 29 of the 60 Chinese recordings.
+- **Characters with no time.** The vocabulary has no piece for many
+  Chinese characters (采 阻 宗 增 in one sentence), the model writes them
+  as their three bytes, and transformers gives such a word no labels, so
+  the alignment does not see it: it stands, zero long, where the word
+  before it ends. That is 295 of nano's 1994 Chinese words and 82 of its
+  2317 Japanese ones. Giving it its bytes' labels, which the alignment
+  head's vocabulary has, is not tried.
+- **Sentences.** A sentence ends at each of the transcripts' 。 ？ ！ . ? !
+  ؟: the counts above are the marks'. Nano writes Chinese with few of
+  them and "," for "，", so a Chinese sentence is often the recording.
+- **Subtitles.** A line is 16 full-width characters in Japanese and
+  Korean and 18 in Chinese, from Netflix's style guides for subtitles in
+  the language spoken, and the most a second 9, 11 and 14. The guide's 7
+  for Japanese is what an editor reaches by leaving words out: read at 6.8
+  characters a second at the median sentence and 7.9 at the ninth decile,
+  19 of 148 cues were over 7, and the rate chose their cuts ("の足 / 元に").
+  German's 16.3 at the median is to its 20 as 6.8 is to 8.3.
+- **Lines.** Japanese breaks before a phrase, hiragana then a Chinese
+  character or katakana (119 of the 208 ends), or after a mark (75); 9
+  fall between two Chinese characters, 4 between two hiragana and one
+  after katakana. Chinese
+  has marks alone to go by: 77 of 125 after one, 48 between two
+  characters.
+- **The language.** Told by the writing where the model was not told
+  (core/language.c): 703 of FLEURS's 707 dev transcripts in the five, none
+  wrongly.
+
+Not looked at: Arabic's line as a right-to-left one (the cues' text is in
+reading order, which a player lays out), and the 2B model's transcripts.
+
 ## Speed
 
 tests/data/test.wav, 60 s in three chunks, 180 tokens, a quiet 9950X,
@@ -275,9 +333,10 @@ Not tried:
   is ref's document, which avx512-vnni (9950X) and neon-sme (M4 Pro) write
   byte for byte, 2026-12-07. Still this family's alone: pktito-c bench's
   stage times, and the pk_cohere_* names, which docs/API-1.0.md retires.
-- Text without spaces: a Japanese or Chinese word is a token, so a
-  subtitle's line has a space between its characters, and the sentence
-  rule knows no 。 (docs/API-1.0.md, "Text that is not European").
+- Chinese characters in byte pieces have no time of their own (above,
+  "Text that is not European"): 15% of nano's Chinese words on FLEURS.
+- Chinese subtitle lines break between any two characters, with no
+  dictionary to say where a word ends.
 - Sentences: the rule's frame counts are scaled to 10 ms, and a period has
   no time of its own here, so an abbreviation's period is judged by the
   pause after it alone. Not measured against texts as Parakeet's was

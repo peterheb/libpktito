@@ -293,7 +293,7 @@ TINY  := tests/data/tiny.pkf
 TINY_DIAR := tests/data/tiny-diar.pkf
 TINY_EMBED := tests/data/tiny-embed.pkf
 TINY_COHERE := tests/data/tiny-cohere.pkf
-TESTS := tests/kcheck tests/vkcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
+TESTS := tests/cocheck tests/kcheck tests/vkcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
          tests/chunkcheck tests/pathcheck tests/transcheck tests/growcheck tests/holdcheck tests/gpucheck tests/sentcheck tests/streamcheck \
          tests/editioncheck tests/voicecheck
 BENCHES := tests/q8bench tests/gemmbench tests/spinbench

@@ -2,9 +2,10 @@
  * section 11): a candidate cue's layout and times on the spec's fixtures,
  * the boundary rules, graphemes, the greedy cut it must not make, and the
  * dynamic program against every partition of 3000 random transcripts of up
- * to 10 words, the spec's exhaustive oracle, with the properties every
- * track keeps; half of them with speakers, a change of speaker a cut that
- * must be made wherever a cue may end.
+ * to 10 words (a word in four glued to the one before), the spec's
+ * exhaustive oracle, with the properties every track keeps, half of them
+ * with speakers, a change of speaker a cut that must be made wherever a
+ * cue may end; and Japanese's, Chinese's and Korean's lines and breaks.
  *
  *   tests/capcheck     exit 0 if every case holds
  *
@@ -29,15 +30,17 @@ static int fails;
 #define MAXW 16
 typedef struct {
     graph   g;
-    int64_t s[MAXW + 1], e[MAXW + 1], gsum[MAXW + 1], csum[MAXW + 1];
+    int64_t s[MAXW + 1], e[MAXW + 1], gsum[MAXW + 1], ssum[MAXW + 1], csum[MAXW + 1];
     int32_t b[MAXW + 1];
     uint8_t safe[MAXW + 1], cut[MAXW + 1], turn[MAXW + 1];
 } tgraph;
 
+static const profile *PROFILE = &LATIN;      /* the graphs make() makes are this language's */
+
 static void make_spk(tgraph *t, const pk_tword *w, const int32_t *spk, int n, int english, int64_t media_end) {
     memset(t, 0, sizeof *t);
-    t->g = (graph){ .n = n, .w = w, .s = t->s, .e = t->e, .gsum = t->gsum, .b = t->b, .csum = t->csum,
-                    .safe = t->safe, .cut = t->cut, .spk = spk, .turn = t->turn };
+    t->g = (graph){ .n = n, .w = w, .s = t->s, .e = t->e, .gsum = t->gsum, .ssum = t->ssum, .b = t->b,
+                    .csum = t->csum, .safe = t->safe, .cut = t->cut, .spk = spk, .turn = t->turn, .p = PROFILE };
     prepare(&t->g, english, media_end);
 }
 
@@ -159,10 +162,14 @@ static void fixtures(void) {
           "30, 30, 20: %ld cues", n);
 
     /* graphemes: a combining accent, a ZWJ family, flags */
-    CHECK(graphemes("cafe\xCC\x81") == 4, "cafe + U+0301: %d", graphemes("cafe\xCC\x81"));
-    CHECK(graphemes("\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6") == 1,
+    CHECK(cells("cafe\xCC\x81", 0) == 4, "cafe + U+0301: %d", cells("cafe\xCC\x81", 0));
+    CHECK(1 == cells("\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6", 0),
           "a ZWJ family is one");
-    CHECK(graphemes("\xF0\x9F\x87\xAB\xF0\x9F\x87\xB7\xF0\x9F\x87\xA9\xF0\x9F\x87\xAA") == 2, "two flags are two");
+    CHECK(cells("\xF0\x9F\x87\xAB\xF0\x9F\x87\xB7\xF0\x9F\x87\xA9\xF0\x9F\x87\xAA", 0) == 2, "two flags are two");
+    /* full-width: a kana with its voicing mark is one character of two
+     * cells, Hangul two, a Latin letter or an Arabic one with its vowel one */
+    CHECK(cells("か\xE3\x82\x99", 1) == 2 && cells("한글", 1) == 4 && cells("東京2020", 1) == 8 && cells("東京", 0) == 2
+          && cells("\xD9\x85\xD9\x8E", 1) == 1, "full-width cells");
     static char acc42[42 * 3 + 1], acc43[43 * 3 + 1];
     for (int k = 0; k < 43; k++)
         memcpy(acc43 + 3 * k, "e\xCC\x81", 3);
@@ -413,7 +420,8 @@ static void random_tracks(void) {
             if (k)
                 at += gap;
             const int64_t start = at < 0 ? 0 : at, len = 30 + rnd(rnd(4) ? 700 : 3000);
-            w[k] = (pk_tword){ text[k], start, start + len };
+            /* a word in four with no space before it */
+            w[k] = (pk_tword){ text[k], start, start + len, start + len, k && !rnd(4) };
             at = start + len;
         }
         const int64_t media_end = rnd(3) ? 0 : at + rnd(2000);
@@ -472,7 +480,7 @@ static void random_tracks(void) {
             if (!(c[k].flags & PK_CUE_FORCED)) {
                 int64_t l1 = c[k].line2 ? width(&t.g, c[k].first, c[k].line2) : width(&t.g, c[k].first, last);
                 int64_t l2 = c[k].line2 ? width(&t.g, c[k].line2, last) : 0;
-                CHECK(l1 <= LINE && l2 <= LINE, "run %d: cue %ld's lines are %lld and %lld", run, k, (long long)l1, (long long)l2);
+                CHECK(l1 <= LATIN.line && l2 <= LATIN.line, "run %d: cue %ld's lines are %lld and %lld", run, k, (long long)l1, (long long)l2);
             }
             next = last;
         }
@@ -501,8 +509,66 @@ static void long_track(void) {
     printf("capcheck: 20000 words to %ld cues in %.0f ms\n", n, s * 1000);
 }
 
+/* Japanese, Chinese and Korean: the line a language's profile gives, words
+ * with no space between them, and where a line of them breaks */
+static void unspaced_text(void) {
+    tgraph t;
+    pk_cue c[MAXW];
+    int base, bond;
+#define COST(a, b) (base = 60, bond = 0, unspaced(a, b, &base, &bond), base + 300 * bond)
+    CHECK(COST("の", "足") == 25 && COST("な", "シ") == 25, "hiragana, then a word: a phrase starts");
+    CHECK(COST("学", "する") == 360 && COST("ム", "の") == 360, "a word, then its hiragana: inside a phrase");
+    CHECK(COST("シ", "ャ") == 360 && COST("リ", "ー") == 360 && COST("バ", "ジ") == 360 && COST("い", "っ") == 360
+          && COST("人", "々") == 360, "inside a word, and before what starts no line");
+    CHECK(COST("20", "19") == 360 && COST("足", "元") == 60 && COST("に", "なる") == 60 && COST("报", "告") == 60,
+          "a number whole; any other 60");
+#undef COST
+    CHECK(mark("です。", 0) == P_TERM && mark("か？」", 0) == P_TERM && mark("が、", 0) == P_COMMA
+          && mark("了，", 0) == P_COMMA && mark("说：", 0) == P_MAJOR && mark("\xD8\xA3\xD9\x86\xD8\xAA\xD8\x9F", 0) == P_TERM
+          && mark("\xD9\x86\xD8\xB9\xD9\x85\xD8\x8C", 0) == P_COMMA && mark("です", 0) == P_NONE,
+          "Japanese's, Chinese's and Arabic's marks");
+
+    /* 歌手たちが、シュリー・シャムの足元に: 18 characters, 36 cells, more than
+     * a line of 32; it breaks after the comma, not inside シュリー */
+    pk_tword ja[] = { { "歌", 0, 200 }, { "手", 200, 400, 400, 1 }, { "たち", 400, 600, 600, 1 }, { "が、", 600, 800, 800, 1 },
+                      { "シ", 900, 1000, 1000, 1 }, { "ュ", 1000, 1100, 1100, 1 }, { "リー・", 1100, 1300, 1300, 1 },
+                      { "シ", 1300, 1400, 1400, 1 }, { "ャ", 1400, 1500, 1500, 1 }, { "ム", 1500, 1600, 1600, 1 },
+                      { "の", 1600, 1700, 1700, 1 }, { "足", 1700, 1900, 1900, 1 }, { "元", 1900, 2100, 2100, 1 },
+                      { "に", 2100, 2300, 2300, 1 } };
+    PROFILE = &JAPANESE;
+    make(&t, ja, 14, 0, 0);
+    CHECK(width(&t.g, 0, 14) == 36 && width(&t.g, 0, 4) == 12, "widths with no spaces: %d, %d", (int)width(&t.g, 0, 14),
+          (int)width(&t.g, 0, 4));
+    edge e = cand(&t, 0, 14);
+    CHECK(e.ok && e.line2 == 4 && e.chars == 36, "the line breaks after the comma: at %d, %d cells", (int)e.line2,
+          (int)e.chars);
+    PROFILE = &LATIN;
+    long n = pk_captions(ja, 14, NULL, "ja", 0, c);
+    CHECK(n == 1 && c[0].line2 == 4 && c[0].chars == 36 && !(c[0].flags & PK_CUE_FORCED), "Japanese: %ld cues", n);
+    /* with the Latin line of 42 the same words are one line, and counted one each */
+    n = pk_captions(ja, 14, NULL, NULL, 0, c);
+    CHECK(n == 1 && c[0].line2 == 0 && c[0].chars == 18, "the same, not as Japanese: %d characters", (int)c[0].chars);
+    /* Korean's words have spaces, which count one, and its syllables two:
+     * 이제 과학적 데이터가 거대한 규모의 = 15 syllables and 4 spaces, 34 cells */
+    pk_tword ko[] = { { "이제", 0, 400 }, { "과학적", 400, 900 }, { "데이터가", 900, 1500 }, { "거대한", 1500, 2000 },
+                      { "규모의", 2000, 2500 } };
+    n = pk_captions(ko, 5, NULL, "ko", 0, c);
+    CHECK(n == 1 && c[0].chars == 34 && c[0].line2 > 0, "Korean: %d cells, the second line from %d", (int)c[0].chars,
+          (int)c[0].line2);
+    /* a pause's ellipsis is full-width's two cells in Chinese: 18 characters
+     * fit a line of 36, and not with it */
+    pk_tword zh[19];
+    for (int k = 0; k < 19; k++)
+        zh[k] = (pk_tword){ "好", 100 * k, 100 * k + 100, 100 * k + 100, k > 0 };
+    zh[18].start = 3000, zh[18].end = 3100;
+    n = pk_captions(zh, 19, NULL, "zh", 0, c);
+    CHECK(n == 2 && c[0].n == 18 && c[0].chars == 38 && c[0].line2 > 0 && (c[0].flags & PK_CUE_PAUSE),
+          "Chinese, cut at a pause: %ld cues, %d cells, line 2 at %d", n, (int)c[0].chars, (int)c[0].line2);
+}
+
 int main(void) {
     fixtures();
+    unspaced_text();
     greedy();
     speakers();
     random_tracks();

@@ -672,41 +672,52 @@ long pk_chunks(const pk_audio *x, const pk_seg *speech, size_t n_speech, int64_t
  * NUL-terminated, with the punctuation it carries, and when it was said in
  * milliseconds of the recording, the unit a subtitle is written in. said
  * is pk_word's, where its letters end, which pk_sentences reads and the
- * others do not.
+ * others do not. glued is 1 where no space goes between it and the word
+ * before it: a line of several words is their texts with a space before
+ * each that is not glued. Japanese and Chinese are written so, a word
+ * there a character or a few.
  *
  * pk_twords makes them of a chunk: out[i] for h's word i, the times from
  * the recording's start for a chunk that starts at sample `at` (rounded
  * to the millisecond, a half up), at `rate` samples a second, the texts
- * copied one after another into buf, each with its NUL. Returns the bytes
+ * copied one after another into buf, each with its NUL; glued as the
+ * chunk's text has them, and for its first word, which follows another
+ * chunk's last, whether it starts with a Chinese character or a kana.
+ * Returns the bytes
  * of buf the texts take, h->text_len + h->n_words at most; with less room
  * than that in cap, nothing is written. */
 typedef struct {
     const char *text;
     int64_t     start, end, said;
+    int         glued;
 } pk_tword;
 
 size_t pk_twords(const pk_heard *h, int64_t at, int rate, char *buf, size_t cap, pk_tword *out);
 
 /* A cue of a subtitle track: words [first, first + n), shown from start to
  * end (milliseconds), on one line, or on two with the second from word
- * line2 on (0: one line). chars is what a reader reads, graphemes and the
- * spaces between words; flags say where the track could not be all it
- * should. */
+ * line2 on (0: one line); a line is its words' texts, with a space before
+ * each that is not glued. chars is what a reader reads, graphemes and the
+ * spaces between words - in Japanese, Chinese and Korean counted in
+ * half-widths, a full-width character two; flags say where the track could
+ * not be all it should. */
 typedef struct {
     int32_t first, n, line2, chars, flags;
     int64_t start, end;
 } pk_cue;
 
 enum {
-    PK_CUE_FAST   = 1,  /* over 20 characters a second to read: the words come faster than that */
+    PK_CUE_FAST   = 1,  /* over 20 characters a second to read (Japanese 9, Chinese 11, Korean 14):
+                           the words come faster than that */
     PK_CUE_SHORT  = 2,  /* on for less than a second: the next words or the recording's end come first */
     PK_CUE_FORCED = 4,  /* a word, or words said over each other, too wide or too long for any cue */
     PK_CUE_PAUSE  = 8,  /* cut at a pause in mid-sentence: shown with an ellipsis, U+2026, after its
                            last word, which chars and its last line count */
 };
 
-/* The captions of n words in order: lines of at most 42 characters, one or
- * two to a cue, each cue on from its first word until a little after its
+/* The captions of n words in order: lines of at most 42 characters (16
+ * full-width ones in Japanese and Korean, 18 in Chinese), one or two to a
+ * cue, each cue on from its first word until a little after its
  * last, and the words cut into cues where their pauses, punctuation and
  * timing read best - the cheapest of every possible cut by
  * core/captions.c's costs, not the first that fits. speaker, if not NULL,
@@ -716,18 +727,22 @@ enum {
  * line, goes in the text of the first word of their turn. lang is the
  * words' language as pk_language_guess names it: "en" adds the English rules (no
  * cue or line ends on "the" or "to"; an abbreviation's period ends no
- * sentence), and another, or NULL, leaves punctuation and pauses.
+ * sentence), "ja", "zh" and "ko" their own line and reading rate, and
+ * another, or NULL, leaves punctuation and pauses. Between words with no
+ * space between them a line breaks before a phrase where the writing
+ * shows one, and not inside a word of katakana or a number.
  * media_end is when the recording ends (ms), or 0 if unknown. out has room
  * for n. Returns the count of cues, or -1 if memory runs out (91 bytes a
  * word, given back before it returns). */
 long pk_captions(const pk_tword *w, size_t n, const int32_t *speaker, const char *lang, int64_t media_end,
                  pk_cue *out);
 
-/* The language of n words, one of the 25 the multilingual model writes (bg
- * cs da de el en es et fi fr hr hu it lt lv mt nl pl pt ro ru sk sl sv uk),
- * as its two-letter code: the language their commonest words are commonest
- * in (core/language.c). NULL for words too few, or no language ahead by
- * enough. Only the words' text is read. */
+/* The language of n words, as its two-letter code: one of the 25 Parakeet's
+ * multilingual model writes (bg cs da de el en es et fi fr hr hu it lt lv
+ * mt nl pl pt ro ru sk sl sv uk), the language their commonest words are
+ * commonest in, or one told by its writing alone (ar ja ko vi zh), which
+ * Cohere Transcribe writes too (core/language.c). NULL for words too few,
+ * or no language ahead by enough. Only the words' text is read. */
 const char *pk_language_guess(const pk_tword *w, size_t n);
 
 /* ------------------------------------------------------------ sentences --- */
@@ -743,7 +758,8 @@ enum {
 
 /* The sentences of n words in order (pk_twords', a recording's chunks one
  * after another). A sentence ends at a word
- * ending in . ? ! or an ellipsis, unless the next word starts with a small
+ * ending in . ? ! or an ellipsis (or Japanese's and Chinese's 。 ？ ！,
+ * Arabic's ؟), unless the next word starts with a small
  * letter, or the word is shaped like an abbreviation ("Dr.", "F.", "U.S.")
  * and its times say no sentence ended there; and one that runs past 30 s is
  * broken after a comma, semicolon, colon or dash that leaves a first part of

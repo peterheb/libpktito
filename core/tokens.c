@@ -221,7 +221,13 @@ int pk_heard_of(const pk_model *m, const char *language, const pk_ftok *t, long 
             ws++, wl--;
         while (at < (size_t)len && b->text[at] == ' ')
             at++;
-        const int found = wl <= (size_t)len - at && !memcmp(b->text + at, ws, wl);
+        int found = wl <= (size_t)len - at && !memcmp(b->text + at, ws, wl);
+        /* a word the text does not have here (bytes that made no
+         * character, which the two write differently) is looked for
+         * further on, so that the words after it keep their texts */
+        for (size_t j = at + 1; !found && wl && j + wl <= (size_t)len; j++)
+            if (!memcmp(b->text + j, ws, wl))
+                at = j, found = 1;
         int32_t said = f->end;              /* where its last token with a letter or a digit ends */
         for (int32_t j = f->tok + f->ntok; j-- > f->tok;) {
             size_t pl;
@@ -258,7 +264,11 @@ size_t pk_twords(const pk_heard *h, int64_t at, int rate, char *buf, size_t cap,
     for (long i = 0; i < h->n_words; i++) {
         const pk_word *w = &h->words[i];
 #define MS(v) (((at + (v)) * 1000 + rate / 2) / rate)
-        out[i] = (pk_tword){ buf + len, MS(w->start), MS(w->end), MS(w->said) };
+        const unsigned char *c = (const unsigned char *)h->text + w->text;
+        /* U+2E80 to U+9FFF: CJK punctuation, kana and Chinese characters */
+        const int unspaced = w->len >= 3 && ((c[0] == 0xE2 && c[1] >= 0xBA) || (c[0] >= 0xE3 && c[0] <= 0xE9));
+        const int glued = i ? w->text == w[-1].text + w[-1].len && w[-1].len > 0 : unspaced;
+        out[i] = (pk_tword){ buf + len, MS(w->start), MS(w->end), MS(w->said), glued };
 #undef MS
         memcpy(buf + len, h->text + w->text, (size_t)w->len);
         len += (size_t)w->len;
