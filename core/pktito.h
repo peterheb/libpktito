@@ -545,7 +545,8 @@ typedef struct {
 
 void pk_seg_defaults(pk_seg_params *p);
 
-/* get_speech_timestamps_from_probs (silero_vad/utils_vad.py, v6.2.3): the
+/* get_speech_timestamps_from_probs (silero_vad/utils_vad.py; core/segment.c
+ * says of which day): the
  * speech in n frames' probabilities, with p, or Silero's defaults where p is
  * NULL. Returns how many segments there are; if that is more than cap, out
  * is unfinished. 2n + 1 is always enough. */
@@ -578,6 +579,7 @@ typedef struct {
     int     frame;
     double  threshold, neg_threshold;
     double  min_silence_samples, speech_pad_samples;
+    double  last_speech_end;        /* the last end given: a start's pad stops at it */
     int     triggered;
     int64_t temp_end, current_sample;
 } pk_vad_iter;
