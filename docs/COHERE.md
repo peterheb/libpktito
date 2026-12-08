@@ -251,6 +251,56 @@ marks. Measured on nano's transcripts of FLEURS's 60 recordings a language
 Not looked at: Arabic's line as a right-to-left one (the cues' text is in
 reading order, which a player lays out), and the 2B model's transcripts.
 
+## The language, told or not
+
+The prompt has a place for the language, and a token for "not told"
+(`<|unklang|>`), which is what pktito-c gives it without `--language`.
+Nano writes the same either way. FLEURS's dev sets, 60 recordings a
+language, nano's int8 file, 2026-12-08 (WER, or the characters' error
+rate where the text has no spaces); "changed" is the transcripts that
+differ at all, and the last column the document's `language`, pktito's
+guess from the text (core/language.c), where the model was not told:
+
+| language | told   | not told | changed | guessed right |
+| -------- | ------ | -------- | ------- | ------------- |
+| ar       | 11.96% | 11.96%   | 3       | 60            |
+| de       | 3.97%  | 3.97%    | 2       | 55            |
+| el       | 7.13%  | 6.77%    | 5       | 59            |
+| es       | 2.24%  | 2.31%    | 2       | 55            |
+| fr       | 3.87%  | 3.94%    | 1       | 53            |
+| it       | 2.73%  | 2.88%    | 4       | 57            |
+| ja       | 2.45%  | 2.45%    | 1       | 60            |
+| ko       | 4.86%  | 4.86%    | 1       | 60            |
+| nl       | 6.83%  | 6.75%    | 6       | 55            |
+| pl       | 5.14%  | 5.40%    | 5       | 51            |
+| pt       | 3.87%  | 3.87%    | 1       | 53            |
+| vi       | 7.00%  | 7.91%    | 10      | 58            |
+| zh       | 6.18%  | 6.03%    | 6       | 60            |
+
+47 of 780 transcripts change and no language is worse by a point, so
+`--language` is for the caller who knows it and not something the model
+needs: an app need not ask. The guess is of one sentence of about ten
+seconds here. English is not in the table
+(the corpus here has no FLEURS English set), nor is the 2B model.
+
+## Verbatim or clean
+
+The prompt's other place is the style: `<|verbatim|>`, pktito-c's
+default, or `<|clean|>`, `--clean`. Nano, English told, 2026-12-08:
+
+- 28 conversational talks (1.6 hours, outside the tree): 16 351 words
+  verbatim, 15 760 clean. Of the 605 taken out, 290 are "uh" and "um",
+  111 the words of 55 "you know", 34 of 17 "I mean", and most of the
+  rest a repeated word's second saying ("the the", "I I", "and and");
+  14 words are new.
+- long40, read speech with nothing of the kind: 23 842 words for 23 856,
+  WER 1.96% for 1.90%.
+
+It does what it says, and is the caller's taste: verbatim stays the
+default, since a transcript that leaves words out is the wrong one to
+find a word's time in. The words' times of a clean transcript are not
+compared with anything.
+
 ## The recording's cut
 
 The cut is pktito's, the transcriber's (core/transcribe.c): the VAD's
