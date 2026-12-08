@@ -298,8 +298,12 @@ EDITION` writes a row. A rate is a fraction (0.0192), not the 0.0 of the
   -m. A Parakeet is not told a language, so there the flag has chosen
   the model and is the document's language, and is not asked of it.
   tests/check-c.sh holds the choice where both files are.
-- Not built: `released` for any model (no date is written: a person's to
-  give, from the vendor's page); wercheck.py calling `--measured` itself;
+- `released` is written for four models from their vendors' pages, read
+  2026-12-08: Parakeet v2 2025-05-01 and v3 2025-08-14 (each card's
+  "Release Date"), Nemotron-3-Diarization 2026-09-23 (its card's), and
+  ReDimNet2 2026-03-04 (the day its v1.0.0 release was published on
+  GitHub). Parakeet Ultra's card states none and it has none here.
+- Not built: wercheck.py calling `--measured` itself;
   pktito-app's editions.rs, which mirrors core/editions.c; and an entry
   for any Cohere or Qwen file, none being published.
 
