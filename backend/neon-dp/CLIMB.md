@@ -5268,12 +5268,12 @@ throttled), b748865, tests/data/test.wav (60 s, three chunks, 180
 tokens), `pktito-c bench -t N`, best of 3. The document is ref's byte
 for byte.
 
-| threads        | whole   | encoder | tokens            | word times |
-| -------------- | ------- | ------- | ----------------- | ---------- |
-| 1              | 9.356 s | 6.957   | 1.423 (7.90 ms)   | 0.684      |
-| 2              | 5.543   | 3.663   | 1.312 (7.29)      | 0.371      |
-| 3              | 4.569   | 2.632   | 1.505 (8.36)      | 0.264      |
-| 4, the default | 4.286 to 4.598 | 2.22 | 1.694 to 2.002 (9.41 to 11.12) | 0.216 |
+| threads        | whole          | encoder | tokens                         | word times |
+| -------------- | -------------- | ------- | ------------------------------ | ---------- |
+| 1              | 9.356 s        | 6.957   | 1.423 (7.90 ms)                | 0.684      |
+| 2              | 5.543          | 3.663   | 1.312 (7.29)                   | 0.371      |
+| 3              | 4.569          | 2.632   | 1.505 (8.36)                   | 0.264      |
+| 4, the default | 4.286 to 4.598 | 2.22    | 1.694 to 2.002 (9.41 to 11.12) | 0.216      |
 
 Parakeet v3 --cpu, the same recording: 3.504 s. The encoder is 3.1 times
 as fast on four as on one; a token is slower on four than on one, and no
@@ -5295,16 +5295,16 @@ and the rest, 3.9 s for 4.3 to 4.6.
 With a temporary PKTITO_CO_TOK=k (pk_pool_set_active round co_generate's
 loop, the encoder on the pool's every thread), test.wav, a token's time:
 
-| the tokens on | Pi 5 (of 4)  | M4 Pro (of 8 P) | 12900HK (of 6 P) | 9950X (of 16) |
-| ------------- | ------------ | --------------- | ---------------- | ------------- |
-| 1             | 7.96, 8.00 ms| 1.26            | 3.39             | 1.54          |
-| 2             | 7.35, 7.37   | 0.78            | 2.08             | 1.23          |
-| 3             | 8.38, 8.40   |                 | 1.84             |               |
-| 4             | 9.40, 9.41   | 0.59            | 1.66             | 1.22          |
-| 6             |              | 0.52            | 1.57             | 1.14          |
-| 8             |              | 0.51            |                  | 1.11          |
-| 12            |              |                 |                  | 1.02          |
-| 16            |              |                 |                  | 1.07          |
+| the tokens on | Pi 5 (of 4)   | M4 Pro (of 8 P) | 12900HK (of 6 P) | 9950X (of 16) |
+| ------------- | ------------- | --------------- | ---------------- | ------------- |
+| 1             | 7.96, 8.00 ms | 1.26            | 3.39             | 1.54          |
+| 2             | 7.35, 7.37    | 0.78            | 2.08             | 1.23          |
+| 3             | 8.38, 8.40    |                 | 1.84             |               |
+| 4             | 9.40, 9.41    | 0.59            | 1.66             | 1.22          |
+| 6             |               | 0.52            | 1.57             | 1.14          |
+| 8             |               | 0.51            |                  | 1.11          |
+| 12            |               |                 |                  | 1.02          |
+| 16            |               |                 |                  | 1.07          |
 
 The Pi 5 alone is best on two, and the whole minute 3.925 s on them for
 4.296 on four (two runs each, within 0.004 s). So the count is not a
@@ -5316,11 +5316,11 @@ the 9950X chose two in two runs of three (1.22 and 1.25 ms a token for
 
 After, `pktito-c bench`, four runs each, the document ref's on each:
 
-| board   | before                  | after                      |
-| ------- | ----------------------- | -------------------------- |
-| Pi 5    | 4.286 to 4.598 s        | 3.922, 3.903, 3.904, 3.850 |
-| M4 Pro  | 0.350, 0.350            | 0.351, 0.349, 0.351, 0.349 |
-| 12900HK | 0.851, 0.852, 0.852     | 0.851, 0.851, 0.855, 0.853 |
+| board   | before                     | after                      |
+| ------- | -------------------------- | -------------------------- |
+| Pi 5    | 4.286 to 4.598 s           | 3.922, 3.903, 3.904, 3.850 |
+| M4 Pro  | 0.350, 0.350               | 0.351, 0.349, 0.351, 0.349 |
+| 12900HK | 0.851, 0.852, 0.852        | 0.851, 0.851, 0.855, 0.853 |
 | 9950X   | 0.362, 0.365, 0.359, 0.366 | 0.366, 0.373, 0.367, 0.377 |
 
 The 9950X's rows are the two binaries in turn. Its 2% is the race
@@ -5338,17 +5338,17 @@ little to spare) are not measured.
 pi5a, efcdca2 with timers round co_encode's calls (not committed), one
 cold run of test.wav each, the sum over its three chunks:
 
-| pass                                   | 4 threads | 1 thread |
-| -------------------------------------- | --------- | -------- |
-| products                               | 1.442 s   | 5.329    |
-| subsampling                            | 0.230     | 0.425    |
-| gate (silu, multiply, quantize)        | 0.188     | 0.338    |
-| attention                              | 0.186     | 0.702    |
-| queries and keys normed, rotated, packed | 0.075   | 0.092    |
-| RMS norm and quantize                  | 0.057     | 0.089    |
-| depthwise convolution                  | 0.025     | 0.079    |
-| GLU                                    | 0.019     | 0.039    |
-| quantize                               | 0.016     | 0.031    |
+| pass                                     | 4 threads | 1 thread |
+| ---------------------------------------- | --------- | -------- |
+| products                                 | 1.442 s   | 5.329    |
+| subsampling                              | 0.230     | 0.425    |
+| gate (silu, multiply, quantize)          | 0.188     | 0.338    |
+| attention                                | 0.186     | 0.702    |
+| queries and keys normed, rotated, packed | 0.075     | 0.092    |
+| RMS norm and quantize                    | 0.057     | 0.089    |
+| depthwise convolution                    | 0.025     | 0.079    |
+| GLU                                      | 0.019     | 0.039    |
+| quantize                                 | 0.016     | 0.031    |
 
 The products are 64% of the encoder at four threads and 3.7 times as
 fast as at one: they are Parakeet's kernel, which has had its climb
@@ -5396,8 +5396,7 @@ one thread, CO_SUB_BLOCK changed on the board:
 Two frames an item take 0.045 s from the pass at four threads, not the
 0.05 the hypothesis asked, and add 0.035 at one. That is 1.2% of the
 minute's 3.9 s, inside the 3.850 to 3.922 its four runs spread over, for
-a constant the 9950X was measured at 8 for. REJECTED: CO_SUB_BLOCK stays
-8. The memory an item holds is not what bounds the pass; a first stage
+a constant the 9950X was measured at 8 for. REJECTED: CO_SUB_BLOCK stays 8. The memory an item holds is not what bounds the pass; a first stage
 that keeps three rows, as core/encoder.c's does, is the form not tried.
 
 ## 2026-12-08 - Cohere's gate in the product's tiles, from core (a hypothesis)
@@ -5434,8 +5433,8 @@ test.cohere-nano.json's bytes on the Pi 5 and the 9950X.
 
 pi5a, the same command, the binaries turn about, three rounds:
 
-| | whole | encoder |
-| --- | --- | --- |
+|        | whole                 | encoder             |
+| ------ | --------------------- | ------------------- |
 | before | 3.721, 3.721, 3.711 s | 2.126, 2.129, 2.118 |
 | after  | 3.748, 3.754, 3.749   | 2.156, 2.157, 2.155 |
 
@@ -5461,11 +5460,11 @@ one left on the board by the subsampling's trial (two entries up), built
 with CO_SUB_BLOCK 2. Against a build of the tree as it is, the binaries
 turn about, four rounds, pi5a, the board idle:
 
-| | whole | encoder (one run) |
-| --- | --- | --- |
-| the tree, CO_SUB_BLOCK 8      | 3.760, 3.771, 3.774, 3.768 s | 2.165 |
-| the gate in the tiles         | 3.754, 3.750, 3.771, 3.767   |       |
-| the tree with CO_SUB_BLOCK 2  | 3.721, 3.712, 3.730, 3.735   | 2.120 |
+|                              | whole                        | encoder (one run) |
+| ---------------------------- | ---------------------------- | ----------------- |
+| the tree, CO_SUB_BLOCK 8     | 3.760, 3.771, 3.774, 3.768 s | 2.165             |
+| the gate in the tiles        | 3.754, 3.750, 3.771, 3.767   |                   |
+| the tree with CO_SUB_BLOCK 2 | 3.721, 3.712, 3.730, 3.735   | 2.120             |
 
 So the gate in the tiles is level with the tree, not slower: 0.008 s in
 the mean, inside the spread. It stays REJECTED, as no gain for a second
@@ -5486,15 +5485,15 @@ pktito-c bench, nano, test.wav, 8 against 4 and 2 on each board.
 Cohere nano, test.wav, `pktito-c bench` (best of 3 a run), the binaries
 turn about, each board idle:
 
-| board, threads | 8 frames an item | 4 | 2 |
-| --- | --- | --- | --- |
-| Pi 5, 4 (above)        | 3.760, 3.771, 3.774, 3.768 s | | 3.721, 3.712, 3.730, 3.735 |
-| 9950X, 16              | 0.371, 0.369, 0.370, 0.371, 0.374 | 0.368, 0.360, 0.369, 0.364, 0.368 | 0.363, 0.364, 0.363, 0.362, 0.369 |
-| 9950X's encoder        | 0.127, 0.129, 0.127, 0.128, 0.127 | 0.126, 0.123, 0.124, 0.124, 0.124 | 0.121, 0.122, 0.121, 0.122, 0.123 |
-| 12900HK, 6             | 0.855, 0.857, 0.857, 0.857 | 0.856, 0.854, 0.856, 0.854 | 0.855, 0.856, 0.856, 0.858 |
-| 9950X, 1 (one run)     | 1.071 | | 1.078 |
-| 9950X, 4 (one run)     | 0.462 | | 0.468 |
-| 12900HK, 1 (one run)   | 2.466 | | 2.480 |
+| board, threads       | 8 frames an item                  | 4                                 | 2                                 |
+| -------------------- | --------------------------------- | --------------------------------- | --------------------------------- |
+| Pi 5, 4 (above)      | 3.760, 3.771, 3.774, 3.768 s      |                                   | 3.721, 3.712, 3.730, 3.735        |
+| 9950X, 16            | 0.371, 0.369, 0.370, 0.371, 0.374 | 0.368, 0.360, 0.369, 0.364, 0.368 | 0.363, 0.364, 0.363, 0.362, 0.369 |
+| 9950X's encoder      | 0.127, 0.129, 0.127, 0.128, 0.127 | 0.126, 0.123, 0.124, 0.124, 0.124 | 0.121, 0.122, 0.121, 0.122, 0.123 |
+| 12900HK, 6           | 0.855, 0.857, 0.857, 0.857        | 0.856, 0.854, 0.856, 0.854        | 0.855, 0.856, 0.856, 0.858        |
+| 9950X, 1 (one run)   | 1.071                             |                                   | 1.078                             |
+| 9950X, 4 (one run)   | 0.462                             |                                   | 0.468                             |
+| 12900HK, 1 (one run) | 2.466                             |                                   | 2.480                             |
 
 The hypothesis holds at each board's own count: 1.1% of the Pi 5's
 minute, 1.6% of the 9950X's (4% of its encoder), nothing on the
@@ -5510,11 +5509,11 @@ Not measured: the M4 Pro; the 2B model; 1 frame an item.
 What the entry above left unmeasured, `pktito-c bench`, test.wav, the
 binaries turn about:
 
-| | 8 frames an item | 2 |
-| --- | --- | --- |
+|                                    | 8 frames an item             | 2                          |
+| ---------------------------------- | ---------------------------- | -------------------------- |
 | M4 Pro (neon-sme), nano, 8 threads | 0.350, 0.349, 0.350, 0.350 s | 0.350, 0.350, 0.349, 0.349 |
 | its encoder                        | 0.205, 0.205, 0.204, 0.205   | 0.205, 0.204, 0.204, 0.204 |
-| 9950X, the 2B model, 16 threads    | 1.012, 1.033, 1.015          | 1.013, 1.013, 1.039 |
+| 9950X, the 2B model, 16 threads    | 1.012, 1.033, 1.015          | 1.013, 1.013, 1.039        |
 
 Level on both, so the constant costs neither. The M4 Pro writes
 tests/data/test.cohere-nano.json's bytes with it and passes make

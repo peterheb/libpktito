@@ -2180,14 +2180,14 @@ The M4 Pro (eight P, four E), neon-sme, e978b93, tests/data/test.wav (60 s,
 three chunks, 180 tokens), `pktito-c bench -t N`, best of 3, the machine
 otherwise idle at night:
 
-| threads         | whole   | encoder | tokens            | word times |
-| --------------- | ------- | ------- | ----------------- | ---------- |
-| 1               | 1.106 s | 0.689   | 0.224 (1.24 ms)   | 0.156      |
-| 4               | 0.519   | 0.315   | 0.126 (0.70)      | 0.054      |
-| 6               | 0.401   | 0.243   | 0.096 (0.54)      | 0.041      |
-| 8               | 0.349   | 0.205   | 0.092 (0.51)      | 0.034      |
-| 10              | 0.429   | 0.207   | 0.169 (0.94)      | 0.033      |
-| 12, the default | 0.543   | 0.219   | 0.270 (1.50)      | 0.033      |
+| threads         | whole   | encoder | tokens          | word times |
+| --------------- | ------- | ------- | --------------- | ---------- |
+| 1               | 1.106 s | 0.689   | 0.224 (1.24 ms) | 0.156      |
+| 4               | 0.519   | 0.315   | 0.126 (0.70)    | 0.054      |
+| 6               | 0.401   | 0.243   | 0.096 (0.54)    | 0.041      |
+| 8               | 0.349   | 0.205   | 0.092 (0.51)    | 0.034      |
+| 10              | 0.429   | 0.207   | 0.169 (0.94)    | 0.033      |
+| 12, the default | 0.543   | 0.219   | 0.270 (1.50)    | 0.033      |
 
 Three runs of the default: 0.550, 0.551, 0.540. The encoder gains nothing
 from the E cores and the tokens lose by them: a token's products are
@@ -2207,10 +2207,10 @@ question on x86, and a phone of three kinds is not measured here.
 pk_cohere_new's pool is pk_os_cores_but_slowest's where no -t is given.
 The M4 Pro, test.wav, `pktito-c bench`, three runs of each default:
 
-| default       | whole, three runs     | encoder | tokens          |
-| ------------- | --------------------- | ------- | --------------- |
-| 12, before    | 0.550, 0.551, 0.540 s | 0.219   | 0.270 (1.50 ms) |
-| 8 P, after    | 0.372, 0.350, 0.350   | 0.205   | 0.092 (0.51)    |
+| default    | whole, three runs     | encoder | tokens          |
+| ---------- | --------------------- | ------- | --------------- |
+| 12, before | 0.550, 0.551, 0.540 s | 0.219   | 0.270 (1.50 ms) |
+| 8 P, after | 0.372, 0.350, 0.350   | 0.205   | 0.092 (0.51)    |
 
 The document is ref's byte for byte on either count
 (tests/data/test.cohere-nano.json). The 12900HK's row is

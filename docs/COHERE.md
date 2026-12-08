@@ -70,18 +70,17 @@ The table is from before the filterbank was the extractor's (above); the
 int8 file measured again with it is under the table. Measured 2026-12-07 on a Ryzen 9950X (avx512-vnni), against the float32
 reference with its dither, 499 recordings and 20309 tokens:
 
-| file | size | transcripts changed | WER | WER against float32 | log p a token | flips |
-|---|---|---|---|---|---|---|
-| float32 (transformers) | 912 MB bf16 | | 2.83% | | | |
-| every matrix float32 | 1838 MB | 2 | 2.83% | 0.00% | -0.0208 | 2 |
-| **every matrix int8** | **448 MB** | 14 | 2.86% | 0.05% | -0.0209 | 14 |
-| encoder int8, decoder float32 | 768 MB | 11 | 2.86% | 0.04% | -0.0209 | 12 |
-| encoder float32, decoder int8 | 1518 MB | 11 | 2.84% | 0.06% | -0.0208 | 11 |
-| int8, decoder feed-forward two planes | 485 MB | 10 | 2.85% | 0.05% | -0.0209 | 10 |
-| int8, decoder two planes | 549 MB | 13 | 2.84% | 0.07% | -0.0209 | 14 |
+| file                                  | size        | transcripts changed | WER   | WER against float32 | log p a token | flips |
+| ------------------------------------- | ----------- | ------------------- | ----- | ------------------- | ------------- | ----- |
+| float32 (transformers)                | 912 MB bf16 |                     | 2.83% |                     |               |       |
+| every matrix float32                  | 1838 MB     | 2                   | 2.83% | 0.00%               | -0.0208       | 2     |
+| **every matrix int8**                 | **448 MB**  | 14                  | 2.86% | 0.05%               | -0.0209       | 14    |
+| encoder int8, decoder float32         | 768 MB      | 11                  | 2.86% | 0.04%               | -0.0209       | 12    |
+| encoder float32, decoder int8         | 1518 MB     | 11                  | 2.84% | 0.06%               | -0.0208       | 11    |
+| int8, decoder feed-forward two planes | 485 MB      | 10                  | 2.85% | 0.05%               | -0.0209       | 10    |
+| int8, decoder two planes              | 549 MB      | 13                  | 2.84% | 0.07%               | -0.0209       | 14    |
 
-Int8 is Parakeet's: a scale a row for the weights, activations in blocks of
-32. It changes 12 transcripts more than float32 does in 499, by a comma, a
+Int8 is Parakeet's: a scale a row for the weights, activations in blocks of 32. It changes 12 transcripts more than float32 does in 499, by a comma, a
 capital or a digit group in the ones read, moves WER by 0.03 of a point,
 and leaves the model as sure of the reference's tokens as float32 is. A
 second int8 plane on the decoder buys nothing that 499 recordings can see. The file is every
@@ -104,15 +103,15 @@ marks or spaces (2026-12-08): Japanese 2.45% (69 of 2822), Chinese 6.18%
 (129 of 2089), Korean 4.86% (134 of 2755).
 
 | set | transcripts changed of 60 | WER float32 | WER int8 | log p a token | flips |
-|---|---|---|---|---|---|
-| ja | 2 | | | -0.0273 | 2 |
-| zh | 2 | | | -0.0280 | 2 |
-| ko | 0 | 12.06% | 12.06% | -0.0184 | 0 |
-| ar | 3 | 11.87% | 11.96% | -0.0192 | 3 |
-| el | 5 | 7.13% | 7.13% | -0.0357 | 5 |
-| vi | 9 | 6.94% | 7.00% | -0.0688 | 10 |
-| nl | 4 | 6.90% | 6.83% | -0.0328 | 4 |
-| pt | 1 | 3.87% | 3.87% | -0.0285 | 1 |
+| --- | ------------------------- | ----------- | -------- | ------------- | ----- |
+| ja  | 2                         |             |          | -0.0273       | 2     |
+| zh  | 2                         |             |          | -0.0280       | 2     |
+| ko  | 0                         | 12.06%      | 12.06%   | -0.0184       | 0     |
+| ar  | 3                         | 11.87%      | 11.96%   | -0.0192       | 3     |
+| el  | 5                         | 7.13%       | 7.13%    | -0.0357       | 5     |
+| vi  | 9                         | 6.94%       | 7.00%    | -0.0688       | 10    |
+| nl  | 4                         | 6.90%       | 6.83%    | -0.0328       | 4     |
+| pt  | 1                         | 3.87%       | 3.87%    | -0.0285       | 1     |
 
 26 of 480 changed, 27 flips in 23933 tokens.
 
@@ -120,14 +119,14 @@ By set, that int8 file, and Parakeet v3's int8 file on the same recordings
 (tests/wercheck.py; 60 of Italian where Cohere has 59). The sets are 1100
 to 4200 words, so a set's difference is a handful of words:
 
-| set | Cohere nano | Parakeet v3 |
-|---|---|---|
-| ls200 | 1.66% | 1.89% |
-| fleurs de | 3.97% | 5.14% |
-| fleurs es | 2.24% | 2.53% |
-| fleurs fr | 3.87% | 5.06% |
-| fleurs it | 2.84% | 3.47% |
-| fleurs pl | 5.14% | 4.87% |
+| set       | Cohere nano | Parakeet v3 |
+| --------- | ----------- | ----------- |
+| ls200     | 1.66%       | 1.89%       |
+| fleurs de | 3.97%       | 5.14%       |
+| fleurs es | 2.24%       | 2.53%       |
+| fleurs fr | 3.87%       | 5.06%       |
+| fleurs it | 2.84%       | 3.47%       |
+| fleurs pl | 5.14%       | 4.87%       |
 
 ## Word times
 
@@ -176,12 +175,12 @@ A Japanese or Chinese word is a token and its times are the alignment's
 own 80 ms frames, with no boundary head after, so a word that moves,
 moves by a frame of those:
 
-| | words | float32 the same | file the same | file, CTC head int8 |
-|---|---|---|---|---|
-| ja | 2239 | 2232 | 2217 | 2126 |
-| zh | 1714 | 1714 | 1701 | 1694 |
-| ko | 874 | 873 | 870 | 866 |
-| ar, el, vi, nl, pt | 6688 | 6678 | 6559 | 6521 |
+|                    | words | float32 the same | file the same | file, CTC head int8 |
+| ------------------ | ----- | ---------------- | ------------- | ------------------- |
+| ja                 | 2239  | 2232             | 2217          | 2126                |
+| zh                 | 1714  | 1714             | 1701          | 1694                |
+| ko                 | 874   | 873              | 870           | 866                 |
+| ar, el, vi, nl, pt | 6688  | 6678             | 6559          | 6521                |
 
 That is why the CTC head is float32, for 34 MB: in int8 it moves 113 of
 the 2239 Japanese words, 109 of them by 80 ms or more; in float32 22, and
@@ -410,8 +409,8 @@ summed 5 dB under, `songbed10` and `songbed0` a song under the speech at
 tests/data/test.wav, 60 s in three chunks, 180 tokens, a quiet 9950X,
 2026-12-07, with the words' times:
 
-| | 16 threads | 1 thread |
-|---|---|---|
+|             | 16 threads     | 1 thread      |
+| ----------- | -------------- | ------------- |
 | Cohere nano | 0.365 s (164x) | 1.068 s (56x) |
 | Parakeet v3 | 0.161 s (374x) | 1.239 s (48x) |
 
@@ -430,11 +429,11 @@ encoder's climb, from 0.175 s to 0.127 at 16 threads).
 The other boards, 2026-12-08, the same recording and `pktito-c bench`,
 each writing ref's document byte for byte:
 
-| board (backend) | nano | of it the encoder, the tokens | Parakeet v3 --cpu |
-| --- | --- | --- | --- |
-| M4 Pro (neon-sme), 8 threads | 0.350 s (171x) | 0.205, 0.092 (0.51 ms each) | |
-| i9-12900HK (avx2-vnni), 6 | 0.852 s (70x) | 0.458, 0.282 (1.57 ms) | 0.745 s |
-| Pi 5 (neon-dp-a76), 4 | 3.90 s (15x) | 2.22, 1.31 (7.29 ms) | 3.504 s |
+| board (backend)              | nano           | of it the encoder, the tokens | Parakeet v3 --cpu |
+| ---------------------------- | -------------- | ----------------------------- | ----------------- |
+| M4 Pro (neon-sme), 8 threads | 0.350 s (171x) | 0.205, 0.092 (0.51 ms each)   |                   |
+| i9-12900HK (avx2-vnni), 6    | 0.852 s (70x)  | 0.458, 0.282 (1.57 ms)        | 0.745 s           |
+| Pi 5 (neon-dp-a76), 4        | 3.90 s (15x)   | 2.22, 1.31 (7.29 ms)          | 3.504 s           |
 
 The threads are a core of every kind but the slowest, and the tokens run
 on two of them where a race on a transcriber's first sixteen finds two
@@ -514,7 +513,7 @@ threads that came of them. Not tried:
 
 ## What a merge still needs
 
-- The transcriber is pk_asr, as any recognizer's (docs/API-1.0.md):
+- The transcriber is pk*asr, as any recognizer's (docs/API-1.0.md):
   pk_asr_new takes this model, pk_asr_run a pk_ask with its language and
   style, and what it hears is a pk_heard as Parakeet's, its words' times
   the alignment's, in samples (multiples of 160, 10 ms). So --json, --speakers, --stream, sentences and
@@ -522,7 +521,7 @@ threads that came of them. Not tried:
   is ref's document, which avx512-vnni (9950X), avx2-vnni (12900HK),
   neon-sme (M4 Pro) and neon-dp-a76 (Pi 5) write byte for byte,
   2026-12-08. Still this family's alone: pktito-c bench's
-  stage times, and the pk_cohere_* names, which docs/API-1.0.md retires.
+  stage times, and the pk_cohere*\* names, which docs/API-1.0.md retires.
 - Chinese characters in byte pieces have no time of their own (above,
   "Text that is not European"): 15% of nano's Chinese words on FLEURS.
 - Chinese subtitle lines break between any two characters, with no
@@ -547,6 +546,7 @@ threads that came of them. Not tried:
   | --------- | ----- | ----- | ----- | ----- | ----- | ------- |
   | nano      | 2.22% | 2.11% | 2.05% | 2.01% | 1.99% | 1.98%   |
   | v2        |       | 2.29% |       | 2.06% |       | 1.91%   |
+
 - `make check`: the Python half holds the nano file to transformers'
   tokens where tools/cohere_golden.py's no-dither run is
   (`COHERE_GOLDEN`, models/corpus/cohere-nano-nodither.jsonl): 14 of 499

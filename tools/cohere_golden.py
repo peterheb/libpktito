@@ -48,9 +48,13 @@ def main():
                 name, ref = line.rstrip("\n").split("\t", 1)
                 x, sr = sf.read(os.path.join(d, name), dtype="float32")
                 assert sr == 16000 and x.ndim == 1
-                inp = proc.apply_transcription_request(x, language=None if lang == "-" else lang)
+                inp = proc.apply_transcription_request(
+                    x, language=None if lang == "-" else lang
+                )
                 inp = inp.to(a.device, dtype=model.dtype)
-                if inp["input_features"].shape[0] != 1:     # over 35 s: the processor cut it
+                if (
+                    inp["input_features"].shape[0] != 1
+                ):  # over 35 s: the processor cut it
                     print(f"left out, more than one chunk: {name}")
                     continue
                 with torch.no_grad():
@@ -59,14 +63,30 @@ def main():
                 ids = seq[inp["decoder_input_ids"].shape[1] :]
                 ids = ids[: ids.index(eos)] if eos in ids else ids
                 text = proc.tokenizer.decode(ids, skip_special_tokens=True).strip()
-                rec = dict(set=os.path.basename(d), wav=os.path.abspath(os.path.join(d, name)), lang=lang, ids=ids, text=text, ref=ref)
+                rec = dict(
+                    set=os.path.basename(d),
+                    wav=os.path.abspath(os.path.join(d, name)),
+                    lang=lang,
+                    ids=ids,
+                    text=text,
+                    ref=ref,
+                )
                 if a.times:
                     al = proc.align_word_timestamps(
-                        [text], gen.alignment_logits, inp["attention_mask"], language=None if lang == "-" else lang
+                        [text],
+                        gen.alignment_logits,
+                        inp["attention_mask"],
+                        language=None if lang == "-" else lang,
                     )[0]
-                    rec["words"] = [[c["text"], c["timestamp"][0], c["timestamp"][1]] for c in al["chunks"]]
+                    rec["words"] = [
+                        [c["text"], c["timestamp"][0], c["timestamp"][1]]
+                        for c in al["chunks"]
+                    ]
                     rec["alignment_error"] = al["alignment_error"]
-                    rec["frames"] = [int(inp["attention_mask"].sum()), int(inp["input_features"].shape[1])]
+                    rec["frames"] = [
+                        int(inp["attention_mask"].sum()),
+                        int(inp["input_features"].shape[1]),
+                    ]
                 out.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 out.flush()
 

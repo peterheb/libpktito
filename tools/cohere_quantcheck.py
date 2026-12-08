@@ -58,7 +58,14 @@ def table(rows, sets, get_ids, get_text, extra=None):
 def show(name, t, scored):
     print(name)
     head = f"  {'set':15} {'n':>4} {'changed':>8} {'WER vs f32':>11} {'WER f32':>8} {'WER':>7}"
-    print(head + (f" {'logp/token':>11} {'flips':>6} {'tokens':>7} {'seconds':>8}" if scored else ""))
+    print(
+        head
+        + (
+            f" {'logp/token':>11} {'flips':>6} {'tokens':>7} {'seconds':>8}"
+            if scored
+            else ""
+        )
+    )
     for s, o in t.items():
         line = f"  {s:15} {o['n']:4d} {o['changed']:8d} {o['wer_vs_f32']:10.2f}% {o['wer_f32']:7.2f}% {o['wer']:6.2f}%"
         if scored:
@@ -79,32 +86,64 @@ def main():
     sets = list(dict.fromkeys(r["set"] for r in rows))
     results = {}
     if a.against:
-        other = {r["wav"]: r for r in map(json.loads, open(a.against, encoding="utf-8"))}
-        t = table(rows, sets, lambda r: other[r["wav"]]["ids"], lambda r: other[r["wav"]]["text"])
+        other = {
+            r["wav"]: r for r in map(json.loads, open(a.against, encoding="utf-8"))
+        }
+        t = table(
+            rows,
+            sets,
+            lambda r: other[r["wav"]]["ids"],
+            lambda r: other[r["wav"]]["text"],
+        )
         show(a.against, t, False)
         results[a.against] = t
     for path in a.models:
-        manifest = "".join(f"{r['wav']}\t{r['lang']}\t{' '.join(map(str, r['ids']))}\n" for r in rows)
+        manifest = "".join(
+            f"{r['wav']}\t{r['lang']}\t{' '.join(map(str, r['ids']))}\n" for r in rows
+        )
         p = subprocess.run(
             [os.path.join(HERE, "..", "tests", "cocheck"), path, a.threads],
-            input=manifest, capture_output=True, text=True, check=True,
+            input=manifest,
+            capture_output=True,
+            text=True,
+            check=True,
         )
         got = {}
         for line in p.stdout.splitlines():
             wav, ids, text, logp, flips, n, dt = line.split("\t")[:7]
-            got[wav] = dict(ids=[int(i) for i in ids.split()], text=text, logp=float(logp), flips=int(flips), n=int(n), dt=float(dt))
+            got[wav] = dict(
+                ids=[int(i) for i in ids.split()],
+                text=text,
+                logp=float(logp),
+                flips=int(flips),
+                n=int(n),
+                dt=float(dt),
+            )
 
         def extra(rs):
             g = [got[r["wav"]] for r in rs]
             n = sum(x["n"] for x in g)
-            return dict(logp=sum(x["logp"] for x in g) / n, flips=sum(x["flips"] for x in g), tokens=n, seconds=sum(x["dt"] for x in g))
+            return dict(
+                logp=sum(x["logp"] for x in g) / n,
+                flips=sum(x["flips"] for x in g),
+                tokens=n,
+                seconds=sum(x["dt"] for x in g),
+            )
 
-        t = table(rows, sets, lambda r: got[r["wav"]]["ids"], lambda r: got[r["wav"]]["text"], extra)
+        t = table(
+            rows,
+            sets,
+            lambda r: got[r["wav"]]["ids"],
+            lambda r: got[r["wav"]]["text"],
+            extra,
+        )
         show(f"{path} ({os.path.getsize(path) / 1e6:.1f} MB)", t, True)
         results[path] = dict(table=t, rows={w: g for w, g in got.items()})
         if a.changed_at_most is not None and t["all"]["changed"] > a.changed_at_most:
-            sys.exit(f"{path}: {t['all']['changed']} transcripts are not the reference's tokens; "
-                     f"{a.changed_at_most} at most")
+            sys.exit(
+                f"{path}: {t['all']['changed']} transcripts are not the reference's tokens; "
+                f"{a.changed_at_most} at most"
+            )
     if a.json:
         json.dump(results, open(a.json, "w"), ensure_ascii=False)
 

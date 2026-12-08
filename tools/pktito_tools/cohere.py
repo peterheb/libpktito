@@ -24,6 +24,7 @@ The alignment heads (aux_ctc.*, word times) are in the file as float32 but
 for the CTC head's matrix, with the alignment tokenizer as tables over the
 transcript's pieces (align_tables).
 """
+
 import datetime
 import json
 import os
@@ -151,7 +152,11 @@ def slaney_filters(n_mels, n_fft, rate):
         return hz
 
     top = rate / 2
-    mel_top = 15.0 + np.log(top / 1000.0) * (27.0 / np.log(6.4)) if top >= 1000 else 3.0 * top / 200.0
+    mel_top = (
+        15.0 + np.log(top / 1000.0) * (27.0 / np.log(6.4))
+        if top >= 1000
+        else 3.0 * top / 200.0
+    )
     edges = to_hz(np.linspace(0.0, mel_top, n_mels + 2))
     bins = np.linspace(0, rate // 2, n_fft // 2 + 1)
     width = np.diff(edges)
@@ -201,7 +206,9 @@ def align_tables(L, pcs, types, atok):
         if t == "<unk>":
             continue
         if t not in ids:
-            raise ValueError("the alignment tokenizer's piece %r is not one of the transcript's" % t)
+            raise ValueError(
+                "the alignment tokenizer's piece %r is not one of the transcript's" % t
+            )
         piece[ids[t]] = i
     blank = avocab["\u2581"]
     if blank != labels - 1:
@@ -232,7 +239,14 @@ def align_tables(L, pcs, types, atok):
         if f == ch and ch not in vocab_chars:
             continue
         one = ids.get(ch, -1)
-        rows.append((cp, one if one >= 0 and piece[one] >= 0 else -1, len(folds), len(f) if f != ch else 0))
+        rows.append(
+            (
+                cp,
+                one if one >= 0 and piece[one] >= 0 else -1,
+                len(folds),
+                len(f) if f != ch else 0,
+            )
+        )
         if f != ch:
             folds += [ord(x) for x in f]
     # what a combining mark of the vocabulary's makes with a character
@@ -257,11 +271,20 @@ def align_tensors(L, g, cfg, tok, atok):
     """The alignment heads (transformers' CohereAsrV2AlignmentHead): the
     CTC head over one block's output, and the word boundary head over
     another's and the features, a frame of 10 ms."""
-    ac, D, M = cfg["alignment_head_config"], cfg["encoder_config"]["hidden_size"], cfg["encoder_config"]["num_mel_bins"]
+    ac, D, M = (
+        cfg["alignment_head_config"],
+        cfg["encoder_config"]["hidden_size"],
+        cfg["encoder_config"]["num_mel_bins"],
+    )
     pcs, types = pieces(tok)
     labels = align_tables(L, pcs, types, atok)
     Hh, Kk = ac["hidden_size"], ac["kernel_size"]
-    if labels != ac["vocab_size"] or Hh % 32 or Kk % 2 == 0 or ac.get("hidden_act", "gelu") != "gelu":
+    if (
+        labels != ac["vocab_size"]
+        or Hh % 32
+        or Kk % 2 == 0
+        or ac.get("hidden_act", "gelu") != "gelu"
+    ):
         raise ValueError("an alignment head this does not know")
     pre = "aux_ctc.heads.%d.net.1." % ac["word_timestamp_layer"]
     # the CTC head, its rows made whole panels: the rows past the labels are 0
@@ -287,15 +310,24 @@ def align_tensors(L, g, cfg, tok, atok):
         p, o = bh + "blocks.%d." % i, "align.b%d." % i
         L.f32(o + "norm.w", g(p + "norm.weight"))
         L.f32(o + "norm.b", g(p + "norm.bias"))
-        L.f32(o + "conv", panels_f32(g(p + "conv.weight").transpose(0, 2, 1).reshape(Hh, Kk * Hh)))
+        L.f32(
+            o + "conv",
+            panels_f32(g(p + "conv.weight").transpose(0, 2, 1).reshape(Hh, Kk * Hh)),
+        )
         L.f32(o + "conv.b", g(p + "conv.bias"))
         L.f32(o + "pw", panels_f32(g(p + "pw.weight")[:, :, 0]))
         L.f32(o + "pw.b", g(p + "pw.bias"))
     L.f32("align.out.w", g(bh + "out.weight")[:, :, 0])
     L.f32("align.out.b", g(bh + "out.bias"))
     L.i32("align.dil", np.array(dil, np.int64))
-    return dict(labels=labels, ctc_layer=ac["word_timestamp_layer"], boundary_layer=ac["word_boundary_layer"],
-                hidden=Hh, kernel=Kk, blocks=len(dil))
+    return dict(
+        labels=labels,
+        ctc_layer=ac["word_timestamp_layer"],
+        boundary_layer=ac["word_boundary_layer"],
+        hidden=Hh,
+        kernel=Kk,
+        blocks=len(dil),
+    )
 
 
 def pack(ck, cfg, fe, tok, gen, pc, atok, f32=()):
@@ -368,7 +400,9 @@ def pack(ck, cfg, fe, tok, gen, pc, atok, f32=()):
         # holds the file to. torch forms it in float32, a few ulp from this
         # in places (element 26 of the encoder's 48 is 3), which moves an
         # angle by less than a float32's rounding of the angle itself.
-        return (float(theta) ** (-np.arange(0, dim, 2, dtype=np.float64) / dim)).astype(np.float32)
+        return (float(theta) ** (-np.arange(0, dim, 2, dtype=np.float64) / dim)).astype(
+            np.float32
+        )
 
     L.f32("enc.rope", rope(D // EH, ec["rope_parameters"]["rope_theta"]))
     for i in range(ec["num_hidden_layers"]):
@@ -376,11 +410,20 @@ def pack(ck, cfg, fe, tok, gen, pc, atok, f32=()):
         for ff, src_ff in (("ff1", "feed_forward1"), ("ff2", "feed_forward2")):
             L.f32(o + ff + ".norm", g(p + "norm_" + src_ff + ".weight"))
             for part, scale in (("gate", 1.0), ("up", 1.0), ("down", 0.5)):
-                L.mat(o + ff + "." + part, scale * g(p + src_ff + "." + part + "_proj.weight"), "ff")
-                L.f32(o + ff + "." + part + ".b", scale * g(p + src_ff + "." + part + "_proj.bias"))
+                L.mat(
+                    o + ff + "." + part,
+                    scale * g(p + src_ff + "." + part + "_proj.weight"),
+                    "ff",
+                )
+                L.f32(
+                    o + ff + "." + part + ".b",
+                    scale * g(p + src_ff + "." + part + "_proj.bias"),
+                )
         L.f32(o + "att.norm", g(p + "norm_self_att.weight"))
         for part in "qkv":
-            L.mat(o + "att." + part, g(p + "self_attn.linear_" + part + ".weight"), "att")
+            L.mat(
+                o + "att." + part, g(p + "self_attn.linear_" + part + ".weight"), "att"
+            )
         L.f32(o + "att.qn", g(p + "self_attn.q_norm.weight"))
         L.f32(o + "att.kn", g(p + "self_attn.k_norm.weight"))
         L.mat(o + "att.o", g(p + "self_attn.linear_out.weight"), "atto")
@@ -395,7 +438,8 @@ def pack(ck, cfg, fe, tok, gen, pc, atok, f32=()):
         L.f32(o + "conv.dw", g(p + "conv.depthwise_conv.weight")[:, 0, :] * a[:, None])
         L.f32(
             o + "conv.dw.b",
-            (g(p + "conv.depthwise_conv.bias") - g(bn + "running_mean")) * a + g(bn + "bias"),
+            (g(p + "conv.depthwise_conv.bias") - g(bn + "running_mean")) * a
+            + g(bn + "bias"),
         )
         used.add(bn + "num_batches_tracked")
         L.mat(o + "conv.pw2", g(p + "conv.pointwise_conv2.weight")[:, :, 0], "conv")
@@ -424,7 +468,11 @@ def pack(ck, cfg, fe, tok, gen, pc, atok, f32=()):
         ):
             L.f32(o + att + ".norm", g(p + norm + ".weight"))
             for part in "qkvo":
-                L.mat(o + att + "." + part, g(p + src_att + "." + part + "_proj.weight"), cls)
+                L.mat(
+                    o + att + "." + part,
+                    g(p + src_att + "." + part + "_proj.weight"),
+                    cls,
+                )
             L.f32(o + att + ".qn", g(p + src_att + ".q_norm.weight"))
             L.f32(o + att + ".kn", g(p + src_att + ".k_norm.weight"))
         L.f32(o + "mlp.norm", g(p + "ffn_norm.weight"))
@@ -439,7 +487,9 @@ def pack(ck, cfg, fe, tok, gen, pc, atok, f32=()):
 
     pcs, types = pieces(tok)
     if len(pcs) != V:
-        raise ValueError("the tokenizer has %d pieces and the decoder %d" % (len(pcs), V))
+        raise ValueError(
+            "the tokenizer has %d pieces and the decoder %d" % (len(pcs), V)
+        )
     ids = {t: i for i, t in enumerate(pcs)}
     params = [
         ("sample_rate", fe["sampling_rate"]),
@@ -518,7 +568,9 @@ def convert(src, vad_src, dst, f32=(), log=print):
     # the directory is the repository's clone, under its name
     repo = "CohereLabs/" + os.path.basename(os.path.normpath(os.path.abspath(src)))
     if not repo.startswith("CohereLabs/cohere-transcribe-"):
-        raise ValueError("%s: name the directory as the repository, cohere-transcribe-2.0-nano" % src)
+        raise ValueError(
+            "%s: name the directory as the repository, cohere-transcribe-2.0-nano" % src
+        )
     name = repo.split("/")[1]
     card = os.path.join(src, "README.md")
     fm = front_matter(card)
@@ -549,9 +601,13 @@ def convert(src, vad_src, dst, f32=(), log=print):
     )
     meta["vad_source_file"] = os.path.basename(vad_src)
     meta["vad_sha256"] = vad_sha
-    kept = ", ".join("%s %s" % (c, "float32" if m == "f" else "two planes") for c, m in L.mode.items())
-    meta["recipe"] = "cohere: matrices q8 (int8, a scale a row)%s; activations int8 in blocks of 32" % (
-        "; " + kept if kept else ""
+    kept = ", ".join(
+        "%s %s" % (c, "float32" if m == "f" else "two planes")
+        for c, m in L.mode.items()
+    )
+    meta["recipe"] = (
+        "cohere: matrices q8 (int8, a scale a row)%s; activations int8 in blocks of 32"
+        % ("; " + kept if kept else "")
     )
     sha = git_sha()
     meta["converter"] = "pktito-tools %s%s" % (__version__, " " + sha if sha else "")
@@ -561,5 +617,8 @@ def convert(src, vad_src, dst, f32=(), log=print):
 
     vocab = pkf.vocab_blob(file_pieces(pcs, types), types, "")
     size = pkf.write(dst, ARCH, name, params, tensors, vocab, meta)
-    log("  wrote %s: %d tensors, %.1f MB, in %.0f s" % (dst, len(tensors), size / 1e6, time.time() - t0))
+    log(
+        "  wrote %s: %d tensors, %.1f MB, in %.0f s"
+        % (dst, len(tensors), size / 1e6, time.time() - t0)
+    )
     return dst

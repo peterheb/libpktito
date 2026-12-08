@@ -4137,17 +4137,16 @@ float32 file's words stay as near transformers' as they are (10667 of
 9950X, gcc 15.2, avx512-vnni, quiet, `pktito-c bench` on test.wav, two
 runs each, before (edf4e9c) and after:
 
-| threads | run before | after | word times before | after |
-| ------- | ---------- | ----- | ----------------- | ----- |
-| 1       | 1.193, 1.182 s | 1.091, 1.080 | 0.181, 0.179 s | 0.075, 0.074 |
-| 16      | 0.415, 0.419   | 0.411, 0.408 | 0.028, 0.029   | 0.018, 0.017 |
+| threads | run before     | after        | word times before | after        |
+| ------- | -------------- | ------------ | ----------------- | ------------ |
+| 1       | 1.193, 1.182 s | 1.091, 1.080 | 0.181, 0.179 s    | 0.075, 0.074 |
+| 16      | 0.415, 0.419   | 0.411, 0.408 | 0.028, 0.029      | 0.018, 0.017 |
 
 9% of the run at 1 thread, as the hypothesis had it (0.08 s); at 16 the
 0.010 s is inside the run's spread and seen in the stage alone. Against
 transformers' times on the 499 recordings (times as docs/COHERE.md
 measures them): the float32 file 10667 of 10678 words on the reference's
-frames, as before, the same 11 off; the int8 file 10443 where it was
-10441. test.wav's subtitles are the same bytes. What is left of word
+frames, as before, the same 11 off; the int8 file 10443 where it was 10441. test.wav's subtitles are the same bytes. What is left of word
 times at 1 thread is the boundary head, 3.5 G float32 MACs.
 
 ## 2026-12-07 - Cohere nano: a token's products, each thread its own rows (hypothesis)
@@ -4187,10 +4186,10 @@ panels a thread, an item taking its thread's run if free and the next free
 one otherwise (a run went to another thread 589 times in 108,000). Same
 subtitles. `pktito-c bench` on test.wav, default threads:
 
-| board | run before | after | a token before | after |
-| ----- | ---------- | ----- | -------------- | ----- |
-| 9950X, 16 threads, avx512-vnni | 0.411, 0.408 s | 0.387, 0.378 | 1.06, 1.05 ms | 0.88, 0.85 |
-| 12900HK, 14 threads, avx2-vnni | 1.042, 1.037, 1.042 | 1.064, 1.060, 1.054 | 2.31 | 2.40, 2.40, 2.38 |
+| board                          | run before          | after               | a token before | after            |
+| ------------------------------ | ------------------- | ------------------- | -------------- | ---------------- |
+| 9950X, 16 threads, avx512-vnni | 0.411, 0.408 s      | 0.387, 0.378        | 1.06, 1.05 ms  | 0.88, 0.85       |
+| 12900HK, 14 threads, avx2-vnni | 1.042, 1.037, 1.042 | 1.064, 1.060, 1.054 | 2.31           | 2.40, 2.40, 2.38 |
 
 7% of the run on the 9950X, where the hypothesis asked for 0.7 ms a token
 and got 0.86; 1.8% slower on the 12900HK, whose 24 MB of L3 holds a third
@@ -4230,16 +4229,16 @@ Not kernels': core/cohere_encoder.c's passes. test.wav's encoder is
 f365e25). By pass, timers round co_encode's calls, one cold run each
 (not committed), at 16 threads, 8 and 1:
 
-| pass | 16 | 8 | 1 |
-| ---- | -- | - | - |
-| products | 0.122 s | 0.109 | 0.531 |
-| queries and keys normed, rotated, packed (qkv_item) | 0.032 | 0.031 | 0.020 |
-| subsampling | 0.020 | 0.019 | 0.042 |
-| quantize | 0.014 | 0.006 | 0.020 |
-| residual add | 0.010 | 0.005 | 0.004 |
-| attention | 0.009 | 0.009 | 0.062 |
-| RMS norms | 0.008 | 0.004 | 0.008 |
-| gate (silu, multiply) | 0.007 | 0.004 | 0.017 |
+| pass                                                | 16      | 8     | 1     |
+| --------------------------------------------------- | ------- | ----- | ----- |
+| products                                            | 0.122 s | 0.109 | 0.531 |
+| queries and keys normed, rotated, packed (qkv_item) | 0.032   | 0.031 | 0.020 |
+| subsampling                                         | 0.020   | 0.019 | 0.042 |
+| quantize                                            | 0.014   | 0.006 | 0.020 |
+| residual add                                        | 0.010   | 0.005 | 0.004 |
+| attention                                           | 0.009   | 0.009 | 0.062 |
+| RMS norms                                           | 0.008   | 0.004 | 0.008 |
+| gate (silu, multiply)                               | 0.007   | 0.004 | 0.017 |
 
 At 16 threads the passes that are not products are 0.10 s of 0.22, and
 two of them are slower on 16 threads than on 1.
@@ -4262,11 +4261,11 @@ of one plane; the others as now) takes the 0.010 s away at 16 threads,
 
 9950X, quiet, `pktito-c bench` on test.wav, two runs each, same subtitles:
 
-| | encoder at 16 threads | run at 16 | encoder at 1 |
-| - | - | - | - |
-| f365e25 | 0.174, 0.175 s | 0.411, 0.408 s | 0.682, 0.685 |
-| A: qkv_item 16 frames an item | 0.148, 0.148 | 0.383, 0.384 | 0.682, 0.680 |
-| A and B: the kernel adds the residual | 0.141, 0.140 | 0.384, 0.378 | 0.679, 0.684 |
+|                                       | encoder at 16 threads | run at 16      | encoder at 1 |
+| ------------------------------------- | --------------------- | -------------- | ------------ |
+| f365e25                               | 0.174, 0.175 s        | 0.411, 0.408 s | 0.682, 0.685 |
+| A: qkv_item 16 frames an item         | 0.148, 0.148          | 0.383, 0.384   | 0.682, 0.680 |
+| A and B: the kernel adds the residual | 0.141, 0.140          | 0.384, 0.378   | 0.679, 0.684 |
 
 A is the 0.027 s the hypothesis named. B is 0.007 of the 0.010, and
 nothing at 1 thread, where the hypothesis had 0.004: inside that
@@ -4301,11 +4300,11 @@ written down as a hypothesis, which it would have been: more items than
 threads let a thread that finishes early take another, at the cost of
 the edge rows each item makes again.
 
-| CO_SUB_BLOCK | encoder at 16 threads | at 1 |
-| - | - | - |
-| 16 | 0.135, 0.135 s | 0.673, 0.678 |
-| 8 | 0.126, 0.128 | 0.677, 0.680 |
-| 4 | 0.124, 0.122 | 0.681, 0.693 |
+| CO_SUB_BLOCK | encoder at 16 threads | at 1         |
+| ------------ | --------------------- | ------------ |
+| 16           | 0.135, 0.135 s        | 0.673, 0.678 |
+| 8            | 0.126, 0.128          | 0.677, 0.680 |
+| 4            | 0.124, 0.122          | 0.681, 0.693 |
 
 8 kept: most of the gain, and nothing a single thread can see. The run
 at 16 threads is 0.366, 0.365 s, where f365e25 was 0.411, 0.408; at 1
@@ -4340,14 +4339,14 @@ kind" here for every model since the kernel changed. core/os.c now takes
 the cpufreq maxima where every core's capacity is the same. After, three
 runs each:
 
-| | before (14 threads) | after |
-| --- | --- | --- |
-| Cohere nano, test.wav | 0.912, 0.969, 0.966 s | 0.851, 0.852, 0.852 (6 threads) |
-| Parakeet v2, --cpu, best of 5, two rounds | 0.739, 0.726 | 0.770, 0.728 |
-| Parakeet v3, the same | 0.748, 0.744 | 0.745, 0.745 |
-| the diarizer alone, bench --speakers | 0.333, 0.332 | 0.332, 0.332 |
-| B2's embedding of 4 s, best of 20 (mean) | 16.64 ms (17.22), 8 threads | 16.95 (17.48), 6 threads |
-| B4's | 57.40 (57.97), 8 | 58.46 (59.56), 6 |
+|                                           | before (14 threads)         | after                           |
+| ----------------------------------------- | --------------------------- | ------------------------------- |
+| Cohere nano, test.wav                     | 0.912, 0.969, 0.966 s       | 0.851, 0.852, 0.852 (6 threads) |
+| Parakeet v2, --cpu, best of 5, two rounds | 0.739, 0.726                | 0.770, 0.728                    |
+| Parakeet v3, the same                     | 0.748, 0.744                | 0.745, 0.745                    |
+| the diarizer alone, bench --speakers      | 0.333, 0.332                | 0.332, 0.332                    |
+| B2's embedding of 4 s, best of 20 (mean)  | 16.64 ms (17.22), 8 threads | 16.95 (17.48), 6 threads        |
+| B4's                                      | 57.40 (57.97), 8            | 58.46 (59.56), 6                |
 
 Parakeet and the diarizer race the fast kind against every core and keep
 what they kept. The embedders' count goes from eight to the six P cores

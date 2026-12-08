@@ -70,7 +70,9 @@ def dequantize_q8(data, scale):
 def vocab_blob(pieces, types, punct):
     """core/pkf.h's vocabulary: the count, the offsets, the types, the text,
     and the punctuation NeMo strips the space before."""
-    text = [p if isinstance(p, bytes) else p.encode("utf-8") for p in pieces]  # bytes: a byte piece's one
+    text = [
+        p if isinstance(p, bytes) else p.encode("utf-8") for p in pieces
+    ]  # bytes: a byte piece's one
     off = np.zeros(len(text) + 1, np.uint32)
     off[1:] = np.cumsum([len(t) for t in text])
     pb = punct.encode("utf-8")
@@ -92,7 +94,9 @@ def read_vocab(blob):
     types = list(blob[4 + 4 * (n + 1) : 4 + 4 * (n + 1) + n])
     t0 = 4 + 4 * (n + 1) + n
     pieces = [blob[t0 + off[i] : t0 + off[i + 1]] for i in range(n)]
-    pieces = [p if t == 6 else p.decode("utf-8") for p, t in zip(pieces, types)]  # a byte piece stays bytes
+    pieces = [
+        p if t == 6 else p.decode("utf-8") for p, t in zip(pieces, types)
+    ]  # a byte piece stays bytes
     p0 = t0 + int(off[n])
     np_ = struct.unpack_from("<I", blob, p0)[0]
     return pieces, types, blob[p0 + 4 : p0 + 4 + np_].decode("utf-8")

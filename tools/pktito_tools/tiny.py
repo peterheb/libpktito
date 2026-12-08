@@ -456,7 +456,23 @@ def write_embedder(path):
 # prompt's tokens, byte pieces, and pieces enough for words in two scripts;
 # its alignment tokenizer a few merges, a fold (É to é) and a character
 # with no piece of its own.
-COHERE = dict(D=64, heads=4, F=96, C=32, M=16, K=9, layers=2, H=64, P=96, QH=4, KH=2, HD=16, dec_layers=2, A=32, AK=5)
+COHERE = dict(
+    D=64,
+    heads=4,
+    F=96,
+    C=32,
+    M=16,
+    K=9,
+    layers=2,
+    H=64,
+    P=96,
+    QH=4,
+    KH=2,
+    HD=16,
+    dec_layers=2,
+    A=32,
+    AK=5,
+)
 COHERE_DILATIONS = [1, 2]
 COHERE_CONTROL = [
     "<unk>",
@@ -477,7 +493,15 @@ COHERE_TEXT = (
     + list(".,?'35")
     + ["日", "本", "é", "É", "ü", "€", spm.SPACE + "é", spm.SPACE + "\U0001f600"]
 )
-COHERE_MERGES = [("t", "h"), ("th", "e"), (spm.SPACE, "the"), (spm.SPACE, "a"), ("i", "n"), ("in", "g"), ("h", "e")]
+COHERE_MERGES = [
+    ("t", "h"),
+    ("th", "e"),
+    (spm.SPACE, "the"),
+    (spm.SPACE, "a"),
+    ("i", "n"),
+    ("in", "g"),
+    ("h", "e"),
+]
 
 
 class _Checkpoint:
@@ -504,15 +528,33 @@ def cohere_tokenizers():
     }
     # the alignment's: the bytes, the text's pieces but the capital, the
     # symbol and the punctuation, and the word mark last, its blank
-    kept = [p for p in COHERE_TEXT[1:] if p not in ("É", "€", ".", ",", "?", "'") and "\U0001f600" not in p]
+    kept = [
+        p
+        for p in COHERE_TEXT[1:]
+        if p not in ("É", "€", ".", ",", "?", "'") and "\U0001f600" not in p
+    ]
     avocab = ["<unk>"] + ["<0x%02X>" % b for b in range(256)] + kept + [spm.SPACE]
-    atok = {"model": {"vocab": {p: i for i, p in enumerate(avocab)}, "merges": [list(m) for m in COHERE_MERGES]}}
+    atok = {
+        "model": {
+            "vocab": {p: i for i, p in enumerate(avocab)},
+            "merges": [list(m) for m in COHERE_MERGES],
+        }
+    }
     return pieces, tok, atok
 
 
 def cohere_checkpoint(rng, n_pieces, n_labels):
     c = COHERE
-    D, F, C, M, K, H, P, A = c["D"], c["F"], c["C"], c["M"], c["K"], c["H"], c["P"], c["A"]
+    D, F, C, M, K, H, P, A = (
+        c["D"],
+        c["F"],
+        c["C"],
+        c["M"],
+        c["K"],
+        c["H"],
+        c["P"],
+        c["A"],
+    )
     Q, KV, dk = c["QH"] * c["HD"], c["KH"] * c["HD"], c["D"] // c["heads"]
     ck = _Checkpoint()
 
@@ -556,7 +598,9 @@ def cohere_checkpoint(rng, n_pieces, n_labels):
         one(p + "conv.batch_norm.weight", D)
         w(p + "conv.batch_norm.bias", D)
         w(p + "conv.batch_norm.running_mean", D)
-        ck.t[p + "conv.batch_norm.running_var"] = _grid(0.5 + rng.random(D)).astype(np.float32)
+        ck.t[p + "conv.batch_norm.running_var"] = _grid(0.5 + rng.random(D)).astype(
+            np.float32
+        )
         w(p + "conv.pointwise_conv2.weight", D, D, 1)
         w(p + "conv.pointwise_conv2.bias", D)
     one("encoder.final_norm.weight", D)
@@ -565,7 +609,10 @@ def cohere_checkpoint(rng, n_pieces, n_labels):
     w(dec + "embedding.token_embedding.weight", n_pieces, H)
     for i in range(c["dec_layers"]):
         p = dec + "layers.%d." % i
-        for att, norm, kv_rows in (("self_attention", "self_norm", KV), ("cross_attention", "cross_norm", Q)):
+        for att, norm, kv_rows in (
+            ("self_attention", "self_norm", KV),
+            ("cross_attention", "cross_norm", Q),
+        ):
             one(p + norm + ".weight", H)
             w(p + att + ".q_proj.weight", Q, H)
             w(p + att + ".k_proj.weight", kv_rows, H)
@@ -646,20 +693,41 @@ def write_cohere(path):
         "decoder_start_token_id": pieces.index(spm.SPACE),
         "eos_token_id": pieces.index("<|endoftext|>"),
     }
-    fe = {"sampling_rate": 16000, "n_fft": 512, "win_length": 400, "hop_length": 160, "preemphasis": 0.97}
+    fe = {
+        "sampling_rate": 16000,
+        "n_fft": 512,
+        "win_length": 400,
+        "hop_length": 160,
+        "preemphasis": 0.97,
+    }
     # a reach and a shortest word of a few frames, so that a few seconds
     # of random scores meet the placement's limits
-    pc = {"word_boundary_window_frames": 12, "word_boundary_penalty": 0.05, "word_boundary_min_duration_frames": 2}
+    pc = {
+        "word_boundary_window_frames": 12,
+        "word_boundary_penalty": 0.05,
+        "word_boundary_min_duration_frames": 2,
+    }
     L, params, pcs, types, _ = cohere.pack(
-        cohere_checkpoint(rng, len(pieces), n_labels), cfg, fe, tok, {"max_length": 32}, pc, atok, ("8:align",)
+        cohere_checkpoint(rng, len(pieces), n_labels),
+        cfg,
+        fe,
+        tok,
+        {"max_length": 32},
+        pc,
+        atok,
+        ("8:align",),
     )
-    ts = L.out + [t for t in tensors(np.random.default_rng(SEED)) if t[0].startswith("vad.")]
+    ts = L.out + [
+        t for t in tensors(np.random.default_rng(SEED)) if t[0].startswith("vad.")
+    ]
     meta = {
         "family": "tiny",
         "params": "%.0fK" % (sum(int(np.prod(d)) for _, _, d, _ in ts) / 1e3),
         "source": "pktito-tools tiny --cohere, seed %d" % SEED,
         # there is no checkpoint: what a real file's digest of one stands for
-        "source_sha256": hashlib.sha256(b"pktito-tools tiny --cohere, seed %d" % SEED).hexdigest(),
+        "source_sha256": hashlib.sha256(
+            b"pktito-tools tiny --cohere, seed %d" % SEED
+        ).hexdigest(),
         "license": "MIT",
         "notice": "Synthetic weights for pktito's checks: seeded random, not a speech recognizer.",
         "languages": "en,ja",
