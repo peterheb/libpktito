@@ -283,6 +283,24 @@ another language. The sets of 60 above are a seventh of these, and agree
 with them to within a point and a half but for Chinese (6.18% of 60,
 8.03% of 409) and Vietnamese (7.00% of 60, 5.01% of 361).
 
+## LibriSpeech's test sets, whole
+
+Every recording of test-clean and test-other (tools/corpus.py
+librispeech), the int8 files, pktito-c as it runs by default (the
+language told to the Cohere models, Parakeet with its retry and on the
+CPU), 2026-12-08 on the 9950X. WER through tools/pktito_tools/wer.py's
+normalizer, the same for every model:
+
+| set        | recordings | words  | nano  | 2B    | Parakeet v2 | Parakeet v3 |
+| ---------- | ---------- | ------ | ----- | ----- | ----------- | ----------- |
+| test-clean | 2620       | 52 576 | 1.96% | 1.68% | 1.92%       | 2.16%       |
+| test-other | 2939       | 52 343 | 3.73% | 2.96% | 3.42%       | 3.83%       |
+
+In English nano is between the two Parakeets: behind v2, the English
+model, by 0.04 points on clean speech and 0.31 on test-other, and ahead
+of v3, the multilingual one it would stand beside, by 0.20 and 0.10. The
+2B model is ahead of all three, by the most on test-other.
+
 ## The language, told or not
 
 The prompt has a place for the language, and a token for "not told"
