@@ -5399,3 +5399,57 @@ minute's 3.9 s, inside the 3.850 to 3.922 its four runs spread over, for
 a constant the 9950X was measured at 8 for. REJECTED: CO_SUB_BLOCK stays
 8. The memory an item holds is not what bounds the pass; a first stage
 that keeps three rows, as core/encoder.c's does, is the form not tried.
+
+## 2026-12-08 - Cohere's gate in the product's tiles, from core (a hypothesis)
+
+The pass by pass table above has the feed-forward's gate at 0.188 s of a
+minute's encoder on four A76s and only 1.8 times one thread's: after the
+gate and up products it reads their 2 x T x F floats back from memory,
+which the board's 2 MB shared cache does not hold. The note there asks
+for a kernel of both products; this is the same thing without one.
+pk_gemm_part hands each tile (64 or 256 rows by a chunk of frames) to a
+function when its product is done. Hypothesis: with the up product's
+tile, the SiLU, the multiply and the tile's quantize (pk_quant_part,
+whole blocks of CO_QB = 32 inputs, which a 64-row slice is) done in that
+function, on the thread and the tile the gate product has just written,
+the gate's own pass goes and most of its 0.19 s with it; the up
+product's own pool run goes too. No arithmetic changes: every output is
+one call's and every block quantized alone, so the documents are the
+same bytes. It costs the output's int8 a room of its own, T x F bytes,
+since the input's is still being read.
+
+Before, pi5a, efcdca2's tree at 1d2bea3, Cohere nano, test.wav (60 s),
+4 threads, the board idle:
+3.722, 3.733, 3.713 s (best of 3 each), then with the two binaries turn
+about 3.721, 3.721, 3.711; the encoder 2.118 to 2.129 s of it.
+
+## 2026-12-08 - Cohere's gate in the product's tiles, from core (result: rejected)
+
+Built as written: ff's gate product through pk_gemm_on with a tile
+function that ran the up product's same rows and frames
+(pk_k_gemm_q8), pk_k_silu and the multiply a frame's slice at a time,
+and pk_quant_part into a second int8 room; the up product's pool run and
+gate_item's pass gone. The `--json` document was tests/data/
+test.cohere-nano.json's bytes on the Pi 5 and the 9950X.
+
+pi5a, the same command, the binaries turn about, three rounds:
+
+| | whole | encoder |
+| --- | --- | --- |
+| before | 3.721, 3.721, 3.711 s | 2.126, 2.129, 2.118 |
+| after  | 3.748, 3.754, 3.749   | 2.156, 2.157, 2.155 |
+
+0.03 s slower, three times the spread, where the hypothesis had up to
+0.19 s to win. REJECTED, and the code is not in the tree. So the gate's
+0.188 s is not its pass over memory: the tile's g and u were in the
+thread's cache here and the time did not fall. What it is was not
+measured apart; the SiLU's exponentials, T x F of them a layer, are what
+is left of it, and its 1.8 times on four threads then wants another
+explanation than the cache. A tile's frames are 64 floats each F apart,
+so the SiLU and the quantize were called a frame's slice at a time, more
+calls of less each than gate_item's sixteen whole frames.
+
+Not tried: the two products and the gate a chunk of frames at a time
+(co_product_here's shape). It reads both matrices through once per chunk
+of frames where a 64-row slice now stays in cache for every frame, which
+is more memory than the floats it would save.
