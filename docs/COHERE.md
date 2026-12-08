@@ -284,9 +284,14 @@ Not tried:
   (tests/sentcheck --eval).
 - --stream: the stretches are heard as Parakeet's are; the 1000 ms pause
   was chosen on Parakeet's WER and is not measured for this model.
-- The recording's cut: this uses pk_chunks at 30 s, as Parakeet does; the
-  checkpoint's processor cuts at the quietest tenth of a second in the last
-  5 s of each 35 s. Not compared on long recordings.
+- The recording's cut is pktito's, the transcriber's (core/transcribe.c):
+  the VAD's pauses, chunks of 30 s at most, silence between them not
+  heard. The checkpoint's processor has no VAD: it cuts audio past 30 s
+  at the quietest tenth of a second in the last 5 s of each 35 s, and the
+  model hears everything. The two are not compared on long recordings,
+  and nor is a chunk of 35 s against 30; how this model writes in
+  non-speech is not measured either, which is what would argue for one
+  cut over the other.
 - `make check`: the Python half has no Cohere reference of its own; the
   comparisons with transformers above are run by hand
   (tools/cohere_golden.py, tools/cohere_quantcheck.py).
