@@ -1,9 +1,11 @@
 {
-  "format": "pktito/1",
+  "format": "pktito/2",
+  "models": {"recognizer": {"name": "cohere-transcribe-2.0-nano", "id": "88d11179fde451abf4a77600b21b0eeb9ef230a2e8b228527903a0629f9de7ac", "family": "cohere-asr"}},
   "file": "test.wav",
   "duration": 60,
-  "model": "cohere-transcribe-2.0-nano",
+  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30, "retry": false, "context_cut": false, "fast": false},
   "language": "en",
+  "times": {"step": 0.01, "from": "recognizer"},
   "segments": [
     {"start": 0.011, "end": 2.021, "text": "And says, How do I get to Dublin?", "words": [
       {"word": "And", "start": 0.011, "end": 0.171},

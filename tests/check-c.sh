@@ -11,6 +11,9 @@ TINY=tests/data/tiny.pkf
 TINY_DIAR=tests/data/tiny-diar.pkf
 TINY_EMBED=tests/data/tiny-embed.pkf
 TINY_COHERE=tests/data/tiny-cohere.pkf
+# A --json document without the one line a release changes, the engine's
+# version: what tests/data's documents are kept as
+doc() { grep -v '^  "engine": '; }
 
 run() {
     echo "$*"
@@ -95,25 +98,25 @@ fi
 # A Cohere Transcribe 2 model's words and their times, in the JSON document: the
 # tiny model's (its odd shapes), and nano's, each the bytes ref wrote, on
 # every thread and on one
-./pktito-c -m $TINY_COHERE --json tests/data/test.wav | cmp -s - tests/data/test.tiny-cohere.json \
-  && ./pktito-c -t 1 -m $TINY_COHERE --json tests/data/test.wav | cmp -s - tests/data/test.tiny-cohere.json \
+./pktito-c -m $TINY_COHERE --json tests/data/test.wav | doc | cmp -s - tests/data/test.tiny-cohere.json \
+  && ./pktito-c -t 1 -m $TINY_COHERE --json tests/data/test.wav | doc | cmp -s - tests/data/test.tiny-cohere.json \
   && ./pktito-c -m $TINY_COHERE tests/data/test.wav tests/data/test.wav > /dev/null \
   && echo "pktito-c: the tiny Cohere model's words and times are ref's" \
   || { echo "pktito-c: FAIL - the tiny Cohere model's differ from tests/data/test.tiny-cohere.json"; exit 1; }
 f=models/cohere-transcribe-2.0-nano.pkf
 if [ ! -f $f ]; then echo "test.wav: no $f - skipped"
 else
-  ./pktito-c -m $f --json tests/data/test.wav | cmp -s - tests/data/test.cohere-nano.json \
-    && ./pktito-c -t 1 -m $f --json tests/data/test.wav | cmp -s - tests/data/test.cohere-nano.json \
+  ./pktito-c -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
+    && ./pktito-c -t 1 -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
     && echo "test.wav: Cohere nano's document is ref's, every word and time" \
     || { echo "test.wav: FAIL - Cohere nano's subtitles differ from tests/data/test.cohere-nano.json"; exit 1; }
 fi
 for v in v2 v3; do f=models/parakeet-tdt-0.6b-$v.pkf
   if [ ! -f $f ]; then echo "test.wav: no $f - skipped"; continue; fi
-  ./pktito-c --cpu --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.json \
+  ./pktito-c --cpu --json -m $f tests/data/test.wav | doc | cmp -s - tests/data/test.$v.json \
     && echo "test.wav: $v transcript is ref's, every token and time" \
     || { echo "test.wav: FAIL - $v transcript differs from tests/data/test.$v.json"; exit 1; }
-  ./pktito-c --cpu --fast --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.fast.json \
+  ./pktito-c --cpu --fast --json -m $f tests/data/test.wav | doc | cmp -s - tests/data/test.$v.fast.json \
     && echo "test.wav: $v transcript in the fast mode is ref's" \
     || { echo "test.wav: FAIL - $v --fast transcript differs from tests/data/test.$v.fast.json"; exit 1; }
 done
@@ -259,7 +262,7 @@ else
   f=models/parakeet-tdt-0.6b-v2.pkf
   if [ ! -f $f ]; then echo "conv2.wav: no $f - skipped"
   else
-    ./pktito-c --cpu --speakers --json -m $f --diarizer $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.json \
+    ./pktito-c --cpu --speakers --json -m $f --diarizer $d tests/data/conv2.wav | doc | cmp -s - tests/data/conv2.v2.json \
       && echo "conv2.wav: v2 transcript's words and speakers are ref's" \
       || { echo "conv2.wav: FAIL - v2 --speakers transcript differs from tests/data/conv2.v2.json"; exit 1; }
     for x in txt srt vtt; do o=; [ $x = txt ] || o=--$x

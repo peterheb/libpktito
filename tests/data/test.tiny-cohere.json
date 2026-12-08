@@ -1,9 +1,11 @@
 {
-  "format": "pktito/1",
+  "format": "pktito/2",
+  "models": {"recognizer": {"name": "pktito-tiny-cohere", "id": "449cc7065978ca5bda4404bdd3587ab1da6df715e0b64d4e282e806cafa6f2eb", "family": "cohere-asr"}},
   "file": "test.wav",
   "duration": 60,
-  "model": "pktito-tiny-cohere",
+  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30, "retry": false, "context_cut": false, "fast": false},
   "language": null,
+  "times": {"step": 0.01, "from": "recognizer"},
   "segments": [
     {"start": 2.8, "end": 29.24, "text": "\u00131111\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013", "words": [
       {"word": "\u00131111\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013\u0013", "start": 2.8, "end": 29.24}

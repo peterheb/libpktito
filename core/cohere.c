@@ -193,7 +193,11 @@ void co_add(float *dst, const float *src, size_t n) {
 int pk_model_cohere(const pk_model *m) { return m && m->co; }
 
 void pk_cohere_describe(const pk_model *m, pk_cohere_info *out) {
-    const pk_coherew *w = m->co;
+    const pk_coherew *w = m ? m->co : NULL;
+    if (!w) {                       /* another family's model: nothing to say */
+        *out = (pk_cohere_info){ 0 };
+        return;
+    }
     *out = (pk_cohere_info){ w->dec_layers, w->H, w->QH, w->KH, w->P, w->max_tokens };
 }
 

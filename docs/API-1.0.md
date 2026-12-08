@@ -211,23 +211,90 @@ cue a chunk. The functions' shapes above do not change for it; their
 rules do, each by measurement on that language's text, and until then a
 chunk's language from the model stands in for the guess.
 
+## The catalog (models.json), for PKT-59
+
+Peter, 2026-12-07, for 1.0: Manage models lists every model; the first
+run picks the best model for the person's language; each model shows its
+vendor and release date. Not built. The shape proposed:
+
+```json
+{"name": "cohere-transcribe-2.0-nano", "task": "transcribe", "family": "cohere-asr",
+ "by": "Cohere", "released": "2026-..",
+ "languages": ["ar", "de", "..."],
+ "measured": {"de": {"wer": 0.0, "set": "fleurs-de_de test", "at": "2026-12-..", "edition": "cpu"}}}
+```
+
+- `by` is there already and is the vendor. `released` is the date the
+  vendor published the checkpoint (ISO 8601, a day or a month), which a
+  converter cannot know and a person writes once.
+- `family` is the file's, so an app tells what a model can be asked
+  without loading it; tools/catalog.py checks it against the .pkf, as it
+  does the licence and the languages.
+- `measured` is one row a language the model was measured in: the error
+  rate (WER, or CER where `set` says so: ja, zh, ko), the set, the date
+  and the edition it was measured on. It is written by the tool that
+  measures (tests/wercheck.py over tools/corpus.py's sets), never by
+  hand, and a language with no row was not measured.
+- The pick is a rule, not a field: of the stable models that list the
+  language, have a row for it and have an edition that fits the device
+  (`ed_choose`), the lowest error rate; within the run-to-run spread of
+  it, the smaller download. No row for the language: the model with the
+  most languages that lists it. core/editions.c holds the rule and
+  tests/editioncheck holds it to a table, as it does `ed_choose`, so
+  pktito-c and the apps pick the same model:
+
+```c
+const ed_model *ed_best(const char *language, const ed_device *d, int (*can_run)(const ed_edition *));
+```
+
+  A hand-written `"best": {"de": ...}` would go stale with the next model
+  added; the rows it would be made from do not.
+
 ## What is built (branch `cohere`, 2026-12-07)
 
-Step 1 of the order below, but for `pk_heard`: `pk_model_caps_get`,
-`pk_ask`, `pk_asr_check`, `pk_asr_ask`, `pk_transcribe_defaults(m, o)`
-and `pk_transcribe_opts.ask`; a Cohere model inside `pk_asr`, through
-`pk_asr_run`, `pk_asr_transcribe`, `pk_steps_*`, `pk_text`, `pk_words`,
-`pk_sentences`; the CLI's one path, with what a model cannot take
-refused. The caps are a table in core/model.c by family, not yet params
-of the file. Tokens are still `{id, frame, dur}` with the frame
-`pk_model_frame_seconds` long (0.01 s for Cohere): the move to
-`pk_heard` and samples is the next change, and the document is still
-"pktito/1".
+Step 1 of the order below, and step 2's shapes without its CJK rules:
 
-Against the sketch above, as built: `takes_language` is 0 or 1 (no model
-must be told), `word_times` 0 or 1 until an aligner's file exists, and
-`streams` is 1 for Cohere, since pktito-c's stream is pk_asr_run on each
-stretch between pauses and asks nothing more of a model.
+- `pk_model_caps_get`, `pk_ask`, `pk_asr_check`, `pk_transcribe_defaults(m,
+  o)` and `pk_transcribe_opts.ask`; a Cohere model inside `pk_asr`; the
+  CLI's one path, with what a model cannot take refused.
+- `pk_heard`, `pk_word` and `pk_tok` in samples, from `pk_asr_run(a, x, n,
+  ask, &heard)`, `pk_asr_run_chunks`, `pk_steps_put` and each
+  `pk_chunk_out`. `pk_text`, `pk_words`, `pk_asr_ask`, `at_frame` and
+  every `pk_cohere_*` name are gone from pktito.h. Frames stay inside the
+  engine (`pk_ftok`).
+- `pk_sentences`, `pk_captions` and `pk_language_guess` on words;
+  `pk_speakers` without a frame.
+- "pktito/2", "pktito-stream/2" and "pktito-speakers/2" from pktito-c.
+
+Against the sketch above, as built:
+
+- `pk_word` has `said`, the end of its letters: what its closing marks
+  were given is `end - said`, which `pk_sentences` reads where it read a
+  token's duration (the same sentence ends on long40 and FLEURS,
+  core/sentences.c).
+- What works on a transcript takes `pk_tword {text, start, end, said}`, a
+  word with its own text and times in milliseconds of the recording, not
+  a chunk's text and `pk_word`s: a transcript's words come from many
+  chunks, each with its own text and its own zero. `pk_twords` makes them
+  of a chunk.
+- The ask is a parameter of `pk_asr_run` and `pk_asr_run_chunks`, and no
+  state of the transcriber's a caller sets.
+- `takes_language` is 0 or 1 (no model must be told), `word_times` 0 or 1
+  until an aligner's file exists, so `times.from` is "recognizer" or
+  null, and `models` has no `aligner` or `embedder` yet. `streams` is 1
+  for Cohere, since pktito-c's stream is `pk_asr_run` on each stretch
+  between pauses and asks nothing more of a model.
+- pktito-c writes each chunk's `tokens` always, not under -v alone:
+  tests/data's documents hold every backend to ref's token ids and times
+  through them. Each is `{"id", "piece", "start", "end"}`; `"bytes"`
+  waits for the file's byte pieces (step 3).
+- No chunk or segment has a `language`: no model here tells one. The
+  document's is the one asked for, or the guess.
+- `asked.context_cut` is the transcriber's `context`; `asked.context`,
+  the words to expect, is null until a model takes them.
+- The caps are a table in core/model.c by family, not yet params of the
+  file; `PK_TASK_ALIGN`, `pk_asr_use_aligner` and the ids in a
+  diarizer's state and a voice are not built.
 
 ## Order of work
 

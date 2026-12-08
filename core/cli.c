@@ -1,7 +1,7 @@
 /* pktito-c: speech in a WAV or AIFF file to text, from the command line.
  *
  *   pktito-c talk.wav                   the transcript, a sentence a line
- *   pktito-c --json talk.wav            the transcript as JSON (pktito/1), tokens and all
+ *   pktito-c --json talk.wav            the transcript as JSON (pktito/2), tokens and all
  *   pktito-c --srt talk.wav             subtitles, or --vtt as WebVTT: pk_captions' cues
  *   pktito-c bench talk.wav             how fast this machine transcribes it
  *   pktito-c info                       the model file: where it came from
@@ -185,7 +185,7 @@ static const char *usage_options =
     "      --diarizer FILE the diarizer's model by name (and says --speakers)\n"
     "      --no-hold       give every voice a speaker's number as it is heard, a\n"
     "                      few seconds of an ad's too (the model as NeMo runs it)\n"
-    "      --json          the transcript as JSON (pktito/1): sentences, words,\n"
+    "      --json          the transcript as JSON (pktito/2): sentences, words,\n"
     "                      captions, and chunks with their tokens\n"
     "      --srt, --vtt    subtitles\n"
     "      --stream        transcribe FILE as it arrives, a line per pause\n"
@@ -1029,6 +1029,16 @@ static pk_ask ask_of(const opts *o) {
     return (pk_ask){ o->language, NULL, o->clean ? PK_STYLE_CLEAN : PK_STYLE_DEFAULT };
 }
 
+/* What pk_asr_transcribe is asked for m: the model's own, less what the
+ * options take away */
+static void transcribe_opts_of(const opts *o, const pk_model *m, pk_transcribe_opts *to) {
+    pk_transcribe_defaults(m, to);
+    to->max_chunk_s = max_chunk_of(o, m);
+    to->retry = to->retry && !o->no_retry;
+    to->context = to->context && !o->no_context;
+    to->ask = ask_of(o);
+}
+
 static pk_seg *chunks_of(pk_asr *a, const pk_model *m, const pk_audio *x, double max_chunk,
                          size_t *nchunks, double *vad_s) {
     const int rate = pk_model_rate(m);
@@ -1222,14 +1232,62 @@ static void json_gpu(sbuf *b, const pk_gpu_info *gi) {
     sb_printf(b, "}");
 }
 
+/* A model as a document names it: its name, which a newer file may carry
+ * too, the digest of this file, and its family */
+static void json_model(sbuf *b, const pk_model *m) {
+    pk_model_caps c;
+    pk_model_caps_get(m, &c);
+    sb_printf(b, "{\"name\": ");
+    sb_str(b, pk_model_name(m));
+    sb_printf(b, ", \"id\": ");
+    sb_str(b, c.id);
+    sb_printf(b, ", \"family\": ");
+    sb_str(b, c.family);
+    sb_printf(b, "}");
+}
+
+/* What made a document, on lines of their own: the engine, on the one line
+ * a release changes (tests/check-c.sh leaves it out of what it compares),
+ * and the models, m a recognizer's and dm a diarizer's, either NULL */
+static void json_made(sbuf *b, const pk_model *m, const pk_model *dm, const char *sep) {
+    sb_printf(b, "\"engine\": {\"version\": ");
+    sb_str(b, PKTITO_VERSION);
+    sb_printf(b, "}%s\"models\": {", sep);
+    if (m) {
+        sb_printf(b, "\"recognizer\": ");
+        json_model(b, m);
+    }
+    if (dm) {
+        sb_printf(b, "%s\"diarizer\": ", m ? ", " : "");
+        json_model(b, dm);
+    }
+    sb_printf(b, "}");
+}
+
+/* Every option that shaped a transcript, as it was in force: null where
+ * the model was left to itself */
+static void json_asked(sbuf *b, const opts *o, const pk_model *m, int transcriber) {
+    pk_transcribe_opts to;
+    transcribe_opts_of(o, m, &to);
+    sb_printf(b, "\"asked\": {\"language\": ");
+    if (to.ask.language)
+        sb_str(b, to.ask.language);
+    else
+        sb_printf(b, "null");
+    sb_printf(b, ", \"style\": %s, \"context\": null, \"max_chunk\": ",
+              to.ask.style == PK_STYLE_CLEAN ? "\"clean\"" : to.ask.style == PK_STYLE_VERBATIM ? "\"verbatim\"" : "null");
+    sb_time(b, to.max_chunk_s);
+    if (transcriber)                /* pk_asr_transcribe's, which --stream and bench do not use */
+        sb_printf(b, ", \"retry\": %s, \"context_cut\": %s", to.retry ? "true" : "false", to.context ? "true" : "false");
+    sb_printf(b, ", \"fast\": %s}", o->fast ? "true" : "false");
+}
+
 static void json_run(sbuf *b, const pk_asr *a, int top, double audio_s, double asr_s, double diar_s) {
     sb_printf(b, "{\"transcription\": %.3f", asr_s);
     if (diar_s >= 0)
         sb_printf(b, ", \"diarization\": %.3f", diar_s);
     if (top) {
-        sb_printf(b, ", \"audio\": %.3f, \"speed\": %.1f, \"version\": ", audio_s, asr_s > 0 ? audio_s / asr_s : 0.0);
-        sb_str(b, PKTITO_VERSION);
-        sb_printf(b, ", \"backend\": ");
+        sb_printf(b, ", \"audio\": %.3f, \"speed\": %.1f, \"backend\": ", audio_s, asr_s > 0 ? audio_s / asr_s : 0.0);
         sb_str(b, pk_backend());
         sb_printf(b, ", \"compiler\": ");
         sb_str(b, pk_compiler());
@@ -1906,11 +1964,12 @@ static const char *base_name(const char *path) {
     return b;
 }
 
-/* A file's transcript as one document, pktito/1, which pktito-cli and the
- * apps write too (their format.rs), byte for byte but for what pktito-c
- * adds: "fast" with --fast, each chunk's tokens, and "run" with -v. In it:
- * the file's name and length; the model; the words' language, null when
- * they say too little; with --speakers the diarizer and the speakers
+/* A file's transcript as one document, pktito/2 (docs/API-1.0.md; the
+ * apps' format.rs writes pktito/1 until they move), with what pktito-c
+ * adds: each chunk's tokens, and "run" with -v. In it: the engine and the
+ * models that made it, each with its file's digest; the file's name and
+ * length; what was asked; the language, the one asked for or the words'
+ * own, null when they say too little; how fine the times are; with --speakers the diarizer and the speakers
  * heard, numbered from 1 in the order they first speak; the sentences, a
  * speaker's each; the subtitles' cues, each with its lines as the SRT has
  * them; and the chunks the recording was cut into at its pauses, each
@@ -1920,25 +1979,29 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
     sbuf b = { 0 };
     capwords *c = &p->words;
     cap_texts(c);
-    const char *lang = file_language(p->m, c);
-    sb_printf(&b, "{\n  \"format\": \"pktito/1\",\n  \"file\": ");
+    const char *lang = o->language ? o->language : file_language(p->m, c);
+    pk_model_caps mc;
+    pk_model_caps_get(p->m, &mc);
+    sb_printf(&b, "{\n  \"format\": \"pktito/2\",\n  ");
+    json_made(&b, p->m, p->dm, ",\n  ");
+    sb_printf(&b, ",\n  \"file\": ");
     sb_name(&b, base_name(path));
     sb_printf(&b, ",\n  \"duration\": ");
     sb_time(&b, duration);
-    sb_printf(&b, ",\n  \"model\": ");
-    sb_str(&b, pk_model_name(p->m));
-    if (o->fast)
-        sb_printf(&b, ",\n  \"fast\": true");
+    sb_printf(&b, ",\n  ");
+    json_asked(&b, o, p->m, 1);
     sb_printf(&b, ",\n  \"language\": ");
     if (lang)
         sb_str(&b, lang);
     else
         sb_printf(&b, "null");
-    if (p->dm) {                     /* a diarizer ran: its speakers, none where no one said a word */
-        sb_printf(&b, ",\n  \"diarizer\": ");
-        sb_str(&b, pk_model_name(p->dm));
+    /* what every time is a multiple of, and whose they are: the
+     * recognizer's own, until one takes an aligner's */
+    sb_printf(&b, ",\n  \"times\": {\"step\": ");
+    sb_time(&b, mc.time_step_s);
+    sb_printf(&b, ", \"from\": %s}", mc.word_times ? "\"recognizer\"" : "null");
+    if (p->dm)                       /* a diarizer ran: its speakers, none where no one said a word */
         json_speakers(&b, p->heard, p->others);
-    }
     /* a list of nothing is [] */
     sbuf caps = { 0 };
     json_captions(&caps, c, lang, media_end, p->dm != NULL);
@@ -2044,11 +2107,7 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
         out.dheld = rb.held;
     }
     pk_transcribe_opts to;
-    pk_transcribe_defaults(m, &to);
-    to.max_chunk_s = max_chunk_of(o, m);
-    to.retry = to.retry && !o->no_retry;
-    to.context = to.context && !o->no_context;
-    to.ask = ask_of(o);
+    transcribe_opts_of(o, m, &to);
     late_chunks lc = { 0 };
     /* what goes before a file's transcript: at once, or for a pipe, whose
      * chunks are printed at its end, once it is known to hold audio */
@@ -2228,6 +2287,17 @@ static int stream(const opts *o, pk_model *m) {
         }                                                                             \
     } while (0)
 
+    if (o->json) {                  /* what made the lines that follow, before the first */
+        sbuf b = { 0 };
+        sb_printf(&b, "{\"format\": \"pktito-stream/2\", ");
+        json_made(&b, m, NULL, ", ");
+        sb_printf(&b, ", ");
+        json_asked(&b, o, m, 0);
+        sb_printf(&b, "}\n");
+        fwrite(b.s, 1, b.n, stdout);
+        fflush(stdout);
+        free(b.s);
+    }
     for (int done = 0; !done;) {
         /* the next frame at the model's rate */
         size_t got = 0;
@@ -2541,7 +2611,7 @@ static int diar_probs(const opts *o, const pk_model *dm) {
 /* pktito-c speakers: who speaks when, from the diarizer alone. Each
  * speaker's stretches of speech (pk_speaker_segments), a line each, start
  * and end in seconds and the speaker, numbered from 1 in the order they
- * first speak. --json: a pktito/1 document with no transcript in it, the
+ * first speak. --json: a pktito-speakers/2 document, no transcript in it, the
  * file, its length, the diarizer and its speakers as --speakers --json
  * writes them, and the stretches as "speech" ("segments" are a
  * transcript's sentences); with -v, "run". */
@@ -2578,12 +2648,12 @@ static int speakers(const opts *o, const pk_model *dm) {
     }
     if (o->json) {
         sbuf b = { 0 };
-        sb_printf(&b, "{\n  \"format\": \"pktito/1\",\n  \"file\": ");
+        sb_printf(&b, "{\n  \"format\": \"pktito-speakers/2\",\n  ");
+        json_made(&b, NULL, dm, ",\n  ");
+        sb_printf(&b, ",\n  \"file\": ");
         sb_name(&b, base_name(o->in));
         sb_printf(&b, ",\n  \"duration\": ");
         sb_time(&b, (double)n / rate);
-        sb_printf(&b, ",\n  \"diarizer\": ");
-        sb_str(&b, pk_model_name(dm));
         json_speakers(&b, heard, 0);     /* a held voice with no number has no stretch here */
         sb_printf(&b, ",\n  \"speech\": [");
         if (sp.n) {
@@ -2593,10 +2663,8 @@ static int speakers(const opts *o, const pk_model *dm) {
         }
         sb_printf(&b, "]");
         if (o->verbose) {
-            sb_printf(&b, ",\n  \"run\": {\"diarization\": %.3f, \"audio\": %.3f, \"speed\": %.1f, \"version\": ",
+            sb_printf(&b, ",\n  \"run\": {\"diarization\": %.3f, \"audio\": %.3f, \"speed\": %.1f, \"backend\": ",
                       secs, (double)n / rate, secs > 0 ? (double)n / rate / secs : 0.0);
-            sb_str(&b, PKTITO_VERSION);
-            sb_printf(&b, ", \"backend\": ");
             sb_str(&b, pk_backend());
             sb_printf(&b, ", \"compiler\": ");
             sb_str(&b, pk_compiler());

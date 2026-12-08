@@ -1331,9 +1331,8 @@ With `--json`, the document names the `diarizer` and lists the
 (below, "JSON"): a turn is a run of sentences with one speaker.
 `pktito-c speakers` prints the diarizer's answer alone, with no
 transcript: each speaker's stretches of speech, a line each, the start and
-end in seconds and the speaker; with `--json`, a `pktito/1` document
-without the transcript's parts, the stretches under `speech` (below,
-"JSON"). `pktito-c probs` with the diarizer's `-m`
+end in seconds and the speaker; with `--json`, a `pktito-speakers/2`
+document, the stretches under `speech` (below, "JSON"). `pktito-c probs` with the diarizer's `-m`
 prints the probabilities themselves, a line each 10 ms.
 
 The diarizer is NVIDIA's Nemotron 3 Diarization (99.2M parameters, up to
@@ -1400,18 +1399,22 @@ that fetches it.
 
 ## JSON
 
-`--json` writes a file's transcript as one document, `pktito/1`, which
-pktito-cli's `-f json` and the desktop and Android apps' JSON write too.
-Here is tests/data/conv2.wav's, with v2 and the diarizer, cut short:
+`--json` writes a file's transcript as one document, `pktito/2`
+(docs/API-1.0.md has why it is shaped so; pktito-cli's `-f json` and the
+desktop and Android apps write `pktito/1`, the document before it, until
+they move). Here is tests/data/conv2.wav's, with v2 and the diarizer, cut
+short:
 
 ```json
 {
-  "format": "pktito/1",
+  "format": "pktito/2",
+  "engine": {"version": "0.9.9"},
+  "models": {"recognizer": {"name": "parakeet-tdt-0.6b-v2", "id": "c5c98afb…", "family": "parakeet-tdt"}, "diarizer": {"name": "Nemotron-3-Diarization", "id": "7c8bf…", "family": "sortformer"}},
   "file": "conv2.wav",
   "duration": 60,
-  "model": "parakeet-tdt-0.6b-v2",
+  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30.72, "retry": true, "context_cut": true, "fast": false},
   "language": "en",
-  "diarizer": "Nemotron-3-Diarization",
+  "times": {"step": 0.08, "from": "recognizer"},
   "speakers": [
     {"id": 1, "name": "Speaker 1"},
     {"id": 2, "name": "Speaker 2"}
@@ -1437,10 +1440,21 @@ Here is tests/data/conv2.wav's, with v2 and the diarizer, cut short:
 }
 ```
 
+A document says what made it: `engine` is pktito's version, and `models`
+each model that ran, by its name and by `id`, the SHA-256 of its file,
+which tells two files of one name apart, with its `family`. `asked` is
+every option that shaped the transcript as it was in force, null where the
+model was left to itself: the language and style a model was told
+(`--language`, `--clean`), the words to expect (no model here takes any
+yet), the longest chunk in seconds, whether a doubted stretch was heard
+again and whether a cut kept its context, and the fast mode. `times` says
+what every time of a word is a multiple of, in seconds, and whose the times
+are: the recognizer's own.
+
 Times are seconds, to the millisecond. `segments` are the sentences
 (above, "Sentences"), each with its words; with `--speakers` each is one
 speaker's, and `speaker` is an id in `speakers`, numbered from 1 in the
-order they first say a word. Where a diarizer ran, `diarizer` names it and
+order they first say a word. Where a diarizer ran, `models` names it and
 `speakers` is there, `[]` when no one said a word. The words of held voices
 that took no number (above, "Who said what") have `"speaker": 0`, and
 `speakers` then ends with `{"id": 0, "name": "Other", "other": true}`: a
@@ -1452,8 +1466,8 @@ ends at its last token's end, but never past the end of the chunk it was
 heard in, nor past the next word's start: a token's length is the model's
 guess, and a chunk's last word often ran past the chunk with it. The tokens
 under `chunks` keep their own times. `captions` are `--srt`'s cues, line
-for line, each with its speaker. `language` is v2's "en", or what
-`pk_language_guess` says of all of v3's words (above, "Captions"), null when they
+for line, each with its speaker. `language` is the one asked for, v2's
+"en", or what `pk_language_guess` says of all of v3's words (above, "Captions"), null when they
 say too little; v3's sentences are split as its words come, by the
 language the first of them name, which in a recording that changes
 language early is not always the one the document names.
@@ -1463,18 +1477,17 @@ words as the index of its first in the file and how many, `retried` where
 some of it was heard again, and its tokens, each the model's id, its piece
 and its frames as times.
 
-pktito-cli's `-f json` of the same recording is the same bytes without the
-tokens: so it is for test.wav with v2 and v3, conv2.wav with speakers, an
-Italian FLEURS recording with v3, and two podcast episodes of 10 and 43
-minutes, one voice and four. `--fast` adds `"fast": true` after the model.
-With `-v`, `run` adds what the `-v` line on stderr says: the seconds the
-transcription took with its VAD (and the diarizer's), the speed, pktito's
-version, the backend, the compiler and the threads. Without it the
-document is the same on every machine and every run, so that check-c
-compares test.wav's byte for byte. Several files give
+The sentences, cues and chunks are what `pktito/1` had, byte for byte:
+pktito-cli's `-f json` of the same recording has the same `segments` and
+`captions`. With `-v`, `run` adds what the `-v` line on stderr says: the
+seconds the transcription took with its VAD (and the diarizer's), the
+speed, the backend, the compiler and the threads. Without it the document
+is the same on every machine and every run of one release, so that check-c
+compares test.wav's byte for byte, but for the `engine` line. Several files give
 `{"files": [...]}`, a document each, and with `-v` the whole run's `run`
-after the list. `--stream --json` is not this document but a line a pause,
-as it comes: `{"start", "end", "text"}`.
+after the list. `--stream --json` is not this document but lines: first
+`{"format": "pktito-stream/2", "engine", "models", "asked"}`, then one a
+pause, as it comes: `{"start", "end", "text"}`.
 
 A file's name is written as UTF-8, with U+FFFD for the bytes of one that
 is not. A recording with no samples is refused, with a line on stderr and
