@@ -118,7 +118,8 @@ void       pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out);
  * test.wav, pktito-c bench, 8 frames an item against 2, 2026-12-08: a Pi 5
  * at 4 threads 3.760 to 3.774 s and 3.712 to 3.735; a 9950X at 16 threads
  * 0.369 to 0.374 and 0.362 to 0.369 (its encoder 0.127 to 0.129 and 0.121
- * to 0.123); a 12900HK at 6 threads level, 0.855 to 0.858 both. On one
+ * to 0.123); a 12900HK at 6 threads and an M4 Pro at 8 level (0.855 to
+ * 0.858 and 0.349 to 0.350, both). On one
  * thread 2 is the slower by 0.6% (9950X 1.071 and 1.078 s, 12900HK 2.466
  * and 2.480). backend/neon-dp/CLIMB.md, 2026-12-08; the 8 before it,
  * backend/avx2/CLIMB.md, 2026-12-07. And the queries an item of an

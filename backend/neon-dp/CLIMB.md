@@ -5504,3 +5504,18 @@ documents the same bytes. The trial two entries up had the Pi 5's gain
 right and its spread wrong.
 
 Not measured: the M4 Pro; the 2B model; 1 frame an item.
+
+## 2026-12-08 - the subsampling's items: the M4 Pro and the 2B model (a measurement)
+
+What the entry above left unmeasured, `pktito-c bench`, test.wav, the
+binaries turn about:
+
+| | 8 frames an item | 2 |
+| --- | --- | --- |
+| M4 Pro (neon-sme), nano, 8 threads | 0.350, 0.349, 0.350, 0.350 s | 0.350, 0.350, 0.349, 0.349 |
+| its encoder                        | 0.205, 0.205, 0.204, 0.205   | 0.205, 0.204, 0.204, 0.204 |
+| 9950X, the 2B model, 16 threads    | 1.012, 1.033, 1.015          | 1.013, 1.013, 1.039 |
+
+Level on both, so the constant costs neither. The M4 Pro writes
+tests/data/test.cohere-nano.json's bytes with it and passes make
+check-c.
