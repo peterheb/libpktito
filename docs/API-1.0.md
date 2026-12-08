@@ -303,8 +303,12 @@ EDITION` writes a row. A rate is a fraction (0.0192), not the 0.0 of the
   "Release Date"), Nemotron-3-Diarization 2026-09-23 (its card's), and
   ReDimNet2 2026-03-04 (the day its v1.0.0 release was published on
   GitHub). Parakeet Ultra's card states none and it has none here.
-- Not built: wercheck.py calling `--measured` itself;
-  pktito-app's editions.rs, which mirrors core/editions.c; and an entry
+- tests/wercheck.py writes a row itself: `--retry --measured LANGUAGE SET`
+  calls `catalog.py --measured` with the WER it found, SET and the count
+  of recordings, the day, and the CPU's edition. A row on another set than
+  the language's other rows is refused by the catalog's check (tried
+  2026-12-08: v2's 200-recording sample against v3's test-clean row).
+- Not built: pktito-app's editions.rs, which mirrors core/editions.c; and an entry
   for any Cohere or Qwen file, none being published.
 
 ## What is built (branch `cohere`, 2026-12-07)
