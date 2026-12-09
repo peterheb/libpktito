@@ -1605,3 +1605,19 @@ Run-to-run determinism on `ch01` (`--json`, 3 consecutive runs):
 
 - nano `r5s1`: 3/3 byte-for-byte identical (SHA-256 `1d50667f726f0779...`).
 - 2B `r5s1`: 3/3 byte-for-byte identical (SHA-256 `7370150934de2dca...`; full == slim parity verified on both).
+
+## Clean-commit release graphs (`pktito-qnn-cohere 1`, commit `9912d79`)
+
+Compiled on the 9950X (gcc 15.2.0, `make clean && make QNN=1 QNN_COMMIT=9912d79`,
+QAIRT 2.51.0.260929 x86_64 prepare library), nano two at a time and 2B one at a
+time:
+
+| model | chip (`PKTITO_QNN_TARGET`) | bytes         | SHA-256                                                          | compile, wall | peak RSS  |
+| ----- | -------------------------- | ------------- | ---------------------------------------------------------------- | ------------- | --------- |
+| nano  | SM8650, `57,75,8,1,0`      | 379,007,680   | 90928d35d938941e46d35f15f5a1cd256c3dffbd05fa7bcbcea5639694a86194 | 52.40 s       | 2.53 GiB  |
+| nano  | SM8750, `69,79,8,1,0`      | 378,815,168   | 2027d45dfcabddc541f07211cf2356ad29a565d7d532792a7db70401c5807eed | 53.54 s       | 2.53 GiB  |
+| nano  | SM8850, `87,81,8,1,0`      | 379,282,112   | 9c3b60cc136b6697004c60ae1d1916b9a6fc61cdfc8c1fdad1b2e759869014b6 | 56.36 s       | 2.52 GiB  |
+| nano  | X1E80100, `60,73,8,1,1`    | 379,003,584   | e28f2df8403b724fc4dbf0832e679b5218b18904bb77a8b2a67350068a59d572 | 51.82 s       | 2.52 GiB  |
+| nano  | SC8480XP, `88,81,8,1,1`    | 379,282,112   | d0b3dd83d52ba8249f0d9fa965a822f2d6f6fbb765a0d11b122900e488371348 | 49.53 s       | 2.57 GiB  |
+| 2B    | SC8480XP, `88,81,8,1,1`    | 2,057,474,752 | c6a442ee5a42a0fb287640728989414301c99f44b3b51a59d12a0845419a1442 | 313.57 s      | 12.26 GiB |
+| 2B    | X1E80100, `60,73,8,1,1`    | 2,055,574,208 | 3390ef611fbdbc1d01dfd1d994f1bbacfc5409a1f4f2161d228317c0776b967b | 128.28 s      | 12.27 GiB |
