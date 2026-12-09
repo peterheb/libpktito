@@ -5,11 +5,16 @@
  */
 #include "cohere.h"
 #include "asr.h"
+#include "env.h"
 #include "kernels.h"
 #include "mel.h"
 #include "os.h"
 #include "passes.h"
 #include "pkf.h"
+#ifdef PK_ANE
+#include "ane.h"
+#include <dispatch/dispatch.h>
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -243,6 +248,9 @@ void pk_cohere_free(pk_cohere *c) {
         free(t->mel), free(t->s1), free(t->s2), free(t->s3), free(t->s4), free(t->aq), free(t->ad), free(t->sc), free(t->gather);
     }
     free(c->tws);
+#ifdef PK_ANE
+    free(c->ane_x);
+#endif
     free(c->y), free(c->feat), free(c->win), free(c->ebuf), free(c->aq), free(c->ad), free(c->dbuf);
     free(c->kc), free(c->vc), free(c->xb), free(c->ck), free(c->cv), free(c->logits), free(c->ids);
     free(c->text);
@@ -254,6 +262,10 @@ void pk_cohere_free(pk_cohere *c) {
 int pk_cohere_threads(const pk_cohere *c) { return c->nth; }
 
 void pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out) { *out = c->times; }
+
+#ifdef PK_ANE
+void pk_cohere_set_ane(pk_cohere *c, struct pk_ane *e) { c->ane = e; }
+#endif
 
 void pk_cohere_defaults(pk_cohere_opts *o) {
     o->language = NULL;
@@ -517,12 +529,279 @@ size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *ou
 /* Samples the VAD takes in one call: 16 s */
 #define CO_VAD_RUN (512 * PK_VAD_SAMPLES)
 
+#ifdef PK_ANE
+/* One chunk's asynchronous Neural Engine encode in co_run_chunks: its own
+ * feature input and encoder/tap outputs so up to depth calls run in flight
+ * while the CPU pool runs cross-attention, autoregressive decode and word
+ * alignment on the chunk before. */
+typedef struct {
+    pk_cohere *c;
+    int slot, cpu, failed;
+    uint32_t T0, Te;
+    float *feat, *x, *hc, *hb;
+    size_t feat_cap, x_cap;
+    pk_seg seg;
+    dispatch_semaphore_t done;
+} co_ane_slot;
+
+static void co_ane_run_fn(void *arg) {
+    co_ane_slot *s = arg;
+    const int has_align = s->c->w->has_align;
+    s->Te = pk_ane_encode_taps(s->c->ane, s->slot, s->feat, s->T0, s->x,
+                               has_align ? s->hc : NULL, has_align ? s->hb : NULL);
+    if (!s->Te)
+        s->failed = 1;
+    dispatch_semaphore_signal(s->done);
+}
+
+static int co_ane_send(pk_cohere *c, const pk_audio *x, pk_seg seg, float *pcm, size_t pcm_cap,
+                       co_ane_slot *s) {
+    const pk_model *m = c->m;
+    const size_t cn = (size_t)(seg.end - seg.start);
+    s->seg = seg;
+    s->cpu = 0;
+    s->failed = 0;
+    s->T0 = 0;
+    s->Te = 0;
+    if (cn > (size_t)CO_MAX_CHUNK_S * m->sample_rate || cn > pcm_cap || pk_audio_read(x, seg.start, pcm, cn)) {
+        s->failed = 1;
+        dispatch_semaphore_signal(s->done);
+        return -1;
+    }
+    const double t0 = pk_os_now();
+    const long T = co_mel(c, pcm, cn);
+    c->times.mel += pk_os_now() - t0;
+    if (T < 0) {
+        s->failed = 1;
+        dispatch_semaphore_signal(s->done);
+        return -1;
+    }
+    s->T0 = (uint32_t)T;
+    if (T == 0) {
+        dispatch_semaphore_signal(s->done);
+        return 0;
+    }
+    const uint32_t T3 = pk_enc_frames((uint32_t)T);
+    const size_t fbytes = (size_t)T * m->n_mels * sizeof(float);
+    const size_t xbytes = (size_t)T3 * m->d_model * sizeof(float);
+    if (co_grow((void **)&s->feat, &s->feat_cap, fbytes)) {
+        s->failed = 1;
+        dispatch_semaphore_signal(s->done);
+        return -1;
+    }
+    memcpy(s->feat, c->feat, fbytes);
+    if ((uint32_t)T > pk_ane_frames(c->ane)) {
+        s->cpu = 1;
+        dispatch_semaphore_signal(s->done);
+        return 0;
+    }
+    if (xbytes > s->x_cap) {
+        free(s->x), free(s->hc), free(s->hb);
+        s->x = co_alloc(xbytes);
+        s->hc = c->w->has_align ? co_alloc(xbytes) : NULL;
+        s->hb = c->w->has_align ? co_alloc(xbytes) : NULL;
+        s->x_cap = s->x && (!c->w->has_align || (s->hc && s->hb)) ? xbytes : 0;
+        if (!s->x_cap) {
+            s->failed = 1;
+            dispatch_semaphore_signal(s->done);
+            return -1;
+        }
+    }
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), s, co_ane_run_fn);
+    return 0;
+}
+
+static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                             const pk_cohere_opts *o, int depth, co_chunk_done_fn fn, void *arg) {
+    uint32_t prompt[CO_PROMPT];
+    if (make_prompt(c->m, o, prompt) < 0)
+        return -2;
+    /* Keep depth calls in flight on ANE plus 1 spare slot so sending the next
+     * chunk (which computes co_mel in c->feat) never overwrites the current
+     * chunk's saved features before co_align reads c->feat. */
+    if (depth > PK_ANE_SLOTS - 2)
+        depth = PK_ANE_SLOTS - 2;
+    const int nslots = depth + 1;
+    size_t longest = 1;
+    for (size_t i = 0; i < n; i++) {
+        const size_t cn = (size_t)(segs[i].end - segs[i].start);
+        if (cn > longest)
+            longest = cn;
+    }
+    float *pcm = malloc(longest * sizeof *pcm);
+    if (!pcm)
+        return -1;
+    co_ane_slot slots[PK_ANE_SLOTS - 1];
+    memset(slots, 0, sizeof slots);
+    for (int k = 0; k < nslots; k++) {
+        slots[k].c = c;
+        slots[k].slot = k;
+        slots[k].done = dispatch_semaphore_create(0);
+    }
+    const pk_model *m = c->m;
+    const pk_coherew *w = c->w;
+    size_t sent = 0, i = 0;
+    int rc = 0;
+    while (sent < n && sent < (size_t)depth && !rc) {
+        if (co_ane_send(c, x, segs[sent], pcm, longest, &slots[sent % (size_t)nslots]))
+            rc = -1;
+        sent++;
+    }
+    for (; i < n && !rc; i++) {
+        co_ane_slot *s = &slots[i % (size_t)nslots];
+        double t0 = pk_os_now();
+        dispatch_semaphore_wait(s->done, DISPATCH_TIME_FOREVER);
+        c->times.encoder += pk_os_now() - t0;
+        if (s->failed) {
+            rc = -1;
+            break;
+        }
+        /* Send chunk `sent` into a distinct free slot BEFORE restoring chunk i's
+         * features into c->feat, since co_ane_send uses c->feat as mel scratch. */
+        if (sent < n) {
+            if (co_ane_send(c, x, segs[sent], pcm, longest, &slots[sent % (size_t)nslots]))
+                rc = -1;
+            sent++;
+        }
+        if (rc)
+            break;
+        const pk_seg seg = s->seg;
+        const uint32_t T0 = s->T0, Te = s->Te;
+        const int use_cpu = s->cpu;
+        c->T = T0;
+        c->A = 0;
+        if (T0 > 0) {
+            const size_t fbytes = (size_t)T0 * m->n_mels * sizeof(float);
+            if (co_grow((void **)&c->feat, &c->feat_cap, fbytes)) {
+                rc = -1;
+                break;
+            }
+            memcpy(c->feat, s->feat, fbytes);
+            if (!use_cpu) {
+                const size_t xbytes = (size_t)Te * m->d_model * sizeof(float);
+                if (co_grow((void **)&c->ane_x, &c->ane_x_cap, xbytes)
+                    || (w->has_align && (co_grow((void **)&c->hc, &c->hc_cap, xbytes)
+                                         || co_grow((void **)&c->hb, &c->hb_cap, xbytes)))) {
+                    rc = -1;
+                    break;
+                }
+                c->x = c->ane_x;
+                memcpy(c->x, s->x, xbytes);
+                if (w->has_align) {
+                    memcpy(c->hc, s->hc, xbytes);
+                    memcpy(c->hb, s->hb, xbytes);
+                }
+                c->A = Te;
+            }
+        }
+        if (T0 > 0 && use_cpu) {
+            t0 = pk_os_now();
+            if (co_encode(c, T0)) {
+                rc = -1;
+                break;
+            }
+            c->times.encoder += pk_os_now() - t0;
+        }
+        long got = 0;
+        if (c->A) {
+            t0 = pk_os_now();
+            if (co_cross(c)) {
+                rc = -1;
+                break;
+            }
+            c->times.cross += pk_os_now() - t0;
+            got = co_generate(c, prompt, CO_PROMPT, w->max_tokens - CO_PROMPT);
+            if (got < 0) {
+                rc = -1;
+                break;
+            }
+        }
+        const pk_ftok *toks;
+        const pk_cohere_word *words;
+        const long nw = pk_cohere_align(c, o, c->ids, (size_t)got, &toks, &words);
+        if (nw < 0) {
+            rc = -1;
+            break;
+        }
+        rc = fn(arg, i, seg, c->ids, got, toks, words, nw);
+    }
+    /* Wait for any remaining in-flight ANE calls before freeing slot buffers. */
+    for (size_t j = i + 1; j < sent; j++)
+        dispatch_semaphore_wait(slots[j % (size_t)nslots].done, DISPATCH_TIME_FOREVER);
+    for (int k = 0; k < nslots; k++) {
+        free(slots[k].feat), free(slots[k].x), free(slots[k].hc), free(slots[k].hb);
+        dispatch_release(slots[k].done);
+    }
+    free(pcm);
+    return rc;
+}
+#endif
+
+int co_run_chunks(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                  const pk_cohere_opts *o, co_chunk_done_fn fn, void *arg) {
+    if (n == 0)
+        return 0;
+#ifdef PK_ANE
+    const int depth = pk_env_int("PKTITO_ANE_INFLIGHT", pk_os_cores() >= 20 ? 2 : 1);
+    if (c->ane && n > 1 && depth >= 1)
+        return co_run_chunks_ane(c, x, segs, n, o, depth, fn, arg);
+#endif
+    size_t longest = 1;
+    for (size_t i = 0; i < n; i++) {
+        const size_t cn = (size_t)(segs[i].end - segs[i].start);
+        if (cn > longest)
+            longest = cn;
+    }
+    float *cx = malloc(longest * sizeof *cx);
+    if (!cx)
+        return -1;
+    int rc = 0;
+    for (size_t i = 0; i < n && !rc; i++) {
+        const size_t cn = (size_t)(segs[i].end - segs[i].start);
+        const uint32_t *ids;
+        if (pk_audio_read(x, segs[i].start, cx, cn)) {
+            rc = -1;
+            break;
+        }
+        const long got = pk_cohere_run(c, cx, cn, o, &ids);
+        if (got < 0) {
+            rc = (int)got;
+            break;
+        }
+        const pk_ftok *toks;
+        const pk_cohere_word *words;
+        const long nw = pk_cohere_align(c, o, ids, (size_t)got, &toks, &words);
+        if (nw < 0) {
+            rc = -1;
+            break;
+        }
+        rc = fn(arg, i, segs[i], ids, got, toks, words, nw);
+    }
+    free(cx);
+    return rc;
+}
+
+typedef struct {
+    pk_cohere *c;
+    size_t nc;
+    pk_cohere_fn fn;
+    void *arg;
+} co_trans_ctx;
+
+static int co_trans_cb(void *arg, size_t i, pk_seg seg, const uint32_t *ids, long n_ids,
+                       const pk_ftok *toks, const pk_cohere_word *words, long n_words) {
+    co_trans_ctx *t = arg;
+    const size_t need = pk_cohere_text(t->c->m, ids, (size_t)n_ids, NULL, 0) + 1;
+    if (co_grow((void **)&t->c->text, &t->c->text_cap, need))
+        return -1;
+    pk_cohere_text(t->c->m, ids, (size_t)n_ids, t->c->text, need);
+    pk_cohere_chunk out = { i, t->nc, seg, ids, (size_t)n_ids, t->c->text, toks, words, (size_t)n_words };
+    return t->fn(t->arg, &out);
+}
+
 /* A recording as Parakeet's is cut (pk_asr_transcribe): Silero's speech,
  * pk_chunks' chunks of at most max_chunk_s, each read into one buffer and
- * run alone. The checkpoint's own processor cuts at the quietest tenth of a
- * second in the last 5 s of each 35 s instead; the two are not yet compared
- * (docs/COHERE.md). What is held of the recording is the longest chunk, and the VAD's
- * probability a frame. */
+ * run alone (or pipelined when using ANE). */
 int pk_cohere_transcribe(pk_cohere *c, const pk_audio *x, const pk_cohere_opts *o, pk_cohere_fn fn,
                          void *arg) {
     const pk_model *m = c->m;
@@ -535,7 +814,6 @@ int pk_cohere_transcribe(pk_cohere *c, const pk_audio *x, const pk_cohere_opts *
     float *probs = malloc((frames + 1) * sizeof *probs);
     float *buf = malloc(CO_VAD_RUN * sizeof *buf);
     pk_seg *sp = malloc((2 * frames + 1) * sizeof *sp), *ch = NULL;
-    float *cx = NULL;
     pk_vad *v = pk_vad_new(m);
     int rc = -1;
     if (!probs || !buf || !sp || !v)
@@ -557,41 +835,8 @@ int pk_cohere_transcribe(pk_cohere *c, const pk_audio *x, const pk_cohere_opts *
     const long nc = pk_chunks(x, sp, ns, max_len, ch);
     if (nc < 0)
         goto done;
-    size_t longest = 1;
-    for (long i = 0; i < nc; i++)
-        if ((size_t)(ch[i].end - ch[i].start) > longest)
-            longest = (size_t)(ch[i].end - ch[i].start);
-    if (!(cx = malloc(longest * sizeof *cx)))
-        goto done;
-    rc = 0;
-    for (long i = 0; i < nc && !rc; i++) {
-        const size_t cn = (size_t)(ch[i].end - ch[i].start);
-        const uint32_t *ids;
-        if (pk_audio_read(x, ch[i].start, cx, cn)) {
-            rc = -1;
-            break;
-        }
-        const long got = pk_cohere_run(c, cx, cn, o, &ids);
-        if (got < 0) {
-            rc = (int)got;
-            break;
-        }
-        const size_t need = pk_cohere_text(m, ids, (size_t)got, NULL, 0) + 1;
-        if (co_grow((void **)&c->text, &c->text_cap, need)) {
-            rc = -1;
-            break;
-        }
-        pk_cohere_text(m, ids, (size_t)got, c->text, need);
-        const pk_ftok *toks;
-        const pk_cohere_word *words;
-        const long nw = pk_cohere_align(c, o, ids, (size_t)got, &toks, &words);
-        if (nw < 0) {
-            rc = -1;
-            break;
-        }
-        pk_cohere_chunk out = { (size_t)i, (size_t)nc, ch[i], ids, (size_t)got, c->text, toks, words, (size_t)nw };
-        rc = fn(arg, &out);
-    }
+    co_trans_ctx ctx = { c, (size_t)nc, fn, arg };
+    rc = co_run_chunks(c, x, ch, (size_t)nc, o, co_trans_cb, &ctx);
 done:
     if (v)
         pk_vad_free(v);
@@ -599,6 +844,5 @@ done:
     free(buf);
     free(sp);
     free(ch);
-    free(cx);
     return rc;
 }

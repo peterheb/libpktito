@@ -37,6 +37,9 @@
 #include "os.h"
 #include "passes.h"
 #include "vmath.h"
+#ifdef PK_ANE
+#include "ane.h"
+#endif
 
 #include <math.h>
 #include <stdlib.h>
@@ -354,9 +357,27 @@ int co_encode(pk_cohere *c, uint32_t T0) {
     c->A = 0;
     if (!T0)
         return 0;
-    if (room(c, T3)
-        || (w->has_align && (co_grow((void **)&c->hc, &c->hc_cap, (size_t)T3 * D * sizeof(float))
-                             || co_grow((void **)&c->hb, &c->hb_cap, (size_t)T3 * D * sizeof(float)))))
+    if (w->has_align && (co_grow((void **)&c->hc, &c->hc_cap, (size_t)T3 * D * sizeof(float))
+                         || co_grow((void **)&c->hb, &c->hb_cap, (size_t)T3 * D * sizeof(float))))
+        return -1;
+#ifdef PK_ANE
+    if (c->ane && T0 <= pk_ane_frames(c->ane)) {
+        if (co_grow((void **)&c->ane_x, &c->ane_x_cap, (size_t)T3 * D * sizeof(float)))
+            return -1;
+        c->x = c->ane_x;
+        const uint32_t Te = pk_ane_encode_taps(c->ane, PK_ANE_SLOTS - 1, c->feat, T0, c->x,
+                                               w->has_align ? c->hc : NULL, w->has_align ? c->hb : NULL);
+        if (Te) {
+            c->A = Te;
+            return 0;
+        }
+        if (m->encoder_coreml)
+            return -1;
+    }
+#endif
+    if (m->encoder_coreml)
+        return -1;
+    if (room(c, T3))
         return -1;
     sub_job sj = { c, T0, T1, T2, T3 };
     pk_pool_run(c->pool, sub_item, &sj, (int)((T3 + CO_SUB_BLOCK - 1) / CO_SUB_BLOCK));

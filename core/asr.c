@@ -250,17 +250,14 @@ int pk_asr_gpu_open(pk_asr *a, pk_gpu_info *out) {
 }
 
 int pk_asr_use_ane(pk_asr *a, const char *path, char *err, size_t errlen) {
-    if (a->co && path) {
-        if (err && errlen)
-            snprintf(err, errlen, "%s runs on the CPU alone", pk_model_name(a->m));
-        return -1;
-    }
 #ifdef PK_ANE
     pk_ane *e = NULL;
     if (path && !(e = pk_ane_open(path, a->m, err, errlen)))
         return -1;
     pk_ane_free(a->ane);
     a->ane = e;
+    if (a->co)
+        pk_cohere_set_ane(a->co, e);
     return 0;
 #else
     (void)a;
@@ -322,11 +319,6 @@ static int refuse(char *err, size_t errlen, const char *why) {
 }
 
 int pk_asr_use_encoder(pk_asr *a, const char *path, char *err, size_t errlen) {
-    if (a->co && path) {
-        if (err && errlen)
-            snprintf(err, errlen, "%s runs on the CPU alone", pk_model_name(a->m));
-        return -1;
-    }
     char p[4096];
     size_t n = path ? strlen(path) : 0;
     while (n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\'))    /* a folder given with its slash */
@@ -338,6 +330,8 @@ int pk_asr_use_encoder(pk_asr *a, const char *path, char *err, size_t errlen) {
     if (ends_with(p, n, ".mlmodelc"))
         return pk_asr_use_ane(a, p, err, errlen);
     if (ends_with(p, n, ".qnn")) {
+        if (a->co)
+            return refuse(err, errlen, "this Cohere model has no QNN encoder yet");
         /* a graph that isn't there would have pk_asr_use_qnn compile one
          * from the whole model and write it there, 714 MB in a minute or
          * two: what --npu asks for with no graph beside the model, and not what naming a file does */
@@ -1078,6 +1072,18 @@ static int gpu_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, s
     return rc;
 }
 
+typedef struct {
+    pk_each_fn each;
+    void *arg;
+} co_each_ctx;
+
+static int co_each_cb(void *arg, size_t i, pk_seg seg, const uint32_t *ids, long n_ids,
+                      const pk_ftok *toks, const pk_cohere_word *words, long n_words) {
+    (void)seg, (void)ids, (void)words, (void)n_words;
+    co_each_ctx *e = arg;
+    return e->each(e->arg, i, toks, n_ids, NULL);
+}
+
 int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
                        pk_each_fn each, void *arg) {
     size_t most = 0, longest = 0;   /* feature frames, and samples */
@@ -1086,20 +1092,13 @@ int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
         most = T0 > most ? T0 : most;
         longest = len > longest ? len : longest;
     }
-    if (a->co) {                            /* a chunk after another, each on every thread */
-        if (reserve_pcm(a, longest))
-            return -1;
-        for (size_t i = 0; i < n; i++) {
-            const pk_ftok *t;
-            const size_t len = (size_t)(c[i].end - c[i].start);
-            const long nt = pk_audio_read(x, c[i].start, a->pcm, len) ? -1 : co_run(a, a->pcm, len, &t);
-            if (nt < 0)
-                return -1;
-            const int rc = each(arg, i, t, nt, NULL);
-            if (rc)
-                return rc;
-        }
-        return 0;
+    if (a->co) {
+        pk_cohere_opts o;
+        pk_cohere_defaults(&o);
+        o.language = a->ask.language;
+        o.clean = a->ask.style == PK_STYLE_CLEAN;
+        co_each_ctx ctx = { each, arg };
+        return co_run_chunks(a->co, x, c, n, &o, co_each_cb, &ctx);
     }
     if (most > UINT32_MAX / 4 || reserve(a, most) || reserve_pcm(a, longest))
         return -1;

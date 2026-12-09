@@ -30,6 +30,9 @@
 #include "pktito.h"
 #include "asr.h"
 #include "cohere.h"
+#ifdef PK_ANE
+#include "ane.h"
+#endif
 #include "editions.h"
 #include "kernels.h"
 #include "os.h"
@@ -3110,8 +3113,8 @@ static int cohere_chunk(void *arg, const pk_cohere_chunk *c) {
  * transcriber's, as any recognizer's. */
 static int cohere(const opts *o, pk_model *m) {
     const int bench = 1;
-    if (o->dev > DEV_CPU || o->npu)
-        bad("%s runs on the CPU alone: with --cpu or no device named", pk_model_name(m));
+    if (o->dev == DEV_GPU)
+        bad("%s has no Vulkan GPU encoder yet", pk_model_name(m));
     if (o->language && !pk_cohere_language(m, o->language))
         bad("--language %s: this model takes one of %s, or none for it to tell", o->language,
             pk_model_meta(m, "languages"));
@@ -3124,6 +3127,36 @@ static int cohere(const opts *o, pk_model *m) {
     pk_cohere *c = pk_cohere_new(m, o->threads);
     if (!c)
         die("out of memory");
+    const char *enc_name = NULL;
+#ifdef PK_ANE
+    pk_ane *ane = NULL;
+#endif
+    if (o->dev != DEV_CPU) {
+        char here[4608], err[512];
+        const ed_edition *e = NULL;
+        const char *npu = o->npu;
+        const int whole = pk_model_has_encoder(m);
+        if (!npu && edition_encoder(m, here, sizeof here, &e))
+            npu = here;
+        else if (!npu && (o->dev == DEV_NPU || !whole))
+            die("%s: --npu needs an encoder (--encoder FILE or beside the model)", model_path);
+        if (npu) {
+#ifdef PK_ANE
+            hush_begin();
+            ane = pk_ane_open(npu, m, err, sizeof err);
+            hush_end();
+            if (!ane)
+                die("%s: %s", npu, err);
+            pk_cohere_set_ane(c, ane);
+            enc_name = npu;
+#else
+            (void)err;
+            die("%s: this pktito was built without ANE=1", npu);
+#endif
+        }
+    } else if (!pk_model_has_encoder(m)) {
+        die("--cpu: %s is a slim model file, whose only encoder is an NPU's", model_path);
+    }
     int rc = 0;
     if (bench) {
         size_t n;
@@ -3150,6 +3183,8 @@ static int cohere(const opts *o, pk_model *m) {
         const double audio = (double)n / pk_model_rate(m);
         printf("model     %s\n", pk_model_name(m));
         printf("backend   %s, %d threads\n", pk_backend(), pk_cohere_threads(c));
+        if (enc_name)
+            printf("encoder   Apple's Neural Engine (%s)\n", enc_name);
         printf("audio     %.2f s, %zu chunks of %.2f s in all, %zu tokens\n", audio, out.chunks, out.audio,
                out.tokens);
         printf("time      %.3f s, best of 3: %.1fx real time\n", best, audio / best);
@@ -3159,6 +3194,9 @@ static int cohere(const opts *o, pk_model *m) {
         free(all);
     }
     pk_cohere_free(c);
+#ifdef PK_ANE
+    pk_ane_free(ane);
+#endif
     return rc;
 }
 
@@ -3247,8 +3285,8 @@ int main(int argc, char **argv) {
                 bad("%s has no times for its words: --srt and --vtt need them", pk_model_name(m));
             if (o.stream && !caps.streams)
                 bad("%s does not hear a recording as it arrives: --stream is not for it", pk_model_name(m));
-            if (pk_model_cohere(m) && (o.dev > DEV_CPU || o.npu))
-                bad("%s runs on the CPU alone: with --cpu or no device named", pk_model_name(m));
+            if (pk_model_cohere(m) && o.dev == DEV_GPU)
+                bad("%s has no Vulkan GPU encoder yet", pk_model_name(m));
             if (caps.max_chunk_s > 0 && o.max_chunk > caps.max_chunk_s)
                 bad("--max-chunk %g: %s hears %g s at most", o.max_chunk, pk_model_name(m), caps.max_chunk_s);
             rc = !strcmp(o.cmd, "bench") ? bench(&o, m)

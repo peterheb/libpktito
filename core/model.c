@@ -1407,19 +1407,37 @@ static int bind_cohere(pk_file *f, pk_model *m) {
         || tokp(f, m, "tok_clean", &w->tok_clean) || tokp(f, m, "tok_unklang", &w->tok_unklang))
         return -1;
 
+#if defined(PK_ANE) || defined(PK_QNN)
+    pk_param q;
+    if (param(f, "encoder_coreml", &q)) {
+        if (q.kind != PK_PARAM_U32 || q.v.u != 1)
+            return fail(f->err, f->errlen, "param encoder_coreml is not 1");
+        m->encoder_coreml = 1;
+    }
+#else
+    pk_param q;
+    if (param(f, "encoder_coreml", &q))
+        return fail(f->err, f->errlen,
+                    "a slim model file, whose encoder is an NPU's: it loads in a build with ANE=1 or QNN=1");
+#endif
+
     if (bind_mel(f, m) || bind_vad(f, &m->vad)
-        || f32t(f, "sub.conv0.w", C, 9, &w->conv0_w) || f32t(f, "sub.conv0.b", C, 1, &w->conv0_b)
-        || f32t(f, "sub.dw1.w", C, 9, &w->dw1_w) || f32t(f, "sub.dw1.b", C, 1, &w->dw1_b)
-        || matt(f, "sub.pw1.w", C, C, &w->sub_pw1) || f32t(f, "sub.pw1.b", C, 1, &w->pw1_b)
-        || f32t(f, "sub.dw2.w", C, 9, &w->dw2_w) || f32t(f, "sub.dw2.b", C, 1, &w->dw2_b)
-        || matt(f, "sub.pw2.w", C, C, &w->sub_pw2) || f32t(f, "sub.pw2.b", C, 1, &w->pw2_b)
-        || matt(f, "sub.out.w", D, C * (m->n_mels / 8), &w->sub_out) || f32t(f, "sub.out.b", D, 1, &w->out_b)
+        || (!m->encoder_coreml
+            && (f32t(f, "sub.conv0.w", C, 9, &w->conv0_w) || f32t(f, "sub.conv0.b", C, 1, &w->conv0_b)
+                || f32t(f, "sub.dw1.w", C, 9, &w->dw1_w) || f32t(f, "sub.dw1.b", C, 1, &w->dw1_b)
+                || matt(f, "sub.pw1.w", C, C, &w->sub_pw1) || f32t(f, "sub.pw1.b", C, 1, &w->pw1_b)
+                || f32t(f, "sub.dw2.w", C, 9, &w->dw2_w) || f32t(f, "sub.dw2.b", C, 1, &w->dw2_b)
+                || matt(f, "sub.pw2.w", C, C, &w->sub_pw2) || f32t(f, "sub.pw2.b", C, 1, &w->pw2_b)
+                || matt(f, "sub.out.w", D, C * (m->n_mels / 8), &w->sub_out)
+                || f32t(f, "sub.out.b", D, 1, &w->out_b)))
         || f32t(f, "enc.rope", dk / 2, 1, &w->rope) || check_rope(f, w->rope, dk / 2, w->rope_theta))
         return -1;
-    if (!(w->el = calloc(m->n_layers, sizeof *w->el)) || !(w->dl = calloc(w->dec_layers, sizeof *w->dl)))
+    w->el = m->encoder_coreml ? NULL : calloc(m->n_layers, sizeof *w->el);
+    w->dl = calloc(w->dec_layers, sizeof *w->dl);
+    if ((!w->el && !m->encoder_coreml) || !w->dl)
         return fail(f->err, f->errlen, "out of memory");
     char n[PK_NAME], pre[PK_NAME];
-    for (uint32_t i = 0; i < m->n_layers; i++) {
+    for (uint32_t i = 0; i < m->n_layers && !m->encoder_coreml; i++) {
         pk_co_enc *L = &w->el[i];
 #define NM(s) (snprintf(n, sizeof n, "l%u." s, (unsigned)i), n)
         if ((snprintf(pre, sizeof pre, "l%u.ff1", (unsigned)i), bind_co_ff(f, pre, D, F, &L->ff1))

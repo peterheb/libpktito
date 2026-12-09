@@ -107,6 +107,10 @@ int        pk_model_cohere_times(const pk_model *m);
 long       pk_cohere_align(pk_cohere *c, const pk_cohere_opts *o, const uint32_t *ids, size_t n,
                            const pk_ftok **toks, const pk_cohere_word **words);
 void       pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out);
+#ifdef PK_ANE
+struct pk_ane;
+void       pk_cohere_set_ane(pk_cohere *c, struct pk_ane *e);
+#endif
 
 
 /* Activations are int8 in blocks of this many inputs, as Parakeet's
@@ -155,6 +159,11 @@ struct pk_cohere {
     const pk_coherew *w;
     pk_pool *pool;
     int nth;
+#ifdef PK_ANE
+    struct pk_ane *ane;            /* borrowed from pk_asr or caller; not freed here */
+    float *ane_x;                  /* [Te][D] when encoder runs on ANE (avoids CPU ebuf) */
+    size_t ane_x_cap;
+#endif
     int tok_wide;                  /* the threads a token runs on; 0 until co_generate's race says */
     double tok_took[2][CO_TOK_RACE];   /* the race's tokens: on every thread, on two */
     uint32_t tok_n[2];
@@ -312,5 +321,12 @@ int co_words(pk_cohere *c, const char *language, const uint32_t *ids, size_t n);
  * the language given or NULL: c->words, and c->toks, every token a 10 ms
  * frame of the chunk's T. 0, or -1 out of memory. */
 int co_align(pk_cohere *c, const char *language, const uint32_t *ids, size_t n, uint32_t T);
+
+/* Run n chunks of audio x through features, encoder (pipelined on ANE when
+ * c->ane is set and n > 1), decoder and alignment, calling fn in order. */
+typedef int (*co_chunk_done_fn)(void *arg, size_t i, pk_seg seg, const uint32_t *ids, long n_ids,
+                                const pk_ftok *toks, const pk_cohere_word *words, long n_words);
+int co_run_chunks(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                  const pk_cohere_opts *o, co_chunk_done_fn fn, void *arg);
 
 #endif /* PK_COHERE_H */

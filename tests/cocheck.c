@@ -29,6 +29,9 @@
 #include "cohere.h"
 #include "pktito.h"
 #include "wav.h"
+#ifdef PK_ANE
+#include "ane.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,8 +50,34 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cocheck: %s: %s\n", argv[1], m ? "not a Cohere model" : err);
         return 1;
     }
-    const int labels = argc > 2 && !strcmp(argv[2], "--labels"), words = argc > 2 && !strcmp(argv[2], "--words");
-    pk_cohere *c = pk_cohere_new(m, argc > 2 && !labels && !words ? atoi(argv[2]) : 0);
+    int labels = 0, words = 0, threads = 0;
+    const char *encoder = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--labels"))
+            labels = 1;
+        else if (!strcmp(argv[i], "--words"))
+            words = 1;
+        else if (!strcmp(argv[i], "--encoder") && i + 1 < argc)
+            encoder = argv[++i];
+        else
+            threads = atoi(argv[i]);
+    }
+    pk_cohere *c = pk_cohere_new(m, threads);
+#ifdef PK_ANE
+    pk_ane *ane = NULL;
+    if (encoder) {
+        if (!(ane = pk_ane_open(encoder, m, err, sizeof err))) {
+            fprintf(stderr, "cocheck: %s: %s\n", encoder, err);
+            return 1;
+        }
+        pk_cohere_set_ane(c, ane);
+    }
+#else
+    if (encoder) {
+        fprintf(stderr, "cocheck: %s: built without ANE=1\n", encoder);
+        return 1;
+    }
+#endif
     static char line[1 << 16];
     static float x[35 * 16000 + 1];
     static uint32_t ref[4096];
@@ -139,6 +168,9 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     pk_cohere_free(c);
+#ifdef PK_ANE
+    pk_ane_free(ane);
+#endif
     pk_model_free(m);
     return 0;
 }

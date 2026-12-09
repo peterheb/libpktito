@@ -262,7 +262,7 @@ class File:
 
     def raw(self, name):
         typ, ndim, (d0, d1), off, nbytes = self.descs[name]
-        dt = np.float32 if typ == F32 else np.int8
+        dt = {F32: np.float32, Q8: np.int8, I32: np.int32}[typ]
         a = np.frombuffer(self.buf, dt, d0 * d1, off).reshape(d0, d1)
         return a if ndim == 2 else a.reshape(d0)
 
