@@ -192,6 +192,26 @@ subtitles, on 16 threads and on one (tests/data/test.cohere-nano.vtt,
 which `make check-c` holds a build to): the boundary head's exponentials
 and logarithms are core/vmath.h's.
 
+The checkpoints ship samples of their own (tests/samples.json: two FLEURS
+test recordings a language, 28, each in both styles, with transformers'
+float32 transcript and words' times), and tests/samplecheck.py runs
+pktito-c on them. 2026-12-09, the 9950X, the int8 files, 56 transcripts:
+
+|      | transcripts the same | their words | this file has the word | the same times | within 10 ms |
+| ---- | -------------------- | ----------- | ---------------------- | -------------- | ------------ |
+| nano | 51                   | 1906        | 1876                   | 1826           | 1862         |
+| 2B   | 51                   | 1883        | 1871                   | 1812           | 1860         |
+
+Nano's five: a Greek article (το, τον) and a Polish word (zniesionych,
+wzniesionych) in both styles, and a Chinese full stop that is a comma
+here. 2B's: an English citation's last words and the Polish "przed naszą
+erą", theirs abbreviated, in both styles, and a Japanese ビー written B in
+clean. Of the words this file does not have, 26 of nano's 30 are a
+Chinese recording's Latin name, one word a run here and the tokenizer's
+pieces there. The times further off than 10 ms are 14 of nano's and 11 of
+2B's, 12 and 9 of them Chinese and Japanese, off by a CTC frame of 80 ms
+or two.
+
 Not measured: the times against a hand-made alignment (how good the
 reference's own times are).
 
