@@ -1273,6 +1273,158 @@ void q8_tile(float *out, size_t os, const int8_t *w, uint32_t n, uint32_t h,
 #endif
 #endif
 
+#ifdef PK_NEON_DOTPROD
+/* One column, all 16 rows at once with two SDOT accumulators per 4 rows
+ * (8 chains total) and sequential 64-byte weight loads: eliminates the
+ * half-panel double scan and hides SDOT latency on T=1 (and odd trailing
+ * columns). */
+static void q8_dp_one(float *out, const int8_t *w, const float *ws, const float *bias,
+                      uint32_t rows, const pk_act *a, int add) {
+    const uint32_t n = a->n, qb = a->qb, nb = n / qb;
+    const int8_t *x = a->q;
+    for (uint32_t r = 0; r < rows; r += 16) {
+        const int8_t *wp = w + (size_t)r * n;
+        float32x4_t f0 = vdupq_n_f32(0.0f), f1 = f0, f2 = f0, f3 = f0;
+        for (uint32_t b = 0; b < nb; b++) {
+            int32x4_t s0a = vdupq_n_s32(0), s1a = s0a, s2a = s0a, s3a = s0a;
+            int32x4_t s0b = s0a, s1b = s0a, s2b = s0a, s3b = s0a;
+            for (uint32_t k = b * qb; k < (b + 1) * qb; k += 16) {
+                const int8_t *g = wp + (size_t)(k / 4) * 64;
+                const int8x16_t xv = vld1q_s8(x + k);
+                s0a = vdotq_laneq_s32(s0a, vld1q_s8(g), xv, 0);
+                s1a = vdotq_laneq_s32(s1a, vld1q_s8(g + 16), xv, 0);
+                s2a = vdotq_laneq_s32(s2a, vld1q_s8(g + 32), xv, 0);
+                s3a = vdotq_laneq_s32(s3a, vld1q_s8(g + 48), xv, 0);
+                s0b = vdotq_laneq_s32(s0b, vld1q_s8(g + 64), xv, 1);
+                s1b = vdotq_laneq_s32(s1b, vld1q_s8(g + 80), xv, 1);
+                s2b = vdotq_laneq_s32(s2b, vld1q_s8(g + 96), xv, 1);
+                s3b = vdotq_laneq_s32(s3b, vld1q_s8(g + 112), xv, 1);
+                s0a = vdotq_laneq_s32(s0a, vld1q_s8(g + 128), xv, 2);
+                s1a = vdotq_laneq_s32(s1a, vld1q_s8(g + 144), xv, 2);
+                s2a = vdotq_laneq_s32(s2a, vld1q_s8(g + 160), xv, 2);
+                s3a = vdotq_laneq_s32(s3a, vld1q_s8(g + 176), xv, 2);
+                s0b = vdotq_laneq_s32(s0b, vld1q_s8(g + 192), xv, 3);
+                s1b = vdotq_laneq_s32(s1b, vld1q_s8(g + 208), xv, 3);
+                s2b = vdotq_laneq_s32(s2b, vld1q_s8(g + 224), xv, 3);
+                s3b = vdotq_laneq_s32(s3b, vld1q_s8(g + 240), xv, 3);
+            }
+            const float32x4_t d = vdupq_n_f32(a->d[b]);
+            f0 = vfmaq_f32(f0, vcvtq_f32_s32(vaddq_s32(s0a, s0b)), d);
+            f1 = vfmaq_f32(f1, vcvtq_f32_s32(vaddq_s32(s1a, s1b)), d);
+            f2 = vfmaq_f32(f2, vcvtq_f32_s32(vaddq_s32(s2a, s2b)), d);
+            f3 = vfmaq_f32(f3, vcvtq_f32_s32(vaddq_s32(s3a, s3b)), d);
+        }
+        float32x4_t v0 = vmulq_f32(f0, vld1q_f32(ws + r));
+        float32x4_t v1 = vmulq_f32(f1, vld1q_f32(ws + r + 4));
+        float32x4_t v2 = vmulq_f32(f2, vld1q_f32(ws + r + 8));
+        float32x4_t v3 = vmulq_f32(f3, vld1q_f32(ws + r + 12));
+        if (bias) {
+            v0 = vaddq_f32(v0, vld1q_f32(bias + r));
+            v1 = vaddq_f32(v1, vld1q_f32(bias + r + 4));
+            v2 = vaddq_f32(v2, vld1q_f32(bias + r + 8));
+            v3 = vaddq_f32(v3, vld1q_f32(bias + r + 12));
+        }
+        if (add) {
+            v0 = vaddq_f32(vld1q_f32(out + r), v0);
+            v1 = vaddq_f32(vld1q_f32(out + r + 4), v1);
+            v2 = vaddq_f32(vld1q_f32(out + r + 8), v2);
+            v3 = vaddq_f32(vld1q_f32(out + r + 12), v3);
+        }
+        vst1q_f32(out + r, v0);
+        vst1q_f32(out + r + 4, v1);
+        vst1q_f32(out + r + 8, v2);
+        vst1q_f32(out + r + 12, v3);
+    }
+}
+
+/* 2 or 3 columns across all 16 rows of a panel in one sequential pass. */
+static inline __attribute__((always_inline))
+void q8_dp_few(float *out, size_t os, const int8_t *w, const float *ws, const float *bias,
+               uint32_t rows, const pk_act *a, uint32_t t0, int add, const int NC) {
+    const uint32_t n = a->n, qb = a->qb, nb = n / qb;
+    const int8_t *x[3];
+    for (int c = 0; c < NC; c++) x[c] = a->q + (size_t)(t0 + c) * n;
+    for (uint32_t r = 0; r < rows; r += 16) {
+        const int8_t *wp = w + (size_t)r * n;
+        float32x4_t f[3][4];
+        for (int c = 0; c < NC; c++)
+            f[c][0] = f[c][1] = f[c][2] = f[c][3] = vdupq_n_f32(0.0f);
+        for (uint32_t b = 0; b < nb; b++) {
+            int32x4_t s[3][4];
+            for (int c = 0; c < NC; c++)
+                s[c][0] = s[c][1] = s[c][2] = s[c][3] = vdupq_n_s32(0);
+            for (uint32_t k = b * qb; k < (b + 1) * qb; k += 16) {
+                const int8_t *g = wp + (size_t)(k / 4) * 64;
+                int8x16_t xv[3];
+                for (int c = 0; c < NC; c++) xv[c] = vld1q_s8(x[c] + k);
+                for (int j = 0; j < 4; j++) {
+                    const int8x16_t w0 = vld1q_s8(g + j * 64);
+                    const int8x16_t w1 = vld1q_s8(g + j * 64 + 16);
+                    const int8x16_t w2 = vld1q_s8(g + j * 64 + 32);
+                    const int8x16_t w3 = vld1q_s8(g + j * 64 + 48);
+                    for (int c = 0; c < NC; c++) {
+                        switch (j) {
+                        case 0:
+                            s[c][0] = vdotq_laneq_s32(s[c][0], w0, xv[c], 0);
+                            s[c][1] = vdotq_laneq_s32(s[c][1], w1, xv[c], 0);
+                            s[c][2] = vdotq_laneq_s32(s[c][2], w2, xv[c], 0);
+                            s[c][3] = vdotq_laneq_s32(s[c][3], w3, xv[c], 0);
+                            break;
+                        case 1:
+                            s[c][0] = vdotq_laneq_s32(s[c][0], w0, xv[c], 1);
+                            s[c][1] = vdotq_laneq_s32(s[c][1], w1, xv[c], 1);
+                            s[c][2] = vdotq_laneq_s32(s[c][2], w2, xv[c], 1);
+                            s[c][3] = vdotq_laneq_s32(s[c][3], w3, xv[c], 1);
+                            break;
+                        case 2:
+                            s[c][0] = vdotq_laneq_s32(s[c][0], w0, xv[c], 2);
+                            s[c][1] = vdotq_laneq_s32(s[c][1], w1, xv[c], 2);
+                            s[c][2] = vdotq_laneq_s32(s[c][2], w2, xv[c], 2);
+                            s[c][3] = vdotq_laneq_s32(s[c][3], w3, xv[c], 2);
+                            break;
+                        default:
+                            s[c][0] = vdotq_laneq_s32(s[c][0], w0, xv[c], 3);
+                            s[c][1] = vdotq_laneq_s32(s[c][1], w1, xv[c], 3);
+                            s[c][2] = vdotq_laneq_s32(s[c][2], w2, xv[c], 3);
+                            s[c][3] = vdotq_laneq_s32(s[c][3], w3, xv[c], 3);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (int c = 0; c < NC; c++) {
+                const float32x4_t d = vdupq_n_f32(a->d[(size_t)(t0 + c) * nb + b]);
+                for (int m = 0; m < 4; m++)
+                    f[c][m] = vfmaq_f32(f[c][m], vcvtq_f32_s32(s[c][m]), d);
+            }
+        }
+        const float32x4_t sc0 = vld1q_f32(ws + r), sc1 = vld1q_f32(ws + r + 4);
+        const float32x4_t sc2 = vld1q_f32(ws + r + 8), sc3 = vld1q_f32(ws + r + 12);
+        for (int c = 0; c < NC; c++) {
+            float *o = out + (size_t)(t0 + c) * os + r;
+            float32x4_t v0 = vmulq_f32(f[c][0], sc0), v1 = vmulq_f32(f[c][1], sc1);
+            float32x4_t v2 = vmulq_f32(f[c][2], sc2), v3 = vmulq_f32(f[c][3], sc3);
+            if (bias) {
+                v0 = vaddq_f32(v0, vld1q_f32(bias + r));
+                v1 = vaddq_f32(v1, vld1q_f32(bias + r + 4));
+                v2 = vaddq_f32(v2, vld1q_f32(bias + r + 8));
+                v3 = vaddq_f32(v3, vld1q_f32(bias + r + 12));
+            }
+            if (add) {
+                v0 = vaddq_f32(vld1q_f32(o), v0);
+                v1 = vaddq_f32(vld1q_f32(o + 4), v1);
+                v2 = vaddq_f32(vld1q_f32(o + 8), v2);
+                v3 = vaddq_f32(vld1q_f32(o + 12), v3);
+            }
+            vst1q_f32(o, v0);
+            vst1q_f32(o + 4, v1);
+            vst1q_f32(o + 8, v2);
+            vst1q_f32(o + 12, v3);
+        }
+    }
+}
+#endif
+
 /* One column block's tiles over every panel, blocks [b0, b1) of each */
 static void q8_cols(float *out, size_t os, const int8_t *w, const float *ws, const float *bias,
                     uint32_t rows, const pk_act *a, int add, uint32_t c0, uint32_t c1,
@@ -1293,8 +1445,8 @@ static void q8_cols(float *out, size_t os, const int8_t *w, const float *ws, con
 #endif
 #ifdef PK_NEON_A76
     /* the A76's tile takes the block's pairs of columns, of a whole product
-     * at 32 or 64 inputs a block, rounding to nearest; the odd column is the
-     * 4-column tile's */
+     * at 32 or 64 inputs a block, rounding to nearest; the odd column is
+     * q8_dp_one's */
     const uint32_t pairs =
         first && last && nb && (a->qb == 32 || a->qb == 64) && round_nearest() ? (c1 - c0) / 2 : 0;
 #endif
@@ -1309,6 +1461,13 @@ static void q8_cols(float *out, size_t os, const int8_t *w, const float *ws, con
             const float *d = a->d + (size_t)t0 * nb;
             q8_a76_pair(o + (size_t)t0 * os, o + (size_t)(t0 + 1) * os, wp, x, x + n, d, d + nb,
                         nb, a->qb, ws + r, b, add);
+        }
+        if (t0 == c1)
+            continue;
+        if (first && last && c1 - t0 == 1) {
+            const pk_act one = { a->q + (size_t)t0 * n, a->d + (size_t)t0 * nb, n, a->qb, 1 };
+            q8_dp_one(o + (size_t)t0 * os, wp, ws + r, b, 16, &one, add);
+            continue;
         }
 #endif
         for (uint32_t h = 0; h < 4; h += 2) {
@@ -1354,6 +1513,22 @@ static void q8_cols(float *out, size_t os, const int8_t *w, const float *ws, con
 static void q8_neon(float *out, size_t os, const int8_t *w, const float *ws, const float *bias,
                     uint32_t rows, const pk_act *a, int add) {
     const uint32_t n = a->n, nb = n / a->qb;
+#ifdef PK_NEON_DOTPROD
+    if (a->T == 1) {
+        q8_dp_one(out, w, ws, bias, rows, a, add);
+        return;
+    }
+#ifndef PK_NEON_A76
+    if (a->T == 2) {
+        q8_dp_few(out, os, w, ws, bias, rows, a, 0, add, 2);
+        return;
+    }
+    if (a->T == 3) {
+        q8_dp_few(out, os, w, ws, bias, rows, a, 0, add, 3);
+        return;
+    }
+#endif
+#endif
 #ifdef PK_Q8_KCHUNK
     if (n > PK_Q8_KCHUNK && PK_Q8_KCHUNK % a->qb == 0 && rows <= PK_Q8_KCHUNK_ROWS && a->T > 1) {
         static _Thread_local float part[PK_Q8_KCHUNK_ROWS / 8 * PK_Q8_KCHUNK_COLS * 8];

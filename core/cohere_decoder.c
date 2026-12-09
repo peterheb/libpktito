@@ -64,25 +64,42 @@ static void to_panels(float *kp, float *vp, size_t cap, const float *k, const fl
 
 /* ------------------------------------------------------ cross-attention --- */
 
-typedef struct { pk_cohere *c; const pk_co_att *L; float *ck, *cv; size_t cap; uint32_t l; int direct_v; } cross_job;
+typedef struct { pk_cohere *c; const pk_co_att *L; float *ck, *cv; size_t cap; uint32_t l, A; int direct_v; } cross_job;
 
-/* Frame t's cross keys, normed a head, and its values, into layer l's panels */
+/* 16 frames per item (one key panel's column group) so threads never write the
+ * same 64-byte cache line in ck, zeroing any padding lanes in the last panel
+ * instead of zeroing the entire cross-key buffer up front. */
 static void cross_item(void *arg, int it, int th) {
     (void)th;
     cross_job *j = arg;
     pk_cohere *c = j->c;
     const pk_coherew *w = c->w;
     const uint32_t HD = w->HD, QH = w->QH, Q = QH * HD;
-    const size_t t = (size_t)it, cap = j->cap;
+    const size_t t0 = (size_t)it * 16, t1 = t0 + 16 < j->A ? t0 + 16 : j->A, cap = j->cap;
+    const size_t cap16 = up16z(cap), pbase = (size_t)it * HD * 16;
+    const size_t pad = t0 + 16 > j->A ? t0 + 16 - j->A : 0;
     for (uint32_t h = 0; h < QH; h++) {
-        float *k = c->xk + t * Q + h * HD;
-        co_rms(k, k, HD, j->L->kn, w->dec_rms_eps);
-        float *kp = j->ck + ((size_t)j->l * QH + h) * up16z(cap) * HD;
-        if (j->direct_v) {
+        float *kp = j->ck + ((size_t)j->l * QH + h) * cap16 * HD + pbase;
+        float *vp = j->direct_v ? NULL : j->cv + ((size_t)j->l * QH + h) * cap * HD;
+        for (size_t t = t0; t < t1; t++) {
+            float *k = c->xk + t * Q + h * HD;
+            co_rms(k, k, HD, j->L->kn, w->dec_rms_eps);
+            const size_t lane = t - t0;
+            if (j->direct_v) {
+                for (uint32_t d = 0; d < HD; d++)
+                    kp[(size_t)d * 16 + lane] = k[d];
+            } else {
+                const float *v = c->xv + t * Q + h * HD;
+                for (uint32_t d = 0; d < HD; d++) {
+                    kp[(size_t)d * 16 + lane] = k[d];
+                    vp[((size_t)(d / 16) * cap + t) * 16 + d % 16] = v[d];
+                }
+            }
+        }
+        if (pad) {
             for (uint32_t d = 0; d < HD; d++)
-                kp[((t / 16) * HD + d) * 16 + t % 16] = k[d];
-        } else {
-            to_panels(kp, j->cv + ((size_t)j->l * QH + h) * cap * HD, cap, k, c->xv + t * Q + h * HD, 0, t, 1, HD);
+                for (size_t lane = 16 - pad; lane < 16; lane++)
+                    kp[(size_t)d * 16 + lane] = 0.0f;
         }
     }
 }
@@ -110,9 +127,6 @@ static int co_cross_into(pk_cohere *c, float **ck_p, float **cv_p, size_t *cap_p
         c->xk = c->xb + cap * H;
         c->xv = c->xk + cap * Q;
     }
-    /* a key panel's rows past A are read by the scores' product and by
-     * nothing after it: zeros */
-    memset(*ck_p, 0, per * (*cap_p) * sizeof(float));
     if (co_quantize(c, &a, x, D, A, D))
         return -1;
     co_product(c, c->xb, H, &w->bridge, NULL, &a, x, D, A);
@@ -134,8 +148,8 @@ static int co_cross_into(pk_cohere *c, float **ck_p, float **cv_p, size_t *cap_p
             co_product(c, c->xk, Q, &L->k, NULL, &a, c->xb, H, A);
             co_product(c, c->xv, Q, &L->v, NULL, &a, c->xb, H, A);
         }
-        cross_job j = { c, L, *ck_p, *cv_p, *cap_p, l, direct_v };
-        pk_pool_run(c->pool, cross_item, &j, (int)A);
+        cross_job j = { c, L, *ck_p, *cv_p, *cap_p, l, A, direct_v };
+        pk_pool_run(c->pool, cross_item, &j, (int)((A + 15) / 16));
     }
     return 0;
 }
@@ -378,12 +392,42 @@ static int head(pk_cohere *c, const float *rows, uint32_t T) {
     return 0;
 }
 
+/* Exact first-maximum index (identical to scalar `x[i] > x[best]` for all
+ * floats including NaNs and ties): each 64-element block checks for any value
+ * strictly above bval in a branchless vectorizable scan, and only takes the
+ * scalar scan on the ~ln(n/64) blocks that raise the maximum. */
 static uint32_t argmax(const float *x, uint32_t n) {
     uint32_t best = 0;
-    for (uint32_t i = 1; i < n; i++)
-        if (x[i] > x[best])
+    float bval = x[0];
+    uint32_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        int hit = 0;
+        for (uint32_t j = 0; j < 64; j++)
+            hit |= (x[i + j] > bval);
+        if (hit) {
+            for (uint32_t j = 0; j < 64; j++)
+                if (x[i + j] > bval) {
+                    bval = x[i + j];
+                    best = i + j;
+                }
+        }
+    }
+    for (; i < n; i++)
+        if (x[i] > bval) {
+            bval = x[i];
             best = i;
+        }
     return best;
+}
+
+typedef struct { co_slot **slots; const float *logits; uint32_t V; } argmax_job;
+
+static void argmax_item(void *arg, int it, int th) {
+    (void)th;
+    argmax_job *j = arg;
+    co_slot *s = j->slots[it];
+    s->pos++;
+    s->next_tok = argmax(j->logits + (size_t)it * j->V, j->V);
 }
 
 static double median(double *t, uint32_t n) {
@@ -427,30 +471,32 @@ long co_generate(pk_cohere *c, const uint32_t *prompt, size_t P, size_t max_new)
     t0 = pk_os_now();
     size_t n = 0, pos = P;
     int rc = 0;
-    if (c->nth <= 2)
-        c->tok_wide = c->nth;
-    pk_pool_set_active(c->pool, c->tok_wide ? c->tok_wide : c->nth);
+    const int wide = c->wide ? c->wide : c->nth;
+    const int fast = c->fast_nth ? c->fast_nth : wide;
+    if (fast <= 2)
+        c->tok_wide = fast;
+    pk_pool_set_active(c->pool, c->tok_wide ? c->tok_wide : fast);
     for (;;) {
         const uint32_t id = argmax(c->logits, w->V);
         if (id == w->tok_eos || n == max_new)
             break;
         c->ids[n++] = id;
         embed_row(c->h, w, id);
-        /* the race: tokens in turns of two, on every thread and on two */
+        /* the race: tokens in turns of two, on fast threads and on two */
         const int side = (int)(n / 2) % 2, racing = !c->tok_wide && c->tok_n[side] < CO_TOK_RACE;
         if (!c->tok_wide)
-            pk_pool_set_active(c->pool, side ? 2 : c->nth);
+            pk_pool_set_active(c->pool, side ? 2 : fast);
         const double s0 = racing ? pk_os_now() : 0;
         if ((rc = pass(c, 1, pos++) || head(c, c->h, 1)))
             break;
         if (racing)
             c->tok_took[side][c->tok_n[side]++] = pk_os_now() - s0;
         if (!c->tok_wide && c->tok_n[0] == CO_TOK_RACE && c->tok_n[1] == CO_TOK_RACE) {
-            c->tok_wide = median(c->tok_took[1], CO_TOK_RACE) * CO_TOK_BY < median(c->tok_took[0], CO_TOK_RACE) ? 2 : c->nth;
+            c->tok_wide = median(c->tok_took[1], CO_TOK_RACE) * CO_TOK_BY < median(c->tok_took[0], CO_TOK_RACE) ? 2 : fast;
             pk_pool_set_active(c->pool, c->tok_wide);
         }
     }
-    pk_pool_set_active(c->pool, c->nth);
+    pk_pool_set_active(c->pool, wide);
     if (rc)
         return -1;
     c->times.generate += pk_os_now() - t0;
@@ -549,12 +595,18 @@ int co_slot_prefill(pk_cohere *c, co_slot *s, const uint32_t *prompt, size_t P) 
     c->cross_cap = s->cross_cap;
     c->A = s->A;
     const double t0 = pk_os_now();
+    const int save_w = pk_pool_active(c->pool);
+    const int pre_w = c->dec_wide ? c->dec_wide : (c->fast_nth ? c->fast_nth : save_w);
+    if (pre_w != save_w)
+        pk_pool_set_active(c->pool, pre_w);
     int rc = room(c, (uint32_t)P);
     if (!rc) {
         for (size_t i = 0; i < P; i++)
             embed_row(c->h + i * w->H, w, prompt[i]);
         rc = pass(c, (uint32_t)P, 0) || head(c, c->h + (P - 1) * w->H, 1);
     }
+    if (pre_w != save_w)
+        pk_pool_set_active(c->pool, save_w);
     c->times.prefill += pk_os_now() - t0;
     c->kc = save_kc;
     c->vc = save_vc;
@@ -726,14 +778,39 @@ int co_slots_step(pk_cohere *c, co_slot **slots, uint32_t nb, size_t max_new) {
     if (room_batch(c, nrun, max_sc))
         return -1;
     const double t0 = pk_os_now();
-    int want = c->nth;
+    const int wide = c->wide ? c->wide : c->nth;
+    const int fast = c->fast_nth ? c->fast_nth : wide;
+    int want = wide, race_side = -1;
     if (nrun == 1) {
-        if (c->nth <= 2)
-            c->tok_wide = c->nth;
-        want = c->tok_wide ? c->tok_wide : c->nth;
+        if (fast <= 2)
+            c->tok_wide = fast;
+        want = c->tok_wide ? c->tok_wide : fast;
+    } else if (c->dec_wide) {
+        want = c->dec_wide;
+    } else if (fast < c->nth && nrun < 4) {
+        want = fast;
+    } else if (fast < c->nth) {
+        /* Race batched decode on hybrid chips: 2 warmup steps, then alternating
+         * pairs of all cores (side 0) vs fast cores (side 1) at constant nrun. */
+        if (c->dec_race_nrun != nrun) {
+            c->dec_race_nrun = nrun;
+            c->dec_warm = 0;
+            c->dec_n[0] = c->dec_n[1] = 0;
+        }
+        if (c->dec_warm < 2) {
+            want = c->dec_warm == 0 ? fast : c->nth;
+            c->dec_warm++;
+        } else {
+            race_side = (int)((c->dec_n[0] + c->dec_n[1]) / 2) % 2;
+            want = race_side ? fast : c->nth;
+        }
+    } else {
+        c->dec_wide = c->nth;
+        want = c->nth;
     }
     if (pk_pool_active(c->pool) != want)
         pk_pool_set_active(c->pool, want);
+    const double s0 = race_side >= 0 ? pk_os_now() : 0.0;
     const uint32_t half = w->HD / 2;
     for (uint32_t t = 0; t < nrun; t++) {
         const co_slot *s = active[t];
@@ -747,14 +824,22 @@ int co_slots_step(pk_cohere *c, co_slot **slots, uint32_t nb, size_t max_new) {
         rc = layer_batch(c, l, active, nrun);
     if (!rc)
         rc = head(c, c->h, nrun);
-    if (pk_pool_active(c->pool) != c->nth)
-        pk_pool_set_active(c->pool, c->nth);
+    if (!rc) {
+        argmax_job amj = { active, c->logits, w->V };
+        run(c, argmax_item, &amj, nrun);
+    }
+    if (!rc && race_side >= 0) {
+        c->dec_took[race_side][c->dec_n[race_side]++] = pk_os_now() - s0;
+        if (c->dec_n[0] == CO_TOK_RACE && c->dec_n[1] == CO_TOK_RACE) {
+            const double med_all = median(c->dec_took[0], CO_TOK_RACE);
+            const double med_fast = median(c->dec_took[1], CO_TOK_RACE);
+            c->dec_wide = med_all * 1.02 < med_fast ? c->nth : fast;
+        }
+    }
+    if (pk_pool_active(c->pool) != wide)
+        pk_pool_set_active(c->pool, wide);
     if (rc)
         return -1;
-    for (uint32_t t = 0; t < nrun; t++) {
-        active[t]->pos++;
-        active[t]->next_tok = argmax(c->logits + (size_t)t * w->V, w->V);
-    }
     c->times.generate += pk_os_now() - t0;
     c->times.tokens += nrun;
     return 0;

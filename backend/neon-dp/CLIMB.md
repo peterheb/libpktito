@@ -5730,3 +5730,35 @@ M4 Pro (neon-sme, 8 threads), interleaved A/B:
 - Default `PKTITO_COHERE_BATCH` raised to 16 for nano (`dec_layers <= 4`, kept
   8 for 2B), which won on M4 Pro CPU (3.139 -> 3.040 s) and M5 Ultra ANE
   (0.991 -> 0.907 s, +9.3%) by keeping active batches >= 10 in SME2 SMOPA. KEPT.
+
+## 2026-12-09 - Cohere Transcribe 2: ARM microkernel + multi-lane / hybrid-split climb (C1, C3, D3 rejected; C2, D1, D2, D4, D5 kept)
+
+Profiled Cohere Transcribe 2 nano (`wonderland_ch_01.wav`, 640.5 s, 23 chunks, 2944 tokens) on M4 Pro (8P+4E, `neon-sme`) and GB10 (10 X925 + 10 A725, `neon-sve`). Key pass shares before changes: `cross.pack` 53.4% of cross keys on GB10 / 36.9% on M4 Pro; `dec.cross_att` 27.5-49.0% of decoder (at ~202 GB/s read bandwidth on M4 Pro); `dec.argmax` 18.5% of decoder on M4 Pro (~112 ms/run, affecting both CPU and ANE); `enc.ff_gate` 12.1% of encoder on GB10 / 6.2% on M4 Pro.
+
+### Hypotheses and results
+
+- **C1 (rejected)**: 4-vector unrolled `k_silu` + `k_glu` in `backend/neon/kernels.c`. Bit-exact (`kcheck` 3,352/3,352), level in interleaved A/B on both GB10 (X925) and Pi 5 (A76): OOO windows already hid `v_exp` latency and `enc.ff_gate` was memory-pass dominated. Reverted.
+- **C2 (kept)**: `q8_dp_one` 16-row 8-chain SDOT + `q8_dp_few` full-panel `T = 2, 3` + trailing odd-column hook in `q8_cols` for `PK_NEON_A76` (`backend/neon/kernels.c`). Bit-exact across all 5 ARM backends (`kcheck` 3,601/3,601 + `q8check` 385/385 at guard pages). `q8bench` improvements:
+  - GB10 (X925): `T=1` down 54.4 -> 100.7 GMAC/s (+85%), decoder 83.6 -> 122.8 (+47%); `T=2` down 104.3 -> 197.3 (+89%); `T=3` down 146.2 -> 219.8 (+50%).
+  - Pi 5 (A76): `T=1` 15.6-21.8 -> 21.4-30.4 GMAC/s (+35-39%); `T=2` (`neon-dp`) 25.9-33.0 -> 40.3-43.6 (+32-59%).
+  - M4 Pro: `T=1` decoder 71.5 -> 125.2 GMAC/s (+75%), `qb=32` 94-97 -> 119-122 (+25%).
+  - End-to-end A/B won 3/3 rounds on GB10 `test.wav` (`tokens` 0.084 -> 0.078 s, -7.6%) and Pi 5 `test.wav` (`tokens` 0.813 -> 0.796 s; `B=1` 1.244 -> 1.224 s).
+- **C3 (rejected)**: `PK_SME_SHORT = 8` vs `10` on M4 Pro 2B `B=8`: slightly slower in interleaved A/B (`tokens` 1.311, 1.315 vs 1.304, 1.308 s: 8 threads contending for 2 SME units at `T=8`). Reverted.
+- **D3 (rejected)**: 1-row L1-tiled `gate_item` in `core/cohere_encoder.c`: regressed GB10 encoder by +40-70 ms across 3 interleaved rounds (3.468/3.480/3.493 s 16-row vs 3.513/3.515/3.600 s 1-row; X925's 2 MB L2 already held all 192 KB). Reverted.
+- **D1 + D2 (kept)**: 16-frame tiled `cross_item` + padding-only zeroing (`cross keys` -54% on GB10, -33% on M4 Pro) and parallel 64-float branchless exact `argmax` (`M4 Pro` `tokens` -18.9%, lifting both CPU and ANE).
+- **D4 + D5 (kept)**: split hybrid-core tuning (`c->dec_wide` races fast vs all cores in `co_slots_step`, keeping 8 P-cores on M4 Pro and 10 X925s on GB10 for batched decode + alignment) paired with multi-chunk CPU encoder lanes (`PKTITO_COHERE_LANES`, default 4 at >= 12 cores). Chunk-level atomic work stealing across 4 lanes lets all 12 M4 Pro cores and all 20 GB10 cores contribute to encoding without cross-cluster barrier stalls (`L=1` on 20t GB10 was 2.910 s encoder vs 1.658 s at `L=4`!).
+
+### ARM results (`wonderland_ch_01.wav`, 640.5 s, best of 3; nano unless noted)
+
+Verified with `make ANE=1 check-c`, `make check-sanitize`, `tests/kcheck` + `tests/q8check` across all ARM backends on M4 Pro, GB10, and Pi 5, and exact JSON match against `tests/data/test.cohere-nano.json`.
+
+| Board (backend)            | Workload            | Before (`a4cf628`)    | After                                 | Speedup |
+| -------------------------- | ------------------- | --------------------- | ------------------------------------- | ------- |
+| M4 Pro (`neon-sme`, 8P+4E) | nano CPU `ch01`     | 3.040 s (210.7x, 8t)  | 2.253 s (284.3x, `L=4` 12t / 8t dec)  | +34.9%  |
+| M4 Pro (`neon-sme`, 8P+4E) | 2B CPU `ch01`       | 10.082 s (63.5x, 8t)  | 8.078 s (79.3x, `L=4` 12t / 8t dec)   | +24.8%  |
+| M4 Pro (`neon-sme`, 8P+4E) | nano ANE `ch01`     | 1.174 s (545.7x)      | 1.102 s (581.2x)                      | +6.5%   |
+| M4 Pro (`neon-sme`, 8P+4E) | 2B ANE `ch01`       | 3.367 s (190.3x)      | 3.345 s (191.5x)                      | +0.7%   |
+| GB10 (`neon-sve`, 10+10)   | nano CPU `ch01`     | 3.494 s (183.3x, 10t) | 2.842 s (225.4x, `L=4` 20t / 10t dec) | +23.0%  |
+| GB10 (`neon-dp`, 10+10)    | nano CPU `ch01`     | 3.981 s (160.9x, 10t) | 3.128 s (204.8x, `L=4` 20t / 10t dec) | +27.3%  |
+| Pi 5 (`neon-dp-a76`, 4c)   | nano CPU `test.wav` | 3.217 s (18.7x)       | 3.199 s (18.8x; tokens -2.1%)         | +0.6%   |
+| Pi 5 (`neon-dp-a76`, 4c)   | nano CPU `ch01`     | 32.777 s (19.5x)      | 32.742 s (19.6x; cross -11.4%)        | +0.1%   |

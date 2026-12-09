@@ -169,7 +169,7 @@ pk_asr *pk_asr_new(const pk_model *m, int threads) {
     return a;
 }
 
-int pk_asr_threads(const pk_asr *a) { return a->wide; }
+int pk_asr_threads(const pk_asr *a) { return a->co ? pk_cohere_threads(a->co) : a->wide; }
 const pk_model *pk_asr_model(const pk_asr *a) { return a->m; }
 
 void pk_asr_set_fast_mode(pk_asr *a, int on) { a->qb64 = on != 0; }

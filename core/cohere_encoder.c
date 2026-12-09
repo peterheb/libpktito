@@ -480,13 +480,49 @@ int co_encode(pk_cohere *c, uint32_t T0) {
     if (qnn_ran && pk_qnn_layers(c->qnn) < m->n_layers)
         n_run = pk_qnn_layers(c->qnn);
 #endif
+    const int do_race = c->tune_hybrid && n_run >= 10 && c->fast_nth < c->nth;
+    double took[2][4];
+    int n_took[2] = { 0, 0 };
     for (uint32_t i = 0; i < n_run; i++) {
+        double rt0 = 0.0;
+        int side = 0;
+        if (do_race && i < 10) {
+            /* Warm all cores on layer 0 and fast cores on layer 1, then race
+             * alternating pairs across layers 2..9 (4 samples per side). */
+            side = i < 2 ? (int)i : (int)((i - 2) / 2) % 2;
+            pk_pool_set_active(c->pool, side ? c->fast_nth : c->nth);
+            if (i >= 2)
+                rt0 = pk_os_now();
+        }
         const pk_co_enc *L = &w->el[i];
         if (ff(c, &L->ff1, T3) || attention(c, L, T3) || convolution(c, L, T3) || ff(c, &L->ff2, T3)) {
+            if (do_race)
+                pk_pool_set_active(c->pool, c->wide);
 #ifdef PK_QNN
             co_free(qnn_hc), co_free(qnn_hb);
 #endif
             return -1;
+        }
+        if (do_race && i >= 2 && i < 10) {
+            took[side][n_took[side]++] = pk_os_now() - rt0;
+            if (i == 9) {
+                for (int s = 0; s < 2; s++) {
+                    for (int a = 1; a < 4; a++) {
+                        const double v = took[s][a];
+                        int b = a;
+                        while (b > 0 && took[s][b - 1] > v) {
+                            took[s][b] = took[s][b - 1];
+                            b--;
+                        }
+                        took[s][b] = v;
+                    }
+                }
+                const double med_all = 0.5 * (took[0][1] + took[0][2]);
+                const double med_fast = 0.5 * (took[1][1] + took[1][2]);
+                c->wide = med_all * 1.02 < med_fast ? c->nth : c->fast_nth;
+                c->tune_hybrid = 0;
+                pk_pool_set_active(c->pool, c->wide);
+            }
         }
         /* the alignment heads read two blocks' outputs (core/cohere_align.c) */
         if (w->has_align && i == w->al.ctc_layer)

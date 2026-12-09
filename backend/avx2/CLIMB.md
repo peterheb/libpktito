@@ -4356,3 +4356,45 @@ it was not measured on. KEPT, both: nano's default is 12% quicker here.
 
 Not done: the embedders' count on a board of six fast cores and eight
 slow, where eight threads are 2% better than six.
+
+## 2026-12-09 - Cohere Transcribe 2: cross-uarch x86 microkernel + engine climb (A1 rejected; A2, B1, B2, D1, D2, D4, D5 kept)
+
+Profiled Cohere Transcribe 2 nano (`wonderland_ch_01.wav`, 640.5 s, 23 chunks, 2944 tokens) across `evo1` (Ryzen AI Max+ 395, 16c Zen 5, `avx512-vnni`), `storage1` (i9-12900HK, 6P+8E Alder Lake, `avx2-vnni`), and `orbot1` (Ryzen 7 7735HS, 8c Zen 3+, `avx2`). Key pass shares before changes: `cross.pack` (1 frame/item false sharing + 14.4 MB per-chunk `memset`) was 84.0% of cross keys on `evo1`, 39.8% on `storage1`, and 32.2% on `orbot1`; `dec.cross_att` was 27.5-49.0% of the decoder, already at ~85-90% of DRAM/IF read bandwidth (33.5 GB FP32 cross-KV read per run: 107 GB/s on `evo1`, 45-46 GB/s on `storage1`/`orbot1`); `dec.argmax` was 3.7-4.2% on x86 (18.5% on M4 Pro).
+
+### Microkernel hypotheses and results (`backend/avx2/kernels.c`)
+
+- **A1 (rejected)**: `k_gemm_f32` `T=1` multi-panel ZMM (`MP=8`) and YMM remainder (`MR=8/4/2`). Bit-exact (`kcheck` 3,352/3,352), but interleaved A/B was level on `evo1`, `storage1`, `orbot1`, and `gmk1` because `dec.cross_att` is DRAM/IF-bandwidth bound. Reverted.
+- **A2 (kept)**: `avx512-vnni` 2-panel `q8_zmm_few` for `T = 2..16` (`PK_Q8_ZMM_XOFF = 17`) plus ZMM `k_glu` via `z_sigmoid`. `q8bench` on `evo1` jumped +53% to +69% on `T = 4..12` (`T=6`: 241.8 -> 407.8, `T=8`: 248.1 -> 378.9, `T=12`: 251.1 -> 392.2 GMAC/s) and +4-5% at `T=16` (378.9 -> 393.9). Won steady-state interleaved rounds on `evo1` 2B (`B=8`: 8.682 -> 8.631 s; `B=16`: 8.536 -> 8.480 s) and cut Intel Tiger Lake (`surface8.local`) `tokens` by -10.0% (1.452 -> 1.307 s).
+- **B1 (kept)**: `avx2-vnni` `PK_Q8_XOFF = 25` (eliminates the `T=16` `wsum` cliff on Alder Lake `storage1`): `q8bench` at `T=16` jumped 189.5/182.7/200.4 -> 206.7/202.8/211.6 GMAC/s (+9.1% / +11.0% / +5.6%), `T=18` +9-11%, `T=24` +5-6%; level to +2% on Zen 5 `avx2-vnni`, zero regression at `T >= 30`.
+- **B2 (kept; intermediate C 16x3 and C 16x4 rejected)**: `avx2` non-VNNI zero-spill 4-pointer inline-ASM `q8a_full4` (16x4) + 4-chain `q8_avx2_one` (`T=1`) + `q8_tile_full` (`T=2,3`). An intermediate C `16x3` tile regressed Zen 2 (`hopper0`) and Golden Cove (`storage1`) by 1-2% (worse `vpabsb` ratio), and C `16x4` spilled 143-193 times to stack under clang 21; zero-spill `q8a_full4` inline ASM eliminated the gcc/clang gap completely. `q8bench` `T=1` jumped +30% to +48% across every x86 CPU (`orbot1` 55.6 -> 76.0, `gmk1` clang 21 49.3 -> 72.9, `hopper0` 39.8 -> 56.9, `storage1` 51.7 -> 67.3 GMAC/s), and `T = 8..256` jumped +5.6% to +11.5% on Zen 3/3+ (`orbot1` 89.7 -> 95.3, `gmk1` clang 21 75.6 -> 81.8, `T=8` 76.7 -> 85.5).
+
+### Cohere engine changes (`core/cohere*.c`, `core/env.c`, `core/asr.c`)
+
+- **D1 (kept)**: 16-frame tiled `cross_item` + padding-only zeroing in `core/cohere_decoder.c` (removes 14.4 MB/chunk `memset` and false sharing): cross keys dropped 7.9x on `evo1` nano (0.220 -> 0.028 s) and 8.0x on 2B (0.449 -> 0.056 s), -44% on `storage1` and `hopper0`, -41% on `orbot1`.
+- **D2 (kept)**: parallel + 64-float branchless block-vectorizable exact `argmax` in `core/cohere_decoder.c`: tokens -3.7% to -4.3% on x86 (-18.9% on M4 Pro).
+- **D4 (kept)**: split hybrid-core tuning (`c->wide` for single-chunk encode, `c->dec_wide` raced in `co_slots_step` for batched decode and alignment; `fast <= 1` skips race and uses all cores). Fixes Wildcat Lake (1P+4E, `1t -> 5t`, 2.45x faster) and Strix Point (4 Zen 5 + 6 Zen 5c, `4t -> 10t`, +36.6% faster) while keeping fast P-cores for batched decoding on Alder Lake (`6P` decode + `14t` multi-lane encode).
+- **D5 (kept)**: multi-chunk CPU encoder lanes (`PKTITO_COHERE_LANES`, 1..4; default 4 at >= 12 cores, 2 on 10-core hybrid, 1 at <= 8 cores). Eliminates cross-CCD and hybrid-core barrier stalls via chunk-level atomic work stealing: on `evo1` nano (sustained TDP) `L=1` 2.416 -> `L=2` 2.259 -> `L=3` 2.198 -> `L=4` 2.136 s; on `9950X` nano `L=1` 2.436 -> `L=4` 2.208 s; on `storage1` `L=1` 7.295 -> `L=4` 6.865 s; on single-CCD 8c `orbot1` `L=1` (7.813 s) beats `L=2..4` (7.883-8.121 s).
+
+### Verification and cross-microarchitecture x86 results (`ch01.wav`, 640.5 s, nano unless noted)
+
+Every host below passed `tests/kcheck` (3,352/3,352 per supported ISA), `tests/q8check` (385/385 at guard pages), and bit-exact JSON parity against `tests/data/test.cohere-nano.json` (Windows binaries cross-built via `llvm-mingw` clang and signed with Azure Trusted Signing; `gmk1` verified under both gcc 15 and clang 21).
+
+| Host              | CPU / microarchitecture                   | OS    | Backend       | Before (`a4cf628`)   | After                                            | Speedup                |
+| ----------------- | ----------------------------------------- | ----- | ------------- | -------------------- | ------------------------------------------------ | ---------------------- |
+| `evo1`            | Ryzen AI Max+ 395 (16c Zen 5, sustained)  | Linux | `avx512-vnni` | 2.606 s (245.8x)     | 2.136 s (299.9x)                                 | +22.0%                 |
+| `evo1` (2B)       | Ryzen AI Max+ 395 (16c Zen 5, sustained)  | Linux | `avx512-vnni` | 8.682 s (73.8x)      | 7.626 s (84.0x)                                  | +13.8%                 |
+| `9950X`           | Ryzen 9 9950X (16c Zen 5)                 | WSL2  | `avx512-vnni` | 2.535 s (252.6x)     | 2.208 s (290.1x)                                 | +14.8%                 |
+| `9950X` (2B)      | Ryzen 9 9950X (16c Zen 5)                 | WSL2  | `avx512-vnni` | 7.985 s (80.2x)      | 7.326 s (`L=2`: 7.265 s, 88.2x)                  | +9.0% (+9.9%)          |
+| `vivobook`        | Ryzen AI 9 365 (4 Zen 5 + 6 Zen 5c)       | Win11 | `avx512-vnni` | 6.219 s (103.0x, 4t) | 4.552 s (140.7x, 10t)                            | +36.6%                 |
+| `lenny.local`     | Ryzen 7 PRO 8840HS (8c Zen 4)             | Win11 | `avx512-vnni` | 4.838 s (132.4x)     | 4.899 s (130.7x; tokens -4.1%, 23% bg)           | level (2.0x vs `avx2`) |
+| `lenny.local`     | Ryzen 7 PRO 8840HS (8c Zen 4, forced)     | Win11 | `avx2`        | 9.848 s (65.0x)      | 9.592 s (66.8x)                                  | +2.7%                  |
+| `surface8.local`  | Core i7-1185G7 (4c Tiger Lake)            | Win11 | `avx512-vnni` | 8.197 s (78.1x)      | 8.221 s (77.9x; tokens 1.452 -> 1.307 s, -10.0%) | level total / -10% tok |
+| `surface8.local`  | Core i7-1185G7 (4c Tiger Lake, forced)    | Win11 | `avx2`        | 17.722 s (36.1x)     | 17.360 s (36.9x; tokens -7.0%)                   | +2.1%                  |
+| `storage1`        | Core i9-12900HK (6P+8E Alder Lake)        | Linux | `avx2-vnni`   | 7.486 s (85.6x, 6t)  | 6.865 s (93.3x, 14t enc / 6t dec)                | +9.0%                  |
+| `desktop-9bulfme` | Core 3 304 (1P+4E Wildcat Lake)           | Win11 | `avx2-vnni`   | 25.593 s (25.0x, 1t) | 10.446 s (61.3x, 5t)                             | +145.0% (2.45x)        |
+| `nucboxg5`        | Intel N97 (4c Gracemont, 12W; `test.wav`) | Win11 | `avx2-vnni`   | 3.493 s (17.2x)      | 3.481 s (17.2x; `ch01` thermally throttled)      | +0.3%                  |
+| `orbot1`          | Ryzen 7 7735HS (8c Zen 3+)                | Linux | `avx2`        | 8.325 s (76.9x)      | 7.813 s (82.0x)                                  | +6.6%                  |
+| `gmk1`            | Ryzen 7 7730U (8c Zen 3, 15W)             | Linux | `avx2`        | 13.960 s (45.9x)     | 12.973 s gcc / 12.952 s clang (49.5x)            | +7.8%                  |
+| `hopper0`         | Ryzen 7 PRO 4750G (8c Zen 2)              | Linux | `avx2`        | 10.638 s (60.2x)     | 10.538 s (60.8x; cross -44%, tokens -3.4%)       | +0.9%                  |
+
+Zen 4 note (`lenny.local`): Zen 4 does not expose `avx2-vnni` (`avxvnni` absent), so `avx512-vnni` (double-pumped 2x256-bit in hardware) is its only VNNI path and delivers 2.0x end-to-end speedup over `avx2` (4.84-4.90 s vs 9.59 s). Similarly, Intel Tiger Lake (`surface8.local`) lacks `avx2-vnni` and gains 2.1x from `avx512-vnni` over `avx2` (8.20 s vs 17.36 s).

@@ -239,17 +239,23 @@ pk_cohere *pk_cohere_new(const pk_model *m, int threads) {
         return NULL;
     c->m = m;
     c->w = m->co;
-    /* A thread a core of every kind but the slowest: a token's products
-     * are small and each waits for its slowest thread, so an M4 Pro's four
-     * E cores make a token three times as long (1.50 ms on twelve threads,
-     * 0.51 on its eight P) and give the encoder nothing (0.219 s, 0.205):
-     * backend/neon/CLIMB.md, 2026-12-08. */
-    c->pool = pk_pool_new(threads > 0 ? threads : pk_os_cores_but_slowest());
+    /* Allocate pool for all physical cores when threads == 0. On hybrid chips
+     * with >1 non-slowest core, co_encode races all vs fast cores for the
+     * encoder (c->wide) and co_slots_step independently races them for batched
+     * decoding (c->dec_wide): work-stealing encoders often gain 7-25% from
+     * compact/E cores while small per-token decoder barriers stall on them. */
+    const int all = pk_os_cores(), fast = pk_os_cores_but_slowest();
+    const int want = threads > 0 ? threads : all;
+    c->pool = pk_pool_new(want);
     if (!c->pool) {
         free(c);
         return NULL;
     }
     c->nth = pk_pool_threads(c->pool);
+    c->fast_nth = threads > 0 ? c->nth : (fast <= 1 || fast >= c->nth ? c->nth : fast);
+    c->tune_hybrid = (threads <= 0 && c->fast_nth < c->nth);
+    c->wide = c->nth;
+    c->dec_wide = c->tune_hybrid ? 0 : c->nth;
     c->tws = calloc((size_t)c->nth, sizeof *c->tws);
     if (!c->tws) {
         pk_cohere_free(c);
@@ -280,6 +286,10 @@ void pk_cohere_free(pk_cohere *c) {
     co_qnn_slots_free(c->qnn_slots);
     co_free(c->qnn_x);
 #endif
+    if (c->lane_drive)
+        pk_pool_free(c->lane_drive);
+    for (int j = 1; j < CO_LANES_MAX; j++)
+        pk_cohere_free(c->lanes[j]);
     if (c->pool)
         pk_pool_free(c->pool);
     for (int i = 0; c->tws && i < c->nth; i++) {
@@ -303,7 +313,7 @@ void pk_cohere_free(pk_cohere *c) {
     free(c);
 }
 
-int pk_cohere_threads(const pk_cohere *c) { return c->nth; }
+int pk_cohere_threads(const pk_cohere *c) { return c->wide ? c->wide : c->nth; }
 
 void pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out) { *out = c->times; }
 
@@ -509,8 +519,15 @@ int pk_model_cohere_times(const pk_model *m) { return m->co && m->co->has_align;
 long pk_cohere_align(pk_cohere *c, const pk_cohere_opts *o, const uint32_t *ids, size_t n, const pk_ftok **toks,
                      const pk_cohere_word **words) {
     const double t0 = pk_os_now();
-    if (co_align(c, o->language, ids, n, c->T)
-        || co_grow((void **)&c->wout, &c->wout_cap, (c->n_words + 1) * sizeof *c->wout))
+    const int save = pk_pool_active(c->pool);
+    const int want = c->dec_wide ? c->dec_wide : (c->fast_nth ? c->fast_nth : save);
+    if (want != save)
+        pk_pool_set_active(c->pool, want);
+    const int rc = co_align(c, o->language, ids, n, c->T)
+        || co_grow((void **)&c->wout, &c->wout_cap, (c->n_words + 1) * sizeof *c->wout);
+    if (want != save)
+        pk_pool_set_active(c->pool, save);
+    if (rc)
         return -1;
     for (size_t i = 0; i < c->n_words; i++)
         c->wout[i] = (pk_cohere_word){ c->words[i].first, c->words[i].count, c->words[i].start, c->words[i].end };
@@ -1460,6 +1477,126 @@ static int co_run_chunks_gpu(pk_cohere *c, const pk_audio *x, const pk_seg *segs
     return rc;
 }
 
+static int co_lane_share(int total, int j, int L) {
+    return total / L + (j < total % L ? 1 : 0);
+}
+
+static int co_lanes_pick(const pk_cohere *c, size_t nb) {
+    int L = pk_env_int("PKTITO_COHERE_LANES", 0);
+    if (L <= 0) {
+        if (c->nth >= 12)
+            L = CO_LANES_MAX;
+        else if (c->fast_nth < c->nth && c->nth >= 10)
+            L = 2;
+        else
+            L = 1;
+    }
+    if (L > CO_LANES_MAX)
+        L = CO_LANES_MAX;
+    if ((size_t)L > nb)
+        L = (int)nb;
+    if (L > c->nth / 2)
+        L = c->nth / 2;
+    return L < 1 ? 1 : L;
+}
+
+typedef struct {
+    pk_cohere *c;
+    const pk_audio *x;
+    const pk_seg *segs;
+    co_slot *slots;
+    const uint32_t *prompt;
+    float *pcm_all;
+    size_t longest, base, nb;
+    pk_lock *io_lock;
+    _Atomic size_t next;
+    _Atomic int failed;
+    double mel_t[CO_LANES_MAX], enc_t[CO_LANES_MAX], cross_t[CO_LANES_MAX], pre_t[CO_LANES_MAX];
+} co_lane_enc_job;
+
+static int co_encode_one_slot(pk_cohere *lane, const pk_audio *x, pk_lock *io_lock, pk_seg seg,
+                              size_t chunk_idx, co_slot *s, const uint32_t *prompt, float *pcm,
+                              double *t_mel, double *t_enc, double *t_cross, double *t_pre) {
+    const pk_model *m = lane->m;
+    const pk_coherew *w = lane->w;
+    const size_t cn = (size_t)(seg.end - seg.start);
+    s->chunk_idx = chunk_idx;
+    s->seg = seg;
+    s->A = 0;
+    s->n_ids = 0;
+    s->active = 0;
+    if (cn > (size_t)CO_MAX_CHUNK_S * m->sample_rate)
+        return -1;
+    if (io_lock)
+        pk_lock_take(io_lock);
+    const int rrc = pk_audio_read(x, seg.start, pcm, cn);
+    if (io_lock)
+        pk_lock_give(io_lock);
+    if (rrc)
+        return -1;
+    double t0 = pk_os_now();
+    const long T = co_mel(lane, pcm, cn);
+    *t_mel += pk_os_now() - t0;
+    if (T < 0 || co_slot_save_feat(s, lane->feat, (uint32_t)T, m->n_mels))
+        return -1;
+    lane->T = (uint32_t)T;
+    if (T == 0)
+        return 0;
+    t0 = pk_os_now();
+    if (co_encode(lane, (uint32_t)T))
+        return -1;
+    *t_enc += pk_os_now() - t0;
+    if (!lane->A)
+        return 0;
+    if (w->has_align && co_slot_save_taps(s, lane->hc, lane->hb, lane->A, m->d_model))
+        return -1;
+    t0 = pk_os_now();
+    if (co_slot_cross(lane, s, lane->x, lane->A))
+        return -1;
+    *t_cross += pk_os_now() - t0;
+    const double pre_before = lane->times.prefill;
+    if (co_slot_prefill(lane, s, prompt, CO_PROMPT))
+        return -1;
+    *t_pre += lane->times.prefill - pre_before;
+    return 0;
+}
+
+static void co_enc_lane_item(void *arg, int it, int th) {
+    (void)th;
+    co_lane_enc_job *j = arg;
+    pk_cohere *lane = it == 0 ? j->c : j->c->lanes[it];
+    float *pcm = j->pcm_all + (size_t)it * j->longest;
+    for (;;) {
+        if (atomic_load_explicit(&j->failed, memory_order_relaxed))
+            break;
+        const size_t k = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (k >= j->nb)
+            break;
+        if (co_encode_one_slot(lane, j->x, j->io_lock, j->segs[j->base + k], j->base + k,
+                               &j->slots[k], j->prompt, pcm,
+                               &j->mel_t[it], &j->enc_t[it], &j->cross_t[it], &j->pre_t[it])) {
+            atomic_store_explicit(&j->failed, 1, memory_order_relaxed);
+            break;
+        }
+    }
+}
+
+static int co_lanes_ready(pk_cohere *c, int L) {
+    if (!c->lane_drive && !(c->lane_drive = pk_pool_new(CO_LANES_MAX)))
+        return 1;
+    const int cap = (c->nth + 1) / 2;
+    for (int j = 1; j < L; j++) {
+        if (!c->lanes[j]) {
+            c->lanes[j] = pk_cohere_new(c->m, cap > 0 ? cap : 1);
+            if (!c->lanes[j])
+                return j;
+            c->lanes[j]->gpu_mode = PK_GPU_MODE_OFF;
+            c->lanes[j]->gpu_tried = 1;
+        }
+    }
+    return L;
+}
+
 static int co_run_chunks_batch(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
                                const pk_cohere_opts *o, int B, co_chunk_done_fn fn, void *arg) {
     uint32_t prompt[CO_PROMPT];
@@ -1471,65 +1608,99 @@ static int co_run_chunks_batch(pk_cohere *c, const pk_audio *x, const pk_seg *se
         if (cn > longest)
             longest = cn;
     }
-    float *pcm = malloc(longest * sizeof *pcm);
-    if (!pcm)
-        return -1;
     co_slot *slots = co_ensure_slots(c, B);
-    if (!slots) {
-        free(pcm);
+    if (!slots)
         return -1;
-    }
-    const pk_model *m = c->m;
     const pk_coherew *w = c->w;
     int rc = 0;
+    float *pcm_all = NULL;
+    size_t pcm_lanes = 0;
 
     for (size_t base = 0; base < n && !rc; base += (size_t)B) {
         const size_t nb = n - base < (size_t)B ? n - base : (size_t)B;
-        /* 1. Encode, cross-project, and prefill each chunk in this wave. */
-        for (size_t k = 0; k < nb && !rc; k++) {
-            co_slot *s = &slots[k];
-            const pk_seg seg = segs[base + k];
-            const size_t cn = (size_t)(seg.end - seg.start);
-            s->chunk_idx = base + k;
-            s->seg = seg;
-            s->A = 0;
-            s->n_ids = 0;
-            s->active = 0;
-            if (cn > (size_t)CO_MAX_CHUNK_S * m->sample_rate || pk_audio_read(x, seg.start, pcm, cn)) {
-                rc = -1;
-                break;
+        /* 1. Encode, cross-project, and prefill chunks in this wave.
+         * With L >= 2 lanes, distribute all c->nth threads across L independent
+         * chunk lanes pulling from an atomic queue: eliminates cross-CCD and
+         * hybrid-core barrier stalls without needing a single-chunk race. */
+        int L = nb >= 2 ? co_lanes_pick(c, nb) : 1;
+        if (L > 1)
+            L = co_lanes_ready(c, L);
+        if (pcm_lanes < (size_t)L) {
+            float *np = malloc((size_t)L * longest * sizeof *np);
+            if (!np) {
+                if (pcm_lanes >= 1) {
+                    L = 1;
+                } else {
+                    rc = -1;
+                    break;
+                }
+            } else {
+                free(pcm_all);
+                pcm_all = np;
+                pcm_lanes = (size_t)L;
             }
-            double t0 = pk_os_now();
-            const long T = co_mel(c, pcm, cn);
-            c->times.mel += pk_os_now() - t0;
-            if (T < 0 || co_slot_save_feat(s, c->feat, (uint32_t)T, m->n_mels)) {
-                rc = -1;
-                break;
+        }
+        if (L > 1) {
+            pk_lock *io_lock = pk_lock_new();
+            if (!io_lock) {
+                L = 1;
+            } else {
+                const int save_wide = c->wide, save_dec = c->dec_wide, save_tune = c->tune_hybrid;
+                const double pre0 = c->times.prefill;
+                c->tune_hybrid = 0;
+                for (int j = 0; j < L; j++) {
+                    pk_cohere *ln = j == 0 ? c : c->lanes[j];
+                    const int sw = co_lane_share(c->nth, j, L);
+                    ln->wide = sw;
+                    ln->dec_wide = sw;
+                    pk_pool_set_active(ln->pool, sw);
+                }
+                co_lane_enc_job ej = {
+                    .c = c, .x = x, .segs = segs, .slots = slots, .prompt = prompt,
+                    .pcm_all = pcm_all, .longest = longest, .base = base, .nb = nb,
+                    .io_lock = io_lock,
+                };
+                atomic_init(&ej.next, 0);
+                atomic_init(&ej.failed, 0);
+                const double wt0 = pk_os_now();
+                pk_pool_set_active(c->lane_drive, L);
+                pk_pool_run(c->lane_drive, co_enc_lane_item, &ej, L);
+                const double wall = pk_os_now() - wt0;
+                c->wide = save_wide;
+                c->dec_wide = save_dec;
+                c->tune_hybrid = save_tune;
+                pk_pool_set_active(c->pool, save_wide);
+                pk_lock_free(io_lock);
+                if (atomic_load(&ej.failed)) {
+                    rc = -1;
+                    break;
+                }
+                double sm = 0, se = 0, sc = 0, sp = 0;
+                for (int j = 0; j < L; j++) {
+                    sm += ej.mel_t[j];
+                    se += ej.enc_t[j];
+                    sc += ej.cross_t[j];
+                    sp += ej.pre_t[j];
+                }
+                const double tot = sm + se + sc + sp;
+                const double scale = tot > 0.0 ? wall / tot : 0.0;
+                c->times.mel += sm * scale;
+                c->times.encoder += se * scale;
+                c->times.cross += sc * scale;
+                c->times.prefill = pre0 + sp * scale;
             }
-            c->T = (uint32_t)T;
-            if (T == 0)
-                continue;
-            t0 = pk_os_now();
-            if (co_encode(c, (uint32_t)T)) {
-                rc = -1;
-                break;
-            }
-            c->times.encoder += pk_os_now() - t0;
-            if (!c->A)
-                continue;
-            if (w->has_align && co_slot_save_taps(s, c->hc, c->hb, c->A, m->d_model)) {
-                rc = -1;
-                break;
-            }
-            t0 = pk_os_now();
-            if (co_slot_cross(c, s, c->x, c->A)) {
-                rc = -1;
-                break;
-            }
-            c->times.cross += pk_os_now() - t0;
-            if (co_slot_prefill(c, s, prompt, CO_PROMPT)) {
-                rc = -1;
-                break;
+        }
+        if (L == 1 && !rc) {
+            for (size_t k = 0; k < nb && !rc; k++) {
+                double tm = 0, te = 0, tc = 0, tp = 0;
+                if (co_encode_one_slot(c, x, NULL, segs[base + k], base + k, &slots[k], prompt,
+                                       pcm_all, &tm, &te, &tc, &tp)) {
+                    rc = -1;
+                    break;
+                }
+                c->times.mel += tm;
+                c->times.encoder += te;
+                c->times.cross += tc;
             }
         }
         /* 2. Decode all chunks in this wave together until every one finishes. */
@@ -1557,7 +1728,7 @@ static int co_run_chunks_batch(pk_cohere *c, const pk_audio *x, const pk_seg *se
         }
     }
 
-    free(pcm);
+    free(pcm_all);
     return rc;
 }
 

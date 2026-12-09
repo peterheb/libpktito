@@ -186,11 +186,23 @@ typedef struct {
     int active, state;         /* state: 0 free, 1 decoding, 2 done */
 } co_slot;
 
+#define CO_LANES_MAX 4
+
 struct pk_cohere {
     const pk_model *m;
     const pk_coherew *w;
     pk_pool *pool;
-    int nth;
+    int nth;                       /* pool capacity (threads allocated) */
+    int wide;                      /* active worker count for single-chunk encoder */
+    int fast_nth;                  /* non-slowest core count (when hybrid and > 1) */
+    int dec_wide;                  /* active worker count for batched decode (0 until raced) */
+    int tune_hybrid;               /* 1 until first single-chunk encode races fast_nth vs nth */
+    double dec_took[2][CO_TOK_RACE];   /* batched decode race: all cores vs fast cores */
+    uint32_t dec_n[2];
+    uint32_t dec_race_nrun;        /* active batch size during dec_wide race */
+    int dec_warm;                  /* warmup steps completed for dec_wide race */
+    pk_pool *lane_drive;           /* driver pool for parallel CPU encoder lanes */
+    struct pk_cohere *lanes[CO_LANES_MAX]; /* lanes[1..L-1] helper transcribers */
 #ifdef PK_ANE
     struct pk_ane *ane;            /* borrowed from pk_asr or caller; not freed here */
     float *ane_x;                  /* [Te][D] when encoder runs on ANE (avoids CPU ebuf) */

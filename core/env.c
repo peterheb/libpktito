@@ -28,6 +28,7 @@ static const struct {
     { "PKTITO_ANE_INFLIGHT", 1, 4, NULL, "the predictions in flight, 1 to 4" },
     { "PKTITO_ANE_LOG", 1, 1, NULL, "1" },
     { "PKTITO_COHERE_BATCH", 1, 16, NULL, "the chunks decoded together, 1 to 16" },
+    { "PKTITO_COHERE_LANES", 1, 4, NULL, "the chunks encoded together on CPU, 1 to 4" },
     { "PKTITO_QNN_CHECK", 1, 1, NULL, "1" },
     { "PKTITO_QNN_LOG", 1, 5, NULL, "a level of QNN's log, 1 (errors) to 5 (debug)" },
     { "PKTITO_QNN_PROFILE", 1, 1, "optrace", "1 or optrace" },
