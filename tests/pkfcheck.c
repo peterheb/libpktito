@@ -2536,7 +2536,7 @@ static void cohere_engine_cases(const pk_model *m, int deep) {
             || pk_asr_run(a, y, 16000, NULL, &got) < 0 || got.language
             || pk_asr_check(m, &xx, err, sizeof err) != -1 || !err[0] || caps.task != PK_TASK_ASR || !caps.streams
             || !caps.takes_language || strcmp(caps.family, "cohere-asr") || strlen(caps.id) != 64
-            || pk_asr_set_gpu(a, 1) != -1)
+            || pk_asr_set_gpu(a, 1) != 0 || pk_asr_set_gpu(a, 0) != 0 || pk_asr_set_gpu(a, 3) != -1)
             FAIL("what a Cohere model's transcriber takes and refuses");
         free(y);
         pk_asr_free(a);

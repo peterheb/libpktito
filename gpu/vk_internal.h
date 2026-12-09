@@ -17,9 +17,10 @@ enum {
 };
 
 enum {
-    PK_VK_PIPES_ASR  = 1,
-    PK_VK_PIPES_DIAR = 2,
-    PK_VK_PIPES_ALL  = 7
+    PK_VK_PIPES_ASR    = 1,
+    PK_VK_PIPES_DIAR   = 2,
+    PK_VK_PIPES_COHERE = 4,
+    PK_VK_PIPES_ALL    = 7
 };
 
 enum {
@@ -57,6 +58,9 @@ typedef struct { uint32_t T, D, freq_off, unused; }                             
 typedef struct { uint32_t T_stride, D, H, dk, bu_off, bv_off; float scale; uint32_t T0, T1, T2, T3; } pk_vk_pc_relattn;
 typedef struct { uint32_t T, D, H, dk; float scale; }                    pk_vk_pc_ropeattn;
 typedef struct { uint32_t A, B, C, mode; }                               pk_vk_pc_diarop;
+typedef struct { uint32_t T, N, mode; float f16_scale; }                 pk_vk_pc_swiglu;
+typedef struct { uint32_t T_stride, D, H, dk, qn_off, kn_off; float eps; uint32_t T0, T1, T2, T3; } pk_vk_pc_co_qk;
+typedef struct { uint32_t T_stride, D, H, dk; float scale; uint32_t T0, T1, T2, T3; }               pk_vk_pc_co_attn;
 
 /* Shared compute pipelines created once per logical device */
 typedef struct {
@@ -72,6 +76,9 @@ typedef struct {
     pk_vk_pipe rel_attn;
     pk_vk_pipe rope_attn;
     pk_vk_pipe diar_ops;
+    pk_vk_pipe cohere_swiglu;
+    pk_vk_pipe cohere_qknorm_rope;
+    pk_vk_pipe cohere_attn;
 } pk_vk_pipes;
 
 typedef struct {
@@ -219,10 +226,12 @@ float    pk_f16_to_f32(uint16_t h);
 void pk_vk_model_release(const pk_model *m);
 void pk_vk_parakeet_release(const pk_model *m);
 void pk_vk_diar_release(const pk_model *m);
+void pk_vk_cohere_release(const pk_model *m);
 
-/* Parakeet & Diarization encoder handles (implemented in vk_parakeet.c / vk_diar.c) */
-typedef struct pk_vk_asr  pk_vk_asr;
-typedef struct pk_vk_diar pk_vk_diar;
+/* Parakeet, Diarization, and Cohere encoder handles (vk_parakeet.c / vk_diar.c / vk_cohere.c) */
+typedef struct pk_vk_asr    pk_vk_asr;
+typedef struct pk_vk_diar   pk_vk_diar;
+typedef struct pk_vk_cohere pk_vk_cohere;
 
 #define PK_VK_ASR_MAX_BATCH 4
 
@@ -237,5 +246,15 @@ pk_vk_diar *pk_vk_diar_open(const pk_model *m, int mode, pk_gpu_info *info_out);
 void        pk_vk_diar_free(pk_vk_diar *g);
 int         pk_vk_diar_info(const pk_vk_diar *g, pk_gpu_info *out);
 int         pk_vk_diar_step(pk_vk_diar *g, const float *in, uint32_t T, float *prob_out);
+
+pk_vk_cohere *pk_vk_cohere_open(const pk_model *m, int mode, pk_gpu_info *info_out);
+void          pk_vk_cohere_free(pk_vk_cohere *g);
+int           pk_vk_cohere_info(const pk_vk_cohere *g, pk_gpu_info *out);
+uint32_t      pk_vk_cohere_encode(pk_vk_cohere *g, const float *feat, uint32_t T0,
+                                  float *x_out, float *hc_out, float *hb_out);
+int           pk_vk_cohere_encode_batch(pk_vk_cohere *g, uint32_t B, const float *const *feats,
+                                        const uint32_t *T0s, float *const *x_outs,
+                                        float *const *hc_outs, float *const *hb_outs,
+                                        uint32_t *T3_outs);
 
 #endif /* PK_VK_INTERNAL_H */

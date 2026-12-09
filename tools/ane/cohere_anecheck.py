@@ -16,12 +16,35 @@ import argparse
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from pktito_tools import wavio, wer  # noqa: E402
+from pktito_tools import wer  # noqa: E402
+
+
+def wav_duration(path):
+    with open(path, "rb") as f:
+        hdr = f.read(12)
+        if hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+            raise ValueError(f"not a WAV file: {path}")
+        sr = ba = 0
+        while True:
+            ch = f.read(8)
+            if len(ch) < 8:
+                break
+            cid, csz = ch[:4], struct.unpack("<I", ch[4:8])[0]
+            if cid == b"fmt ":
+                fmt = f.read(csz)
+                _, _, sr, _, ba = struct.unpack("<HHIIH", fmt[:14])
+            elif cid == b"data":
+                return (csz / ba) / sr if sr and ba else 0.0
+            else:
+                f.seek(csz + (csz & 1), 1)
+    return 0.0
+
 
 LANG_MAP = {
     "ls200": "en",
@@ -45,8 +68,7 @@ def load_corpus(dirs, max_sec):
                     continue
                 fn, ref = line.rstrip("\n").split("\t", 1)
                 wav = os.path.join(d, fn)
-                a, sr = wavio.read(wav)
-                dur = len(a) / sr
+                dur = wav_duration(wav)
                 if dur > max_sec:
                     skipped += 1
                     continue
@@ -66,11 +88,13 @@ def parse_words(s):
     return out
 
 
-def run_cocheck(model, rows, ref_ids_by_wav=None, encoder=None, threads="0"):
+def run_cocheck(model, rows, ref_ids_by_wav=None, encoder=None, gpu=False, threads="0"):
     cocheck = os.path.join(HERE, "..", "..", "tests", "cocheck")
     cmd = [cocheck, model, str(threads)]
     if encoder:
         cmd += ["--encoder", encoder]
+    if gpu:
+        cmd += ["--gpu"]
     manifest = "".join(
         "%s\t%s\t%s\n"
         % (
@@ -98,11 +122,18 @@ def run_cocheck(model, rows, ref_ids_by_wav=None, encoder=None, threads="0"):
     return got
 
 
+def wav_key(wav):
+    return os.path.join(os.path.basename(os.path.dirname(wav)), os.path.basename(wav))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("corpus", nargs="+")
     ap.add_argument("--encoder", default=None)
+    ap.add_argument(
+        "--gpu", action="store_true", help="run accelerated path via Vulkan --gpu"
+    )
     ap.add_argument("--base", default=None, help="cached CPU int8 run JSON")
     ap.add_argument("--max-sec", type=float, default=30.72)
     ap.add_argument("--threads", default="0")
@@ -120,16 +151,19 @@ def main():
     cpu = None
     if args.base and os.path.exists(args.base):
         with open(args.base, encoding="utf-8") as f:
-            cpu = json.load(f)
-        if not all(r["wav"] in cpu for r in rows):
-            cpu = None
+            raw_cpu = json.load(f)
+        by_rel = {wav_key(k): v for k, v in raw_cpu.items()}
+        if all(r["wav"] in raw_cpu for r in rows):
+            cpu = raw_cpu
+        elif all(wav_key(r["wav"]) in by_rel for r in rows):
+            cpu = {r["wav"]: by_rel[wav_key(r["wav"])] for r in rows}
     if cpu is None:
         print("running CPU int8 baseline...", flush=True)
         # First pass gets CPU tokens; second pass scores CPU tokens against CPU
         # so we have exact CPU logp and CPU word times on CPU's own tokens.
-        pass1 = run_cocheck(args.model, rows, None, None, args.threads)
+        pass1 = run_cocheck(args.model, rows, None, None, False, args.threads)
         ref_ids = {w: g["ids"] for w, g in pass1.items()}
-        cpu = run_cocheck(args.model, rows, ref_ids, None, args.threads)
+        cpu = run_cocheck(args.model, rows, ref_ids, None, False, args.threads)
         if args.base:
             with open(args.base, "w", encoding="utf-8") as f:
                 json.dump(cpu, f, ensure_ascii=False)
@@ -142,13 +176,13 @@ def main():
             flush=True,
         )
 
-    if not args.encoder:
+    if not args.encoder and not args.gpu:
         e0, n0 = wer.wer([(r["ref"], cpu[r["wav"]]["text"]) for r in rows])
         print("CPU int8 WER: %.2f%% (%d/%d)" % (100.0 * e0 / n0, e0, n0))
         return
 
     ref_ids = {r["wav"]: cpu[r["wav"]]["ids"] for r in rows}
-    acc = run_cocheck(args.model, rows, ref_ids, args.encoder, args.threads)
+    acc = run_cocheck(args.model, rows, ref_ids, args.encoder, args.gpu, args.threads)
 
     sets = list(dict.fromkeys(r["set"] for r in rows))
     print(

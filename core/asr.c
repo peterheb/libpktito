@@ -153,7 +153,7 @@ pk_asr *pk_asr_new(const pk_model *m, int threads) {
         c->m = m;
         c->pool = c->co->pool;
         c->nth = c->wide = c->fast = pk_cohere_threads(c->co);
-        c->gpu_mode = PK_GPU_MODE_OFF;
+        c->gpu_mode = PK_GPU_MODE_AUTO;
         return c;
     }
     pk_asr *a = transcriber(m, threads);
@@ -175,8 +175,10 @@ const pk_model *pk_asr_model(const pk_asr *a) { return a->m; }
 void pk_asr_set_fast_mode(pk_asr *a, int on) { a->qb64 = on != 0; }
 
 int pk_asr_ensure_gpu(pk_asr *a) {
-    if (!a || a->co || a->ane || a->qnn || a->gpu_mode == PK_GPU_MODE_OFF)
+    if (!a || a->ane || a->qnn || a->gpu_mode == PK_GPU_MODE_OFF)
         return 0;
+    if (a->co)
+        return pk_cohere_ensure_gpu(a->co);
     if (!a->gpu_tried) {
         a->gpu_tried = 1;
         a->gpu = pk_gpu_asr_open(a->m, a->gpu_mode, &a->gpu_info);
@@ -186,6 +188,10 @@ int pk_asr_ensure_gpu(pk_asr *a) {
 
 void pk_asr_drop_gpu(pk_asr *a, const char *reason) {
     if (!a) return;
+    if (a->co) {
+        pk_cohere_drop_gpu(a->co, reason);
+        return;
+    }
     if (a->gpu) {
         pk_gpu_asr_info(a->gpu, &a->gpu_info);
         pk_gpu_asr_free(a->gpu);
@@ -199,8 +205,11 @@ void pk_asr_drop_gpu(pk_asr *a, const char *reason) {
 
 int pk_asr_set_gpu(pk_asr *a, int mode) {
     if (!a) return -1;
-    if (a->co) return mode == PK_GPU_MODE_OFF ? 0 : -1;   /* the CPU's alone */
     if (mode < 0 || mode > 2) return -1;
+    if (a->co) {
+        a->gpu_mode = mode;
+        return pk_cohere_set_gpu(a->co, mode);
+    }
     if (a->gpu_mode != mode) {
         pk_gpu_asr_free(a->gpu);
         a->gpu = NULL;
@@ -224,6 +233,8 @@ int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
         }
         return 0;
     }
+    if (a->co)
+        return pk_cohere_gpu(a->co, out);
     if (a->gpu_mode == PK_GPU_MODE_OFF) {
         if (out) {
             memset(out, 0, sizeof *out);

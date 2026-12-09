@@ -3113,8 +3113,6 @@ static int cohere_chunk(void *arg, const pk_cohere_chunk *c) {
  * transcriber's, as any recognizer's. */
 static int cohere(const opts *o, pk_model *m) {
     const int bench = 1;
-    if (o->dev == DEV_GPU)
-        bad("%s has no Vulkan GPU encoder yet", pk_model_name(m));
     if (o->language && !pk_cohere_language(m, o->language))
         bad("--language %s: this model takes one of %s, or none for it to tell", o->language,
             pk_model_meta(m, "languages"));
@@ -3128,10 +3126,22 @@ static int cohere(const opts *o, pk_model *m) {
     if (!c)
         die("out of memory");
     const char *enc_name = NULL;
+    pk_gpu_info gi = { 0 };
+    int on_gpu = 0;
 #ifdef PK_ANE
     pk_ane *ane = NULL;
 #endif
-    if (o->dev != DEV_CPU) {
+    if (o->dev == DEV_CPU || o->dev == DEV_GPU) {
+        if (!pk_model_has_encoder(m))
+            die("%s: %s is a slim model file, whose only encoder is an NPU's",
+                o->dev == DEV_CPU ? "--cpu" : "--gpu", model_path);
+        pk_cohere_set_gpu(c, o->dev == DEV_CPU ? 0 : 2);
+        if (o->dev == DEV_GPU) {
+            on_gpu = pk_cohere_gpu_open(c, &gi);
+            if (!on_gpu)
+                die("--gpu: no GPU runs the encoder here: %s", gi.reason[0] ? gi.reason : "none found");
+        }
+    } else {
         char here[4608], err[512];
         const ed_edition *e = NULL;
         const char *npu = o->npu;
@@ -3153,9 +3163,9 @@ static int cohere(const opts *o, pk_model *m) {
             (void)err;
             die("%s: this pktito was built without ANE=1", npu);
 #endif
+        } else {
+            on_gpu = pk_cohere_gpu_open(c, &gi);
         }
-    } else if (!pk_model_has_encoder(m)) {
-        die("--cpu: %s is a slim model file, whose only encoder is an NPU's", model_path);
     }
     int rc = 0;
     if (bench) {
@@ -3181,10 +3191,14 @@ static int cohere(const opts *o, pk_model *m) {
             }
         }
         const double audio = (double)n / pk_model_rate(m);
+        on_gpu = pk_cohere_gpu(c, &gi);
+        gpu_held(o, on_gpu, &gi);
         printf("model     %s\n", pk_model_name(m));
         printf("backend   %s, %d threads\n", pk_backend(), pk_cohere_threads(c));
         if (enc_name)
             printf("encoder   Apple's Neural Engine (%s)\n", enc_name);
+        else if (on_gpu)
+            printf("encoder   %s (%s, %s)\n", gi.device, gi.api, gi.tier);
         printf("audio     %.2f s, %zu chunks of %.2f s in all, %zu tokens\n", audio, out.chunks, out.audio,
                out.tokens);
         printf("time      %.3f s, best of 3: %.1fx real time\n", best, audio / best);
@@ -3285,8 +3299,6 @@ int main(int argc, char **argv) {
                 bad("%s has no times for its words: --srt and --vtt need them", pk_model_name(m));
             if (o.stream && !caps.streams)
                 bad("%s does not hear a recording as it arrives: --stream is not for it", pk_model_name(m));
-            if (pk_model_cohere(m) && o.dev == DEV_GPU)
-                bad("%s has no Vulkan GPU encoder yet", pk_model_name(m));
             if (caps.max_chunk_s > 0 && o.max_chunk > caps.max_chunk_s)
                 bad("--max-chunk %g: %s hears %g s at most", o.max_chunk, pk_model_name(m), caps.max_chunk_s);
             rc = !strcmp(o.cmd, "bench") ? bench(&o, m)

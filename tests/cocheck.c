@@ -50,19 +50,33 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cocheck: %s: %s\n", argv[1], m ? "not a Cohere model" : err);
         return 1;
     }
-    int labels = 0, words = 0, threads = 0;
+    int labels = 0, words = 0, threads = 0, use_gpu = 0;
     const char *encoder = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--labels"))
             labels = 1;
         else if (!strcmp(argv[i], "--words"))
             words = 1;
+        else if (!strcmp(argv[i], "--gpu"))
+            use_gpu = 1;
+        else if (!strcmp(argv[i], "--cpu"))
+            use_gpu = 0;
         else if (!strcmp(argv[i], "--encoder") && i + 1 < argc)
             encoder = argv[++i];
         else
             threads = atoi(argv[i]);
     }
     pk_cohere *c = pk_cohere_new(m, threads);
+    if (use_gpu) {
+        pk_gpu_info gi;
+        pk_cohere_set_gpu(c, PK_GPU_MODE_FORCE);
+        if (!pk_cohere_gpu_open(c, &gi)) {
+            fprintf(stderr, "cocheck: --gpu: %s\n", gi.reason[0] ? gi.reason : "no GPU available");
+            return 1;
+        }
+    } else {
+        pk_cohere_set_gpu(c, PK_GPU_MODE_OFF);
+    }
 #ifdef PK_ANE
     pk_ane *ane = NULL;
     if (encoder) {

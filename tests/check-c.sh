@@ -108,8 +108,8 @@ fi
 f=models/cohere-transcribe-2.0-nano.pkf
 if [ ! -f $f ]; then echo "test.wav: no $f - skipped"
 else
-  ./pktito-c -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
-    && ./pktito-c -t 1 -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
+  ./pktito-c --cpu -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
+    && ./pktito-c --cpu -t 1 -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
     && echo "test.wav: Cohere nano's document is ref's, every word and time" \
     || { echo "test.wav: FAIL - Cohere nano's subtitles differ from tests/data/test.cohere-nano.json"; exit 1; }
   # Words of text without spaces, from nano's own tokens for two of FLEURS's
@@ -249,6 +249,18 @@ if [ "$gpu_runs" = 1 ]; then
     && [ "$gdiff" -le 8 ] \
     && echo "test.wav: --gpu stable 3/3 and within CPU ref ($gdiff word lines)" \
     || { rm -f $g-*; echo "test.wav: FAIL - --gpu transcript unstable or diverged from CPU"; exit 1; }
+  cf=models/cohere-transcribe-2.0-nano.pkf
+  if [ -f "$cf" ]; then
+    ./pktito-c --cpu -m "$cf" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-ccpu.w \
+      && ./pktito-c --gpu --json -m "$cf" tests/data/test.wav > $g-cg1.json \
+      && ./pktito-c --gpu --json -m "$cf" tests/data/test.wav > $g-cg2.json && cmp -s $g-cg1.json $g-cg2.json \
+      && ./pktito-c --gpu --json -m "$cf" tests/data/test.wav > $g-cg3.json && cmp -s $g-cg1.json $g-cg3.json \
+      && ./pktito-c --gpu -m "$cf" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-cgpu.w \
+      && cgdiff=$(diff -u $g-ccpu.w $g-cgpu.w | grep -c '^[+-][^+-]' || true) \
+      && [ "$cgdiff" -le 8 ] \
+      && echo "test.wav: Cohere nano --gpu stable 3/3 and within CPU ref ($cgdiff word lines)" \
+      || { rm -f $g-*; echo "test.wav: FAIL - Cohere nano --gpu transcript unstable or diverged from CPU"; exit 1; }
+  fi
 fi
 rm -f $g-*
 # a minute of two LibriSpeech readers in conversation: the diarizer's

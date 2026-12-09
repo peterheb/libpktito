@@ -32,6 +32,8 @@
  * climb would start from").
  */
 #include "cohere.h"
+#include "env.h"
+#include "gpu.h"
 #include "kernels.h"
 #include "mel.h"
 #include "os.h"
@@ -42,6 +44,7 @@
 #endif
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -404,6 +407,23 @@ int co_encode(pk_cohere *c, uint32_t T0) {
 #endif
     if (m->encoder_coreml)
         return -1;
+    if (pk_cohere_ensure_gpu(c)) {
+        if (co_grow((void **)&c->gpu_x, &c->gpu_x_cap, (size_t)T3 * D * sizeof(float)))
+            return -1;
+        const uint32_t Te = pk_gpu_cohere_encode(c->gpu, c->feat, T0, c->gpu_x,
+                                                 w->has_align ? c->hc : NULL,
+                                                 w->has_align ? c->hb : NULL);
+        if (Te) {
+            if (!pk_env_on("PKTITO_GPU_CHECK")) {
+                c->x = c->gpu_x;
+                c->A = Te;
+                return 0;
+            }
+            /* PKTITO_GPU_CHECK=1: also run CPU encoder below and print cosine */
+        } else {
+            pk_cohere_drop_gpu(c, "GPU encode failed");
+        }
+    }
     if (room(c, T3))
         return -1;
     sub_job sj = { c, T0, T1, T2, T3 };
@@ -430,6 +450,21 @@ int co_encode(pk_cohere *c, uint32_t T0) {
             memcpy(c->hb, c->x, (size_t)T3 * D * sizeof(float));
     }
     co_rms_rows(c, c->x, c->x, T3, D, w->enc_norm, w->rms_eps);
+    if (c->gpu && pk_env_on("PKTITO_GPU_CHECK")) {
+        double dot = 0.0, na = 0.0, nb = 0.0, maxd = 0.0;
+        const size_t cnt = (size_t)T3 * D;
+        for (size_t k = 0; k < cnt; k++) {
+            double g = c->gpu_x[k], r = c->x[k];
+            dot += g * r;
+            na += g * g;
+            nb += r * r;
+            double d = fabs(g - r);
+            if (d > maxd) maxd = d;
+        }
+        double cosv = (na > 0.0 && nb > 0.0) ? dot / (sqrt(na) * sqrt(nb)) : 0.0;
+        fprintf(stderr, "cohere gpu check: T3=%u cos=%.7f max_abs=%.4g\n", T3, cosv, maxd);
+        memcpy(c->x, c->gpu_x, cnt * sizeof(float));
+    }
     c->A = T3;
     return 0;
 }

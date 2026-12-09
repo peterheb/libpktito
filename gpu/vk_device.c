@@ -619,6 +619,9 @@ static void free_pipes_locked(pk_vk_ctx *c) {
     pk_vk_pipe_free(c, &c->pipes.rel_attn);
     pk_vk_pipe_free(c, &c->pipes.rope_attn);
     pk_vk_pipe_free(c, &c->pipes.diar_ops);
+    pk_vk_pipe_free(c, &c->pipes.cohere_swiglu);
+    pk_vk_pipe_free(c, &c->pipes.cohere_qknorm_rope);
+    pk_vk_pipe_free(c, &c->pipes.cohere_attn);
     c->pipes.ready = 0;
 }
 
@@ -648,13 +651,15 @@ int pk_vk_ensure_model_pipes(pk_vk_ctx *c, int which, int tier) {
     if (ok && !c->pipes.quant_cast.pipe
         && pk_vk_pipe_create(c, &c->pipes.quant_cast, pk_spv_quant_cast, sizeof pk_spv_quant_cast,
                              3, sizeof(pk_vk_pc_qcast), 0) != 0) ok = 0;
-    if (which & PK_VK_PIPES_ASR) {
+    if (which & (PK_VK_PIPES_ASR | PK_VK_PIPES_COHERE)) {
         if (ok && !c->pipes.conv3x3s2.pipe
             && pk_vk_pipe_create(c, &c->pipes.conv3x3s2, pk_spv_conv3x3s2, sizeof pk_spv_conv3x3s2,
                                  3, sizeof(pk_vk_pc_conv2d), 0) != 0) ok = 0;
         if (ok && !c->pipes.conv_glu_dw.pipe
             && pk_vk_pipe_create(c, &c->pipes.conv_glu_dw, pk_spv_conv_glu_dw, sizeof pk_spv_conv_glu_dw,
                                  5, sizeof(pk_vk_pc_gludw), 0) != 0) ok = 0;
+    }
+    if (which & PK_VK_PIPES_ASR) {
         if (ok && !c->pipes.pos_emb.pipe
             && pk_vk_pipe_create(c, &c->pipes.pos_emb, pk_spv_pos_emb, sizeof pk_spv_pos_emb,
                                  2, sizeof(pk_vk_pc_pos), 0) != 0) ok = 0;
@@ -669,6 +674,17 @@ int pk_vk_ensure_model_pipes(pk_vk_ctx *c, int which, int tier) {
         if (ok && !c->pipes.diar_ops.pipe
             && pk_vk_pipe_create(c, &c->pipes.diar_ops, pk_spv_diar_ops, sizeof pk_spv_diar_ops,
                                  2, sizeof(pk_vk_pc_diarop), 0) != 0) ok = 0;
+    }
+    if (which & PK_VK_PIPES_COHERE) {
+        if (ok && !c->pipes.cohere_swiglu.pipe
+            && pk_vk_pipe_create(c, &c->pipes.cohere_swiglu, pk_spv_cohere_swiglu, sizeof pk_spv_cohere_swiglu,
+                                 5, sizeof(pk_vk_pc_swiglu), 0) != 0) ok = 0;
+        if (ok && !c->pipes.cohere_qknorm_rope.pipe
+            && pk_vk_pipe_create(c, &c->pipes.cohere_qknorm_rope, pk_spv_cohere_qknorm_rope, sizeof pk_spv_cohere_qknorm_rope,
+                                 5, sizeof(pk_vk_pc_co_qk), 0) != 0) ok = 0;
+        if (ok && !c->pipes.cohere_attn.pipe
+            && pk_vk_pipe_create(c, &c->pipes.cohere_attn, pk_spv_cohere_attn, sizeof pk_spv_cohere_attn,
+                                 4, sizeof(pk_vk_pc_co_attn), 0) != 0) ok = 0;
     }
     if (ok && which == PK_VK_PIPES_ALL) c->pipes.ready = 1;
     vk_unlock();
@@ -1748,4 +1764,5 @@ pk_vk_ctx *pk_vk_acquire(int mode, pk_gpu_info *info_out) {
 void pk_vk_model_release(const pk_model *m) {
     pk_vk_parakeet_release(m);
     pk_vk_diar_release(m);
+    pk_vk_cohere_release(m);
 }

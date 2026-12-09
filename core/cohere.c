@@ -17,6 +17,7 @@
 #endif
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -249,12 +250,19 @@ pk_cohere *pk_cohere_new(const pk_model *m, int threads) {
             pk_cohere_free(c);
             return NULL;
         }
+    c->gpu_mode = PK_GPU_MODE_AUTO;
     return c;
 }
+
+static void co_gpu_gb_free(void *p);
 
 void pk_cohere_free(pk_cohere *c) {
     if (!c)
         return;
+    pk_gpu_cohere_free(c->gpu);
+    pk_pool_free(c->gpu_pool);
+    co_gpu_gb_free(c->gpu_gb);
+    free(c->gpu_x);
     if (c->pool)
         pk_pool_free(c->pool);
     for (int i = 0; c->tws && i < c->nth; i++) {
@@ -284,6 +292,89 @@ void pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out) { *out = c->t
 #ifdef PK_ANE
 void pk_cohere_set_ane(pk_cohere *c, struct pk_ane *e) { c->ane = e; }
 #endif
+
+int pk_cohere_ensure_gpu(pk_cohere *c) {
+    if (!c || c->gpu_mode == PK_GPU_MODE_OFF)
+        return 0;
+#ifdef PK_ANE
+    if (c->ane)
+        return 0;
+#endif
+    if (!c->gpu_tried) {
+        c->gpu_tried = 1;
+        c->gpu = pk_gpu_cohere_open(c->m, c->gpu_mode, &c->gpu_info);
+    }
+    return c->gpu != NULL;
+}
+
+void pk_cohere_drop_gpu(pk_cohere *c, const char *reason) {
+    if (!c)
+        return;
+    if (c->gpu) {
+        pk_gpu_cohere_info(c->gpu, &c->gpu_info);
+        pk_gpu_cohere_free(c->gpu);
+        c->gpu = NULL;
+    }
+    c->gpu_tried = 1;
+    c->gpu_info.status = PK_GPU_REJECTED;
+    snprintf(c->gpu_info.reason, sizeof c->gpu_info.reason, "%s",
+             reason ? reason : "GPU encode failed");
+}
+
+int pk_cohere_set_gpu(pk_cohere *c, int mode) {
+    if (!c || mode < 0 || mode > 2)
+        return -1;
+    if (c->gpu_mode != mode) {
+        pk_gpu_cohere_free(c->gpu);
+        c->gpu = NULL;
+        c->gpu_tried = 0;
+        memset(&c->gpu_info, 0, sizeof c->gpu_info);
+        c->gpu_mode = mode;
+    }
+    return 0;
+}
+
+int pk_cohere_gpu(const pk_cohere *c, pk_gpu_info *out) {
+    if (!c) {
+        if (out)
+            pk_gpu_probe(out);
+        return 0;
+    }
+#ifdef PK_ANE
+    if (c->ane) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_OFF;
+            snprintf(out->reason, sizeof out->reason, "using explicit NPU encoder");
+        }
+        return 0;
+    }
+#endif
+    if (c->gpu_mode == PK_GPU_MODE_OFF) {
+        if (out) {
+            memset(out, 0, sizeof *out);
+            out->status = PK_GPU_OFF;
+            snprintf(out->reason, sizeof out->reason, "off: the caller's mode");
+        }
+        return 0;
+    }
+    if (c->gpu)
+        return pk_gpu_cohere_info(c->gpu, out);
+    if (c->gpu_tried) {
+        if (out)
+            *out = c->gpu_info;
+        return 0;
+    }
+    if (out)
+        pk_gpu_probe(out);
+    return 0;
+}
+
+int pk_cohere_gpu_open(pk_cohere *c, pk_gpu_info *out) {
+    if (c)
+        pk_cohere_ensure_gpu(c);
+    return pk_cohere_gpu(c, out);
+}
 
 void pk_cohere_defaults(pk_cohere_opts *o) {
     o->language = NULL;
@@ -906,6 +997,448 @@ static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs
 }
 #endif
 
+/* Batched GPU encoder overlapped with continuous-batching CPU decoder:
+ * a single background thread (c->gpu_pool) encodes up to max_gb (<= 4) chunks
+ * per Vulkan submit while all c->nth CPU cores decode up to B (<= 16 nano /
+ * 8 2B) active chunks in lockstep. Chunks join the decoder batch as soon as
+ * their GPU batch completes and emit in order upon EOS. */
+typedef struct {
+    pk_gpu_cohere *gpu;
+    int has_align;
+    uint32_t B;
+    size_t chunk_idx[PK_GPU_ASR_MAX_BATCH];
+    pk_seg seg[PK_GPU_ASR_MAX_BATCH];
+    uint32_t T0[PK_GPU_ASR_MAX_BATCH];
+    uint32_t Te[PK_GPU_ASR_MAX_BATCH];
+    float *feat[PK_GPU_ASR_MAX_BATCH];
+    float *x[PK_GPU_ASR_MAX_BATCH];
+    float *hc[PK_GPU_ASR_MAX_BATCH];
+    float *hb[PK_GPU_ASR_MAX_BATCH];
+    size_t feat_cap[PK_GPU_ASR_MAX_BATCH];
+    size_t x_cap[PK_GPU_ASR_MAX_BATCH];
+    size_t tap_cap[PK_GPU_ASR_MAX_BATCH];
+    int failed;
+    _Atomic int done;
+} co_gpu_batch;
+
+static void co_gpu_batch_free(co_gpu_batch *b) {
+    for (int k = 0; k < PK_GPU_ASR_MAX_BATCH; k++) {
+        free(b->feat[k]);
+        free(b->x[k]);
+        free(b->hc[k]);
+        free(b->hb[k]);
+    }
+}
+
+static void co_gpu_gb_free(void *p) {
+    if (!p)
+        return;
+    co_gpu_batch *gb = p;
+    co_gpu_batch_free(&gb[0]);
+    co_gpu_batch_free(&gb[1]);
+    free(gb);
+}
+
+static void co_gpu_batch_run(void *arg) {
+    co_gpu_batch *b = arg;
+    if (b->B == 1u && b->T0[0] == 0u) {
+        b->Te[0] = 0u;
+        b->failed = 0;
+    } else {
+        const float *feats[PK_GPU_ASR_MAX_BATCH] = { 0 };
+        for (uint32_t k = 0; k < b->B; k++)
+            feats[k] = b->feat[k];
+        if (pk_gpu_cohere_encode_batch(b->gpu, b->B, feats, b->T0, b->x,
+                                       b->has_align ? b->hc : NULL,
+                                       b->has_align ? b->hb : NULL, b->Te) != 0)
+            b->failed = 1;
+    }
+    atomic_store_explicit(&b->done, 1, memory_order_release);
+}
+
+static int co_gpu_batch_max(const pk_cohere *c, int B) {
+    int gb = pk_env_int("PKTITO_GPU_BATCH", 0);
+    if (!gb) {
+        pk_gpu_info gi;
+        pk_cohere_gpu(c, &gi);
+        gb = (strstr(gi.driver, "(unified)") != NULL && gi.gpu_gmac < 4000.0) ? 1 : PK_GPU_ASR_MAX_BATCH;
+    }
+    if (gb < 1)
+        gb = 1;
+    if (gb > PK_GPU_ASR_MAX_BATCH)
+        gb = PK_GPU_ASR_MAX_BATCH;
+    if (gb > B)
+        gb = B;
+    return gb;
+}
+
+static uint32_t co_gpu_pick_batch(const pk_model *m, const pk_seg *segs, size_t n, size_t at,
+                                  int max_gb, uint32_t *T0s) {
+    const uint32_t t0 = (uint32_t)pk_mel_frames(m, (size_t)(segs[at].end - segs[at].start));
+    T0s[0] = t0;
+    if (t0 == 0)
+        return 1;
+    uint32_t tmin = t0, tmax = t0, nb = 1;
+    while ((int)nb < max_gb && at + nb < n) {
+        const uint32_t tk = (uint32_t)pk_mel_frames(m, (size_t)(segs[at + nb].end - segs[at + nb].start));
+        if (tk == 0)
+            break;
+        const uint32_t nmin = tk < tmin ? tk : tmin;
+        const uint32_t nmax = tk > tmax ? tk : tmax;
+        if (nmin * 3u < nmax)
+            break;
+        T0s[nb++] = tk;
+        tmin = nmin;
+        tmax = nmax;
+    }
+    return nb;
+}
+
+static int co_gpu_launch(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                         size_t *gpu_sent, int max_gb, float *pcm, size_t longest,
+                         co_gpu_batch *b) {
+    const pk_model *m = c->m;
+    const pk_coherew *w = c->w;
+    const size_t at = *gpu_sent;
+    b->B = co_gpu_pick_batch(m, segs, n, at, max_gb, b->T0);
+    b->gpu = c->gpu;
+    b->has_align = w->has_align;
+    b->failed = 0;
+    atomic_store_explicit(&b->done, 0, memory_order_relaxed);
+    for (uint32_t k = 0; k < b->B; k++) {
+        const pk_seg seg = segs[at + k];
+        const size_t cn = (size_t)(seg.end - seg.start);
+        b->chunk_idx[k] = at + k;
+        b->seg[k] = seg;
+        b->Te[k] = 0;
+        if (cn > (size_t)CO_MAX_CHUNK_S * m->sample_rate || cn > longest || pk_audio_read(x, seg.start, pcm, cn))
+            return -1;
+        const double t0 = pk_os_now();
+        const long T = co_mel(c, pcm, cn);
+        c->times.mel += pk_os_now() - t0;
+        if (T < 0)
+            return -1;
+        b->T0[k] = (uint32_t)T;
+        if (T == 0)
+            continue;
+        const uint32_t T3 = pk_enc_frames((uint32_t)T);
+        const size_t fbytes = (size_t)T * m->n_mels * sizeof(float);
+        const size_t xbytes = (size_t)T3 * m->d_model * sizeof(float);
+        if (co_grow((void **)&b->feat[k], &b->feat_cap[k], fbytes))
+            return -1;
+        memcpy(b->feat[k], c->feat, fbytes);
+        if (xbytes > b->x_cap[k]) {
+            float *nx = co_alloc(xbytes);
+            if (!nx)
+                return -1;
+            free(b->x[k]);
+            b->x[k] = nx;
+            b->x_cap[k] = xbytes;
+        }
+        if (w->has_align && xbytes > b->tap_cap[k]) {
+            float *nhc = co_alloc(xbytes);
+            float *nhb = co_alloc(xbytes);
+            if (!nhc || !nhb) {
+                free(nhc), free(nhb);
+                return -1;
+            }
+            free(b->hc[k]), free(b->hb[k]);
+            b->hc[k] = nhc;
+            b->hb[k] = nhb;
+            b->tap_cap[k] = xbytes;
+        }
+    }
+    *gpu_sent += b->B;
+    pk_pool_aside(c->gpu_pool, co_gpu_batch_run, b);
+    return 0;
+}
+
+static int co_gpu_admit_swap(pk_cohere *c, co_slot *ds, co_gpu_batch *ready, uint32_t j,
+                             const float *enc_x, uint32_t enc_A,
+                             const float *enc_hc, const float *enc_hb, int can_swap,
+                             const uint32_t *prompt) {
+    const pk_model *m = c->m;
+    const pk_coherew *w = c->w;
+    const uint32_t T0 = ready->T0[j];
+    ds->chunk_idx = ready->chunk_idx[j];
+    ds->seg = ready->seg[j];
+    ds->A = 0;
+    ds->n_ids = 0;
+    ds->active = 0;
+    ds->T0 = T0;
+    if (T0 > 0) {
+        if (can_swap) {
+            float *tf = ds->feat; size_t tc = ds->feat_cap;
+            ds->feat = ready->feat[j]; ds->feat_cap = ready->feat_cap[j];
+            ready->feat[j] = tf; ready->feat_cap[j] = tc;
+        } else if (co_slot_save_feat(ds, ready->feat[j], T0, m->n_mels)) {
+            return -1;
+        }
+    }
+    if (T0 > 0 && enc_A > 0) {
+        if (w->has_align) {
+            if (can_swap) {
+                float *thc = ds->hc, *thb = ds->hb; size_t tc = ds->tap_cap;
+                ds->hc = ready->hc[j]; ds->hb = ready->hb[j]; ds->tap_cap = ready->tap_cap[j];
+                ready->hc[j] = thc; ready->hb[j] = thb; ready->tap_cap[j] = tc;
+            } else if (co_slot_save_taps(ds, enc_hc, enc_hb, enc_A, m->d_model)) {
+                return -1;
+            }
+        }
+        const double t0 = pk_os_now();
+        if (co_slot_cross(c, ds, enc_x, enc_A))
+            return -1;
+        c->times.cross += pk_os_now() - t0;
+        if (co_slot_prefill(c, ds, prompt, CO_PROMPT))
+            return -1;
+        ds->state = 1;
+    } else {
+        ds->state = 2;
+    }
+    return 0;
+}
+
+static int co_gpu_admit_chunk(pk_cohere *c, co_slot *ds, size_t chunk_i, pk_seg seg,
+                              const float *feat, uint32_t T0, const float *enc_x, uint32_t enc_A,
+                              const float *enc_hc, const float *enc_hb, const uint32_t *prompt) {
+    const pk_model *m = c->m;
+    const pk_coherew *w = c->w;
+    ds->chunk_idx = chunk_i;
+    ds->seg = seg;
+    ds->A = 0;
+    ds->n_ids = 0;
+    ds->active = 0;
+    if (co_slot_save_feat(ds, feat, T0, m->n_mels))
+        return -1;
+    if (T0 > 0 && enc_A > 0) {
+        if (w->has_align && co_slot_save_taps(ds, enc_hc, enc_hb, enc_A, m->d_model))
+            return -1;
+        const double t0 = pk_os_now();
+        if (co_slot_cross(c, ds, enc_x, enc_A))
+            return -1;
+        c->times.cross += pk_os_now() - t0;
+        if (co_slot_prefill(c, ds, prompt, CO_PROMPT))
+            return -1;
+        ds->state = 1;
+    } else {
+        ds->state = 2;
+    }
+    return 0;
+}
+
+static int co_run_chunks_gpu(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                             const pk_cohere_opts *o, int B, co_chunk_done_fn fn, void *arg) {
+    uint32_t prompt[CO_PROMPT];
+    if (make_prompt(c->m, o, prompt) < 0)
+        return -2;
+    /* Continuous batching on GPU benefits from a larger decoder slot pool on 2B
+     * so incoming GPU batches don't wait for older slots to retire. */
+    if (c->w->dec_layers > 4 && !pk_env_int("PKTITO_COHERE_BATCH", 0)) {
+        int b12 = n < 12 ? (int)n : 12;
+        if (b12 > B)
+            B = b12;
+    }
+    if (!c->gpu_pool && !(c->gpu_pool = pk_pool_new(2)))
+        return -1;
+    if (!c->gpu_gb && !(c->gpu_gb = calloc(2, sizeof(co_gpu_batch))))
+        return -1;
+    co_gpu_batch *gb = c->gpu_gb;
+    const int has_bg = pk_pool_threads(c->gpu_pool) >= 2;
+    const int max_gb = co_gpu_batch_max(c, B);
+    /* First GPU batch uses <= 2 chunks to halve cold-start pipeline fill latency;
+     * subsequent batches (overlapped behind CPU decode) use full max_gb (<= 4)
+     * to minimize DRAM weight reads and maximize GPU compute efficiency. */
+    const int first_gb = max_gb > 2 ? 2 : max_gb;
+    /* On max_gb==1 compact iGPUs, batch >= 4 chunks before starting CPU decode so
+     * co_slots_step amortizes decoder weight reads instead of stalling at T=1. */
+    const int min_batch = (B >= 2 && n >= 4) ? (max_gb < 2 ? (B < 4 ? B : 4) : 2) : 1;
+    size_t longest = 1;
+    for (size_t i = 0; i < n; i++) {
+        const size_t cn = (size_t)(segs[i].end - segs[i].start);
+        if (cn > longest)
+            longest = cn;
+    }
+    float *pcm = malloc(longest * sizeof *pcm);
+    if (!pcm)
+        return -1;
+    co_slot *dec_slots = co_ensure_slots(c, B);
+    if (!dec_slots) {
+        free(pcm);
+        return -1;
+    }
+
+    const pk_model *m = c->m;
+    const pk_coherew *w = c->w;
+    size_t gpu_sent = 0, next_emit = 0;
+    int in_slot = 0, gpu_inflight = 0, n_used = 0, rc = 0;
+
+    while (next_emit < n && !rc) {
+        /* 1. Keep GPU batch in flight while chunks remain and GPU is active. */
+        if (!gpu_inflight && gpu_sent < n && c->gpu) {
+            const int want_gb = gpu_sent == 0 ? first_gb : max_gb;
+            if (co_gpu_launch(c, x, segs, n, &gpu_sent, want_gb, pcm, longest, &gb[in_slot])) {
+                rc = -1;
+                break;
+            }
+            gpu_inflight = 1;
+        }
+
+        /* 2. Admit finished GPU batches into free decoder slots (blocking when
+         *    nothing is decoding, or until min_batch chunks are ready). */
+        while (gpu_inflight && !rc) {
+            int nact = 0;
+            for (int k = 0; k < B; k++)
+                nact += dec_slots[k].state == 1;
+            if (n_used + (int)gb[in_slot].B > B)
+                break;
+            const int need_wait = (nact == 0 && n_used == 0) || (nact < min_batch);
+            const int ready_now = has_bg
+                                  && atomic_load_explicit(&gb[in_slot].done, memory_order_acquire);
+            if (!need_wait && !ready_now)
+                break;
+
+            const double t0 = pk_os_now();
+            pk_pool_join(c->gpu_pool);
+            c->times.encoder += pk_os_now() - t0;
+            gpu_inflight = 0;
+            co_gpu_batch *ready = &gb[in_slot];
+            in_slot ^= 1;
+
+            if (ready->failed) {
+                pk_cohere_drop_gpu(c, "GPU encode failed");
+            } else if (gpu_sent < n && c->gpu) {
+                if (co_gpu_launch(c, x, segs, n, &gpu_sent, max_gb, pcm, longest, &gb[in_slot])) {
+                    rc = -1;
+                    break;
+                }
+                gpu_inflight = 1;
+            }
+
+            for (uint32_t j = 0; j < ready->B && !rc; j++) {
+                int di = -1;
+                for (int k = 0; k < B; k++)
+                    if (dec_slots[k].state == 0) {
+                        di = k;
+                        break;
+                    }
+                const float *ex = ready->x[j], *ehc = ready->hc[j], *ehb = ready->hb[j];
+                uint32_t eA = ready->Te[j];
+                int can_swap = !ready->failed;
+                if (ready->failed && ready->T0[j] > 0) {
+                    const size_t fbytes = (size_t)ready->T0[j] * m->n_mels * sizeof(float);
+                    if (co_grow((void **)&c->feat, &c->feat_cap, fbytes)) {
+                        rc = -1;
+                        break;
+                    }
+                    memcpy(c->feat, ready->feat[j], fbytes);
+                    const double et0 = pk_os_now();
+                    if (co_encode(c, ready->T0[j])) {
+                        rc = -1;
+                        break;
+                    }
+                    c->times.encoder += pk_os_now() - et0;
+                    ex = c->x;
+                    eA = c->A;
+                    ehc = c->hc;
+                    ehb = c->hb;
+                    can_swap = 0;
+                }
+                if (co_gpu_admit_swap(c, &dec_slots[di], ready, j, ex, eA, ehc, ehb, can_swap, prompt)) {
+                    rc = -1;
+                    break;
+                }
+                n_used++;
+            }
+        }
+        if (rc)
+            break;
+
+        if (!gpu_inflight && !c->gpu && gpu_sent < n && n_used < B) {
+            /* CPU fallback path if GPU failed mid-recording. */
+            const size_t chunk_i = gpu_sent++;
+            const pk_seg seg = segs[chunk_i];
+            const size_t cn = (size_t)(seg.end - seg.start);
+            if (cn > (size_t)CO_MAX_CHUNK_S * m->sample_rate || pk_audio_read(x, seg.start, pcm, cn)) {
+                rc = -1;
+                break;
+            }
+            double t0 = pk_os_now();
+            const long T = co_mel(c, pcm, cn);
+            c->times.mel += pk_os_now() - t0;
+            if (T < 0) {
+                rc = -1;
+                break;
+            }
+            c->A = 0;
+            if (T > 0) {
+                t0 = pk_os_now();
+                if (co_encode(c, (uint32_t)T)) {
+                    rc = -1;
+                    break;
+                }
+                c->times.encoder += pk_os_now() - t0;
+            }
+            int di = -1;
+            for (int k = 0; k < B; k++)
+                if (dec_slots[k].state == 0) {
+                    di = k;
+                    break;
+                }
+            if (co_gpu_admit_chunk(c, &dec_slots[di], chunk_i, seg, c->feat, (uint32_t)T,
+                                   c->x, c->A, c->hc, c->hb, prompt)) {
+                rc = -1;
+                break;
+            }
+            n_used++;
+        }
+
+        /* 3. Step all active decoder slots together in lockstep. */
+        co_slot *act[CO_BATCH_MAX];
+        uint32_t nact_now = 0;
+        for (int k = 0; k < B; k++)
+            if (dec_slots[k].state == 1)
+                act[nact_now++] = &dec_slots[k];
+        if (nact_now > 0) {
+            if (co_slots_step(c, act, nact_now, w->max_tokens - CO_PROMPT)) {
+                rc = -1;
+                break;
+            }
+            for (uint32_t k = 0; k < nact_now; k++)
+                if (!act[k]->active)
+                    act[k]->state = 2;
+        }
+
+        /* 4. Align and emit consecutive completed chunks in order. */
+        while (next_emit < n && !rc) {
+            int found = -1;
+            for (int k = 0; k < B; k++)
+                if (dec_slots[k].state == 2 && dec_slots[k].chunk_idx == next_emit) {
+                    found = k;
+                    break;
+                }
+            if (found < 0)
+                break;
+            co_slot *ds = &dec_slots[found];
+            const pk_ftok *toks;
+            const pk_cohere_word *words;
+            const long nw = co_align_slot(c, ds, o, &toks, &words);
+            if (nw < 0) {
+                rc = -1;
+                break;
+            }
+            rc = fn(arg, next_emit, ds->seg, ds->ids, (long)ds->n_ids, toks, words, nw);
+            ds->state = 0;
+            n_used--;
+            next_emit++;
+        }
+    }
+
+    if (gpu_inflight)
+        pk_pool_join(c->gpu_pool);
+    free(pcm);
+    return rc;
+}
+
 static int co_run_chunks_batch(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
                                const pk_cohere_opts *o, int B, co_chunk_done_fn fn, void *arg) {
     uint32_t prompt[CO_PROMPT];
@@ -1017,6 +1550,8 @@ int co_run_chunks(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
     if (c->ane && n > 1 && depth >= 1)
         return co_run_chunks_ane(c, x, segs, n, o, depth, B, fn, arg);
 #endif
+    if (n > 1 && pk_cohere_ensure_gpu(c) && !pk_env_on("PKTITO_GPU_CHECK"))
+        return co_run_chunks_gpu(c, x, segs, n, o, B, fn, arg);
     if (n > 1 && B > 1)
         return co_run_chunks_batch(c, x, segs, n, o, B, fn, arg);
     size_t longest = 1;

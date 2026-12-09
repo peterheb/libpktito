@@ -14,6 +14,7 @@
 #ifndef PK_COHERE_H
 #define PK_COHERE_H
 
+#include "gpu.h"
 #include "model.h"
 #include "passes.h"
 #include "pool.h"
@@ -112,6 +113,11 @@ void       pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out);
 struct pk_ane;
 void       pk_cohere_set_ane(pk_cohere *c, struct pk_ane *e);
 #endif
+int        pk_cohere_set_gpu(pk_cohere *c, int mode);
+int        pk_cohere_ensure_gpu(pk_cohere *c);
+int        pk_cohere_gpu(const pk_cohere *c, pk_gpu_info *out);
+int        pk_cohere_gpu_open(pk_cohere *c, pk_gpu_info *out);
+void       pk_cohere_drop_gpu(pk_cohere *c, const char *reason);
 
 
 /* Activations are int8 in blocks of this many inputs, as Parakeet's
@@ -186,6 +192,14 @@ struct pk_cohere {
     float *ane_x;                  /* [Te][D] when encoder runs on ANE (avoids CPU ebuf) */
     size_t ane_x_cap;
 #endif
+    pk_gpu_cohere *gpu;            /* Vulkan GPU encoder when active */
+    int            gpu_mode;       /* PK_GPU_MODE_OFF / AUTO / FORCE */
+    int            gpu_tried;
+    pk_gpu_info    gpu_info;
+    pk_pool       *gpu_pool;       /* 1 background thread for overlapped GPU batching */
+    void          *gpu_gb;         /* persistent double-buffered GPU batch workspace */
+    float         *gpu_x;          /* [Te][D] when encoder runs on GPU (single-chunk) */
+    size_t         gpu_x_cap;
     int tok_wide;                  /* the threads a token runs on; 0 until co_generate's race says */
     double tok_took[2][CO_TOK_RACE];   /* the race's tokens: on every thread, on two */
     uint32_t tok_n[2];

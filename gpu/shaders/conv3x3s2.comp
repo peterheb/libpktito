@@ -17,7 +17,7 @@ layout(push_constant) uniform PC {
     uint C;
     uint w_off;
     uint b_off;
-    uint flags; /* bit0=depthwise, bit1=relu */
+    uint flags; /* bit0=depthwise, bit1=relu, bit2=silu */
 };
 
 void main() {
@@ -45,5 +45,6 @@ void main() {
 
     float v = acc + Params[b_off + c];
     if ((flags & 2u) != 0u && v < 0.0) v = 0.0;
+    else if ((flags & 4u) != 0u) v = v / (1.0 + exp(-v));
     Out[(t * Fo + f) * C + c] = v;
 }
