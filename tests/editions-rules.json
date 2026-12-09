@@ -420,6 +420,84 @@
           }
         }
       ]
+    },
+    {
+      "name": "rules-best-fill",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["en", "de", "ja", "ko"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-fill",
+      "family": "parakeet-tdt",
+      "measured": {
+        "en": {
+          "wer": 0.01,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "de": {
+          "wer": 0.025,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      },
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-fill.pkf",
+            "bytes": 900,
+            "sha256": "d49b4ebccf0208b397991758001109673e250c69a8bcafdb8047a459ef333a18"
+          }
+        }
+      ],
+      "released": "2026-02",
+      "pick": "fill"
+    },
+    {
+      "name": "rules-best-manual",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's rules",
+      "languages": ["ja", "ru"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-best-manual",
+      "family": "parakeet-tdt",
+      "measured": {
+        "ja": {
+          "wer": 0.001,
+          "set": "a made-up set",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      },
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-best-manual.pkf",
+            "bytes": 100,
+            "sha256": "6c15f560e3e0623bc941055592c6387e79f3c0701d4e485af3a797f82d77d4ac"
+          }
+        }
+      ],
+      "released": "2026-02",
+      "pick": "manual"
     }
   ]
 }

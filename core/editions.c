@@ -128,15 +128,18 @@ static int newer(const char *a, const char *b) {
     return (c > 0) - (c < 0);
 }
 
-const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
-                        int (*can_run)(const ed_edition *)) {
+/* ed_best's rule among the models picked as `pick`: the lowest measured
+ * rate and the smallest download within ED_BEST_SPREAD of it, or without
+ * rows the most languages, the latest released, the smallest download */
+static const ed_model *best_of(const ed_model *catalog, int n, int pick, const char *language,
+                               const ed_device *d, int (*can_run)(const ed_edition *)) {
     /* the lowest rate of those that may be chosen, for the spread to be from */
     double low = -1;
     for (int i = 0; i < n; i++) {
         const ed_model *m = &catalog[i];
         const ed_measured *r = ed_row(m, language);
-        if (m->task == ED_TRANSCRIBE && r && lists(m, language) && ed_choose(m, d, can_run, 0)
-            && (low < 0 || r->rate < low))
+        if (m->task == ED_TRANSCRIBE && m->pick == pick && r && lists(m, language)
+            && ed_choose(m, d, can_run, 0) && (low < 0 || r->rate < low))
             low = r->rate;
     }
     const ed_model *best = NULL;
@@ -147,7 +150,8 @@ const ed_model *ed_best(const ed_model *catalog, int n, const char *language, co
     for (int i = 0; i < n; i++) {
         const ed_model *m = &catalog[i];
         const int langs = lists(m, language);
-        const ed_edition *e = m->task == ED_TRANSCRIBE && langs ? ed_choose(m, d, can_run, 0) : NULL;
+        const ed_edition *e =
+            m->task == ED_TRANSCRIBE && m->pick == pick && langs ? ed_choose(m, d, can_run, 0) : NULL;
         if (!e)
             continue;
         const uint64_t bytes = download(e);
@@ -164,6 +168,16 @@ const ed_model *ed_best(const ed_model *catalog, int n, const char *language, co
         }
     }
     return best;
+}
+
+const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
+                        int (*can_run)(const ed_edition *)) {
+    const ed_model *def = best_of(catalog, n, ED_PICK_DEFAULT, language, d, can_run);
+    const ed_model *fill = best_of(catalog, n, ED_PICK_FILL, language, d, can_run);
+    if (!def)
+        return fill ? fill : best_of(catalog, n, ED_PICK_MANUAL, language, d, can_run);
+    const ed_measured *rd = ed_row(def, language), *rf = fill ? ed_row(fill, language) : NULL;
+    return rd && rf && rd->rate >= ED_FILL_RATIO * rf->rate ? fill : def;
 }
 
 const ed_edition *ed_cpu(const ed_model *m) {

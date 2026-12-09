@@ -794,6 +794,294 @@
       }
     },
     {
+      "name": "cohere-transcribe-2.0-nano",
+      "task": "transcribe",
+      "status": "stable",
+      "pick": "fill",
+      "about": "14 languages, Chinese, Japanese, Korean and Arabic among them",
+      "languages": [
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh"
+      ],
+      "by": "Cohere",
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "source": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
+      "changes": "int8",
+      "includes": [
+        {
+          "name": "Silero VAD",
+          "task": "vad",
+          "by": "Silero Team",
+          "license": "MIT",
+          "license_url": "https://github.com/snakers4/silero-vad/blob/master/LICENSE",
+          "source": "https://github.com/snakers4/silero-vad",
+          "notice": "Copyright (c) 2020-present Silero Team"
+        }
+      ],
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "cohere-transcribe-2.0-nano.pkf",
+            "bytes": 502011204,
+            "sha256": "964822bbf938176a58a5f4e111c4cc1c22ea3079c90dfc60325f11d502d2f238",
+            "made": {
+              "by": "pktito-tools cohere, from CohereLabs/cohere-transcribe-2.0-nano 5c711e6 and Silero VAD; the file names its converter pktito-tools 0.9.9 c6c6bb6"
+            }
+          }
+        }
+      ],
+      "family": "cohere-asr",
+      "released": "2026-12-07",
+      "measured": {
+        "ar": {
+          "wer": 0.1166,
+          "set": "FLEURS dev, 295 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "de": {
+          "wer": 0.0435,
+          "set": "FLEURS dev, 363 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "el": {
+          "wer": 0.084,
+          "set": "FLEURS dev, 271 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "en": {
+          "wer": 0.0196,
+          "set": "LibriSpeech test-clean, 2620 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "es": {
+          "wer": 0.0288,
+          "set": "FLEURS dev, 408 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "fr": {
+          "wer": 0.0423,
+          "set": "FLEURS dev, 289 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "it": {
+          "wer": 0.0178,
+          "set": "FLEURS dev, 391 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "ja": {
+          "cer": 0.0318,
+          "set": "FLEURS dev, 266 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "ko": {
+          "cer": 0.0468,
+          "set": "FLEURS dev, 226 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "nl": {
+          "wer": 0.0608,
+          "set": "FLEURS dev, 171 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pl": {
+          "wer": 0.0561,
+          "set": "FLEURS dev, 338 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pt": {
+          "wer": 0.0362,
+          "set": "FLEURS dev, 386 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "vi": {
+          "wer": 0.0501,
+          "set": "FLEURS dev, 361 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "zh": {
+          "cer": 0.0803,
+          "set": "FLEURS dev, 409 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      }
+    },
+    {
+      "name": "cohere-transcribe-2.0",
+      "task": "transcribe",
+      "status": "stable",
+      "pick": "manual",
+      "about": "14 languages, larger and more accurate than nano",
+      "languages": [
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh"
+      ],
+      "by": "Cohere",
+      "license": "Apache-2.0",
+      "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+      "source": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0",
+      "changes": "int8",
+      "includes": [
+        {
+          "name": "Silero VAD",
+          "task": "vad",
+          "by": "Silero Team",
+          "license": "MIT",
+          "license_url": "https://github.com/snakers4/silero-vad/blob/master/LICENSE",
+          "source": "https://github.com/snakers4/silero-vad",
+          "notice": "Copyright (c) 2020-present Silero Team"
+        }
+      ],
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "cohere-transcribe-2.0.pkf",
+            "bytes": 2224681476,
+            "sha256": "472947c2e7eba869c8ceffc9e1df807853cdbc53b4d789a6958b92d5295a5b78",
+            "made": {
+              "by": "pktito-tools cohere, from CohereLabs/cohere-transcribe-2.0 and Silero VAD; the file names its converter pktito-tools 0.9.9 e978b93"
+            }
+          }
+        }
+      ],
+      "family": "cohere-asr",
+      "released": "2026-12-07",
+      "measured": {
+        "ar": {
+          "wer": 0.1059,
+          "set": "FLEURS dev, 295 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "de": {
+          "wer": 0.0316,
+          "set": "FLEURS dev, 363 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "el": {
+          "wer": 0.0488,
+          "set": "FLEURS dev, 271 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "en": {
+          "wer": 0.0168,
+          "set": "LibriSpeech test-clean, 2620 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "es": {
+          "wer": 0.0209,
+          "set": "FLEURS dev, 408 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "fr": {
+          "wer": 0.0263,
+          "set": "FLEURS dev, 289 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "it": {
+          "wer": 0.0118,
+          "set": "FLEURS dev, 391 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "ja": {
+          "cer": 0.0161,
+          "set": "FLEURS dev, 266 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "ko": {
+          "cer": 0.0371,
+          "set": "FLEURS dev, 226 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "nl": {
+          "wer": 0.0466,
+          "set": "FLEURS dev, 171 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pl": {
+          "wer": 0.028,
+          "set": "FLEURS dev, 338 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "pt": {
+          "wer": 0.0278,
+          "set": "FLEURS dev, 386 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "vi": {
+          "wer": 0.034,
+          "set": "FLEURS dev, 361 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        },
+        "zh": {
+          "cer": 0.062,
+          "set": "FLEURS dev, 409 recordings",
+          "at": "2026-12-08",
+          "edition": "cpu"
+        }
+      }
+    },
+    {
       "name": "nemotron-3-diarization",
       "task": "diarize",
       "status": "stable",

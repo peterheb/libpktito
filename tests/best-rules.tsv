@@ -7,15 +7,24 @@
 # over a smaller download that lists fewer. cs: two list it and three
 # languages each, so the later released (2026-02 over 2025-08-14), the
 # larger download of the two. pl: one model lists it. sv
-# and fi: only models that may not be chosen list them. ja: none does.
+# and fi: only models that may not be chosen list them. The pick:
+# rules-best-fill is a fill model and rules-best-manual a manual one. en:
+# the default models' 1.99% is under twice the fill's 1.00%
+# (ED_FILL_RATIO), so the default stays; de: their 5.00% is twice its
+# 2.50%, so the fill. ja: no default model lists it, so the fill, over the
+# manual model's lower 0.10%; ko the same, by the fill's word alone. ru:
+# the manual model lists it and no other does. uk: none does.
 # Both test suites read this file.
 language	system	os	qnn	model
 en	linux	0.0	-	rules-best-small
-de	linux	0.0	-	rules-best-small
+de	linux	0.0	-	rules-best-fill
 fr	linux	0.0	-	rules-best-norows
 it	linux	0.0	-	rules-best-norows
 cs	linux	0.0	-	rules-best-small
 pl	linux	0.0	-	rules-best-norows-small
 sv	linux	0.0	-	-
 fi	linux	0.0	-	-
-ja	linux	0.0	-	-
+ja	linux	0.0	-	rules-best-fill
+ko	linux	0.0	-	rules-best-fill
+ru	linux	0.0	-	rules-best-manual
+uk	linux	0.0	-	-

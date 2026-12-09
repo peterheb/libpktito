@@ -21,6 +21,10 @@ A model has:
   numbers, pktito-c embed);
 - its status: stable, offered by default, or preview, which pktito-c
   models --all lists and pktito-c runs only when it is named;
+- a transcriber's pick, how a first run may choose it for a language
+  (core/editions.h, ed_best): default (absent), fill, only where no default
+  model lists the language or does it well, or manual, only when named
+  (Manage models, -m);
 - what it needs: the lowest pktito that loads its files (absent: any);
 - an about line;
 - the languages a transcriber writes (absent: any);
@@ -51,7 +55,8 @@ The rules:
 - An edition's id appears in its model once.
 - A file is its bytes and a SHA-256, the same wherever its name appears.
 - A QNN chip is five numbers, with the systems it runs on.
-- A language is one of core/langwords.h's.
+- A language is one core/ knows: core/langwords.h's, or one
+  core/language.c tells by its script.
 - A measured row is of a language the model lists and an edition it has,
   and every model's row for a language is of the same set, so that
   core/editions.c's ed_best compares like with like.
@@ -83,6 +88,7 @@ SYSTEMS = {"android", "windows", "linux", "macos", "ios"}
 TASKS = ("transcribe", "diarize", "embed")
 VOICES = {"diarize": "a diarizer", "embed": "an embedder"}  # the tasks that hear voices
 STATUSES = ("stable", "preview")
+PICKS = ("default", "fill", "manual")  # core/editions.h's ED_PICK_*
 CHANGES = ("int8",)
 PKF_MAGIC = b"PKF\x01"
 
@@ -93,10 +99,15 @@ def version(v):
 
 
 def languages_core():
-    """the language codes core/ uses: core/langwords.h's PK_LANG_CODES"""
+    """the language codes core/ knows: core/langwords.h's PK_LANG_CODES,
+    told by their words, and those core/language.c tells by their script
+    (ko, ar, ja, zh, vi)"""
     h = (TOP / "core" / "langwords.h").read_text(encoding="utf-8")
     table = re.search(r"PK_LANG_CODES\[\] = \{([^}]*)\}", h)
-    return set(re.findall(r'"([a-z]+)"', table.group(1)))
+    c = (TOP / "core" / "language.c").read_text(encoding="utf-8")
+    return set(re.findall(r'"([a-z]+)"', table.group(1))) | set(
+        re.findall(r'(?:return|\?|:) "([a-z]{2})"', c)
+    )
 
 
 def pkf_meta(path):
@@ -182,6 +193,10 @@ def check(d, src, langs):
         if m.get("status") not in STATUSES:
             fail(f"{name}: status {m.get('status')!r}, not one of {STATUSES}")
         needs(m.get("needs"), name)
+        if m.get("pick", "default") not in PICKS:
+            fail(f"{name}: pick {m.get('pick')!r}, not one of {PICKS}")
+        if "pick" in m and m["task"] != "transcribe":
+            fail(f"{name}: pick is a transcriber's: how ed_best may choose it")
         if not m.get("about"):
             fail(f"{name}: no about")
         if "languages" in m and (not m["languages"] or set(m["languages"]) - langs):
@@ -404,6 +419,7 @@ def write(d, src, prefix):
             f"        .about = {c_str(m['about'])},",
             f"        .task = ED_{m['task'].upper()},",
             f"        .status = ED_{m['status'].upper()},",
+            f"        .pick = ED_PICK_{m.get('pick', 'default').upper()},",
             f"        .needs = {c_str(m.get('needs'))},",
             f"        .editions = model{i},",
             f"        .n_editions = {len(m['editions'])},",

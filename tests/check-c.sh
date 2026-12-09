@@ -181,14 +181,17 @@ echo "pktito-c: ends 2 for a command line it cannot act on and 1 for a run that 
 
 # With both of NVIDIA's recognizers in models/ and no -m, --language picks
 # the catalog's best for it of the files found (ed_best: tests/best.tsv
-# says v2 for English and Ultra for German, v3 where models/ has no Ultra),
+# says v2 for English and Ultra for German, v3 where models/ has no Ultra;
+# Cohere nano, a fill model, for Japanese where models/ has it, else none),
 # and nothing else does.
 if [ -f models/parakeet-tdt-0.6b-v2.pkf ] && [ -f models/parakeet-tdt-0.6b-v3.pkf ] && [ -z "${PKTITO_MODEL:-}" ]; then
   german=parakeet-tdt-0.6b-v3
   [ ! -f models/parakeet-ultra.pkf ] || german=parakeet-ultra
+  japanese=
+  [ ! -f models/cohere-transcribe-2.0-nano.pkf ] || japanese=cohere-transcribe-2.0-nano
   picked() { ./pktito-c info $1 2>/dev/null | sed -n 's/^model  *\([^,]*\),.*/\1/p'; }
   [ "$(picked "--language en")" = parakeet-tdt-0.6b-v2 ] && [ "$(picked "--language de")" = "$german" ] \
-    && [ -z "$(picked "")" ] && [ -z "$(picked "--language ja")" ] \
+    && [ -z "$(picked "")" ] && [ "$(picked "--language ja")" = "$japanese" ] \
     || { echo "pktito-c: --language does not pick the model tests/best.tsv says"; exit 1; }
   ./pktito-c --language en tests/data/test.wav > /dev/null 2>&1 \
     || { echo "pktito-c: --language en, with two models: the run failed"; exit 1; }

@@ -151,6 +151,26 @@ static const ed_edition model9[] = {
     },
 };
 
+static const ed_edition model10[] = {
+    {
+        .id = "cpu",
+        .about = "any CPU",
+        .kind = ED_CPU,
+        .status = ED_STABLE,
+        .model = { "rules-best-fill.pkf", 900u, "d49b4ebccf0208b397991758001109673e250c69a8bcafdb8047a459ef333a18" },
+    },
+};
+
+static const ed_edition model11[] = {
+    {
+        .id = "cpu",
+        .about = "any CPU",
+        .kind = ED_CPU,
+        .status = ED_STABLE,
+        .model = { "rules-best-manual.pkf", 100u, "6c15f560e3e0623bc941055592c6387e79f3c0701d4e485af3a797f82d77d4ac" },
+    },
+};
+
 static const char *const languages3[] = { "en", NULL };
 static const ed_measured measured3[] = {
     { "en", 0.0192, 0, "a made-up set", "2026-12-08", "cpu" },
@@ -175,6 +195,15 @@ static const char *const languages9[] = { "de", "it", "pl", "sv", "fi", NULL };
 static const ed_measured measured9[] = {
     { "de", 0.02, 0, "a made-up set", "2026-12-08", "cpu" },
 };
+static const char *const languages10[] = { "en", "de", "ja", "ko", NULL };
+static const ed_measured measured10[] = {
+    { "de", 0.025, 0, "a made-up set", "2026-12-08", "cpu" },
+    { "en", 0.01, 0, "a made-up set", "2026-12-08", "cpu" },
+};
+static const char *const languages11[] = { "ja", "ru", NULL };
+static const ed_measured measured11[] = {
+    { "ja", 0.001, 0, "a made-up set", "2026-12-08", "cpu" },
+};
 
 const ed_model ed_rules_catalog[] = {
     {
@@ -182,6 +211,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a stable model whose S24 edition is preview, not yet run there",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model0,
         .n_editions = 3,
@@ -194,6 +224,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a stable model whose S24 edition needs a pktito no one has",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model1,
         .n_editions = 3,
@@ -206,6 +237,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a preview model: its CPU edition is never chosen",
         .task = ED_TRANSCRIBE,
         .status = ED_PREVIEW,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model2,
         .n_editions = 1,
@@ -218,6 +250,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a made-up model for ed_best's rules",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model3,
         .n_editions = 1,
@@ -233,6 +266,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a made-up model for ed_best's rules",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model4,
         .n_editions = 1,
@@ -248,6 +282,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a made-up model for ed_best's rules",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model5,
         .n_editions = 1,
@@ -263,6 +298,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a made-up model for ed_best's rules",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model6,
         .n_editions = 1,
@@ -276,6 +312,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a made-up model for ed_best's rules",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model7,
         .n_editions = 1,
@@ -289,6 +326,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a made-up model for ed_best's rules",
         .task = ED_TRANSCRIBE,
         .status = ED_PREVIEW,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model8,
         .n_editions = 1,
@@ -304,6 +342,7 @@ const ed_model ed_rules_catalog[] = {
         .about = "a made-up model for ed_best's rules",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = "99.0.0",
         .editions = model9,
         .n_editions = 1,
@@ -314,5 +353,37 @@ const ed_model ed_rules_catalog[] = {
         .measured = measured9,
         .n_measured = 1,
     },
+    {
+        .name = "rules-best-fill",
+        .about = "a made-up model for ed_best's rules",
+        .task = ED_TRANSCRIBE,
+        .status = ED_STABLE,
+        .pick = ED_PICK_FILL,
+        .needs = NULL,
+        .editions = model10,
+        .n_editions = 1,
+        .by = "nobody",
+        .released = "2026-02",
+        .family = "parakeet-tdt",
+        .languages = languages10,
+        .measured = measured10,
+        .n_measured = 2,
+    },
+    {
+        .name = "rules-best-manual",
+        .about = "a made-up model for ed_best's rules",
+        .task = ED_TRANSCRIBE,
+        .status = ED_STABLE,
+        .pick = ED_PICK_MANUAL,
+        .needs = NULL,
+        .editions = model11,
+        .n_editions = 1,
+        .by = "nobody",
+        .released = "2026-02",
+        .family = "parakeet-tdt",
+        .languages = languages11,
+        .measured = measured11,
+        .n_measured = 1,
+    },
 };
-const int ed_rules_n_models = 10;
+const int ed_rules_n_models = 12;

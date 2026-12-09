@@ -234,12 +234,32 @@ static const ed_edition model3[] = {
         .about = "any CPU",
         .kind = ED_CPU,
         .status = ED_STABLE,
+        .model = { "cohere-transcribe-2.0-nano.pkf", 502011204u, "964822bbf938176a58a5f4e111c4cc1c22ea3079c90dfc60325f11d502d2f238" },
+    },
+};
+
+static const ed_edition model4[] = {
+    {
+        .id = "cpu",
+        .about = "any CPU",
+        .kind = ED_CPU,
+        .status = ED_STABLE,
+        .model = { "cohere-transcribe-2.0.pkf", 2224681476u, "472947c2e7eba869c8ceffc9e1df807853cdbc53b4d789a6958b92d5295a5b78" },
+    },
+};
+
+static const ed_edition model5[] = {
+    {
+        .id = "cpu",
+        .about = "any CPU",
+        .kind = ED_CPU,
+        .status = ED_STABLE,
         .needs = "0.9.8",
         .model = { "nemotron-3-diarization.pkf", 100498048u, "95e979be9e0de01c7307ad2ea5f3cc296e86537d4cc935f7c1ab36bddb308715" },
     },
 };
 
-static const ed_edition model4[] = {
+static const ed_edition model6[] = {
     {
         .id = "cpu",
         .about = "any CPU",
@@ -278,6 +298,40 @@ static const ed_measured measured2[] = {
     { "pl", 0.0571, 0, "FLEURS dev, 338 recordings", "2026-12-08", "cpu" },
     { "pt", 0.0386, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
 };
+static const char *const languages3[] = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", NULL };
+static const ed_measured measured3[] = {
+    { "ar", 0.1166, 0, "FLEURS dev, 295 recordings", "2026-12-08", "cpu" },
+    { "de", 0.0435, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
+    { "el", 0.084, 0, "FLEURS dev, 271 recordings", "2026-12-08", "cpu" },
+    { "en", 0.0196, 0, "LibriSpeech test-clean, 2620 recordings", "2026-12-08", "cpu" },
+    { "es", 0.0288, 0, "FLEURS dev, 408 recordings", "2026-12-08", "cpu" },
+    { "fr", 0.0423, 0, "FLEURS dev, 289 recordings", "2026-12-08", "cpu" },
+    { "it", 0.0178, 0, "FLEURS dev, 391 recordings", "2026-12-08", "cpu" },
+    { "ja", 0.0318, 1, "FLEURS dev, 266 recordings", "2026-12-08", "cpu" },
+    { "ko", 0.0468, 1, "FLEURS dev, 226 recordings", "2026-12-08", "cpu" },
+    { "nl", 0.0608, 0, "FLEURS dev, 171 recordings", "2026-12-08", "cpu" },
+    { "pl", 0.0561, 0, "FLEURS dev, 338 recordings", "2026-12-08", "cpu" },
+    { "pt", 0.0362, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
+    { "vi", 0.0501, 0, "FLEURS dev, 361 recordings", "2026-12-08", "cpu" },
+    { "zh", 0.0803, 1, "FLEURS dev, 409 recordings", "2026-12-08", "cpu" },
+};
+static const char *const languages4[] = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", NULL };
+static const ed_measured measured4[] = {
+    { "ar", 0.1059, 0, "FLEURS dev, 295 recordings", "2026-12-08", "cpu" },
+    { "de", 0.0316, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
+    { "el", 0.0488, 0, "FLEURS dev, 271 recordings", "2026-12-08", "cpu" },
+    { "en", 0.0168, 0, "LibriSpeech test-clean, 2620 recordings", "2026-12-08", "cpu" },
+    { "es", 0.0209, 0, "FLEURS dev, 408 recordings", "2026-12-08", "cpu" },
+    { "fr", 0.0263, 0, "FLEURS dev, 289 recordings", "2026-12-08", "cpu" },
+    { "it", 0.0118, 0, "FLEURS dev, 391 recordings", "2026-12-08", "cpu" },
+    { "ja", 0.0161, 1, "FLEURS dev, 266 recordings", "2026-12-08", "cpu" },
+    { "ko", 0.0371, 1, "FLEURS dev, 226 recordings", "2026-12-08", "cpu" },
+    { "nl", 0.0466, 0, "FLEURS dev, 171 recordings", "2026-12-08", "cpu" },
+    { "pl", 0.028, 0, "FLEURS dev, 338 recordings", "2026-12-08", "cpu" },
+    { "pt", 0.0278, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
+    { "vi", 0.034, 0, "FLEURS dev, 361 recordings", "2026-12-08", "cpu" },
+    { "zh", 0.062, 1, "FLEURS dev, 409 recordings", "2026-12-08", "cpu" },
+};
 
 const ed_model ed_catalog[] = {
     {
@@ -285,6 +339,7 @@ const ed_model ed_catalog[] = {
         .about = "English",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model0,
         .n_editions = 7,
@@ -300,6 +355,7 @@ const ed_model ed_catalog[] = {
         .about = "25 European languages",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model1,
         .n_editions = 7,
@@ -315,6 +371,7 @@ const ed_model ed_catalog[] = {
         .about = "25 European languages",
         .task = ED_TRANSCRIBE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = NULL,
         .editions = model2,
         .n_editions = 7,
@@ -326,12 +383,45 @@ const ed_model ed_catalog[] = {
         .n_measured = 9,
     },
     {
+        .name = "cohere-transcribe-2.0-nano",
+        .about = "14 languages, Chinese, Japanese, Korean and Arabic among them",
+        .task = ED_TRANSCRIBE,
+        .status = ED_STABLE,
+        .pick = ED_PICK_FILL,
+        .needs = NULL,
+        .editions = model3,
+        .n_editions = 1,
+        .by = "Cohere",
+        .released = "2026-12-07",
+        .family = "cohere-asr",
+        .languages = languages3,
+        .measured = measured3,
+        .n_measured = 14,
+    },
+    {
+        .name = "cohere-transcribe-2.0",
+        .about = "14 languages, larger and more accurate than nano",
+        .task = ED_TRANSCRIBE,
+        .status = ED_STABLE,
+        .pick = ED_PICK_MANUAL,
+        .needs = NULL,
+        .editions = model4,
+        .n_editions = 1,
+        .by = "Cohere",
+        .released = "2026-12-07",
+        .family = "cohere-asr",
+        .languages = languages4,
+        .measured = measured4,
+        .n_measured = 14,
+    },
+    {
         .name = "nemotron-3-diarization",
         .about = "who speaks when, up to 8 speakers",
         .task = ED_DIARIZE,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = "0.9.8",
-        .editions = model3,
+        .editions = model5,
         .n_editions = 1,
         .by = "NVIDIA",
         .released = "2026-09-23",
@@ -342,12 +432,13 @@ const ed_model ed_catalog[] = {
         .about = "a voice as 192 numbers, to tell speakers apart across recordings",
         .task = ED_EMBED,
         .status = ED_STABLE,
+        .pick = ED_PICK_DEFAULT,
         .needs = "0.9.9",
-        .editions = model4,
+        .editions = model6,
         .n_editions = 1,
         .by = "Palabra.ai",
         .released = "2026-03-04",
         .family = "redimnet2",
     },
 };
-const int ed_n_models = 5;
+const int ed_n_models = 7;
