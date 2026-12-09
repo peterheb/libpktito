@@ -32,6 +32,9 @@
 #ifdef PK_ANE
 #include "ane.h"
 #endif
+#ifdef PK_QNN
+#include "qnn.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,19 +82,37 @@ int main(int argc, char **argv) {
     }
 #ifdef PK_ANE
     pk_ane *ane = NULL;
-    if (encoder) {
-        if (!(ane = pk_ane_open(encoder, m, err, sizeof err))) {
-            fprintf(stderr, "cocheck: %s: %s\n", encoder, err);
-            return 1;
-        }
-        pk_cohere_set_ane(c, ane);
-    }
-#else
-    if (encoder) {
-        fprintf(stderr, "cocheck: %s: built without ANE=1\n", encoder);
-        return 1;
-    }
 #endif
+#ifdef PK_QNN
+    pk_qnn *qnn = NULL;
+#endif
+    if (encoder) {
+        const size_t elen = strlen(encoder);
+        const int is_qnn = elen >= 4 && !strcmp(encoder + elen - 4, ".qnn");
+        if (is_qnn) {
+#ifdef PK_QNN
+            if (!(qnn = pk_qnn_open(m, 0, encoder, err, sizeof err))) {
+                fprintf(stderr, "cocheck: %s: %s\n", encoder, err);
+                return 1;
+            }
+            pk_cohere_set_qnn(c, qnn);
+#else
+            fprintf(stderr, "cocheck: %s: built without QNN=1\n", encoder);
+            return 1;
+#endif
+        } else {
+#ifdef PK_ANE
+            if (!(ane = pk_ane_open(encoder, m, err, sizeof err))) {
+                fprintf(stderr, "cocheck: %s: %s\n", encoder, err);
+                return 1;
+            }
+            pk_cohere_set_ane(c, ane);
+#else
+            fprintf(stderr, "cocheck: %s: built without ANE=1\n", encoder);
+            return 1;
+#endif
+        }
+    }
     static char line[1 << 16];
     static float x[35 * 16000 + 1];
     static uint32_t ref[4096];
@@ -130,7 +151,7 @@ int main(int argc, char **argv) {
         printf("\n");
     }
     while (!words && fgets(line, sizeof line, stdin)) {
-        char *wav = strtok(line, "\t\n"), *lang = strtok(NULL, "\t\n"), *ids = strtok(NULL, "\t\n");
+        char *wav = strtok(line, "\t\r\n"), *lang = strtok(NULL, "\t\r\n"), *ids = strtok(NULL, "\t\r\n");
         if (!wav || !lang)
             continue;
         size_t nref = 0;
@@ -184,6 +205,9 @@ int main(int argc, char **argv) {
     pk_cohere_free(c);
 #ifdef PK_ANE
     pk_ane_free(ane);
+#endif
+#ifdef PK_QNN
+    pk_qnn_free(qnn);
 #endif
     pk_model_free(m);
     return 0;

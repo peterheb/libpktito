@@ -964,3 +964,39 @@ On ch01, pipelined ANE hides 98–99% of encoder latency across all three Macs;
 72–85% of remaining wall time is now CPU autoregressive decoding and 12–17%
 word-boundary alignment. On 2B M4 Pro, moving the 2 GB encoder off CPU also cut
 decode token time from 1.50 ms to 1.02 ms (-32%) by eliminating cache eviction.
+
+## Apple M6 (Base M6, 16 GB, post-CPU-climb continuous batching)
+
+Machine: Mac mini M6 (`macminim6.local`, Base M6 16 GB, 2 Super + 4 Performance +
+6 Efficiency cores, 1 ANE, macOS 27.2.1), running the post-CPU-climb build
+(`01a366c`, continuous batching B=16 nano / B=8 2B, `neon-sme`).
+
+Headless M6 note: over SSH with `UserIsActive == 0`, macOS puts the headless M6
+into DarkWake even under `caffeinate -i`, throttling both CPU and ANE by ~1.8x
+(nano ch01 ANE dropped from 441.0x to 249.8x, 2B ch01 ANE from 211.6x to
+113.4x). Keeping the machine awake with `caffeinate -u -s` restored full clocks;
+all rows below were measured awake (`pktito-c bench`, best of 3):
+
+| model | recording       | threads | CPU              | ANE (pipelined)  | speedup | ANE enc wait |
+| ----- | --------------- | ------- | ---------------- | ---------------- | ------- | ------------ |
+| nano  | test.wav (60 s) | 6 (def) | 0.355 s (169.2x) | 0.181 s (330.9x) | 1.96x   | 0.032 s      |
+| nano  | ch01 (640.5 s)  | 6 (def) | 3.721 s (172.1x) | 1.452 s (441.0x) | 2.56x   | 0.051 s      |
+| nano  | ch01 (640.5 s)  | 12      | 3.088 s (207.4x) | 1.299 s (492.9x) | 2.38x   | 0.046 s      |
+| 2B    | test.wav (60 s) | 6 (def) | 1.275 s (47.0x)  | 0.416 s (144.3x) | 3.06x   | 0.095 s      |
+| 2B    | ch01 (640.5 s)  | 6 (def) | 13.988 s (45.8x) | 3.027 s (211.6x) | 4.62x   | 0.178 s      |
+| 2B    | ch01 (640.5 s)  | 12      | 11.472 s (55.8x) | 2.887 s (221.9x) | 3.97x   | —            |
+
+Thread sweep on ch01 ANE (`d=1`, awake):
+
+- nano: `-t 2` 2.058 s (311.2x), `-t 4` 1.580 s (405.5x), `-t 6` 1.443 s (443.9x),
+  `-t 8` 1.353 s (473.4x), `-t 12` 1.299 s (492.9x).
+- 2B: `-t 2` 3.834 s (167.1x), `-t 4` 3.110 s (205.9x), `-t 6` 2.980 s (214.9x),
+  `-t 8` 2.903 s (220.6x), `-t 12` 2.887 s (221.9x).
+- `d=2` vs `d=1` at default `-t 6`: nano 1.450 vs 1.452 s (level), 2B 2.979 vs
+  3.027 s (+1.6%). Three consecutive 2B ANE `--json` runs on ch01 produced
+  byte-for-byte identical outputs (SHA-256 `08d0b8ac06e4d4ea...`).
+- On M6's 3-tier topology (`2 Super + 4 Perf + 6 Eff`), `pk_os_cores` defaults
+  to the 6 fast cores (`2 Super + 4 Perf`), whereas `-t 12` recruits the 6
+  Efficiency cores to speed up CPU encoder, mel, cross-keys, and word-time
+  alignment (`word times` 0.388 -> 0.264 s on 2B CPU) while leaving ANE nano at
+  492.9x real time.

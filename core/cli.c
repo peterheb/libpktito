@@ -33,6 +33,9 @@
 #ifdef PK_ANE
 #include "ane.h"
 #endif
+#ifdef PK_QNN
+#include "qnn.h"
+#endif
 #include "editions.h"
 #include "kernels.h"
 #include "os.h"
@@ -765,18 +768,19 @@ static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     if (!npu && edition_encoder(m, here, sizeof here, &e))
         npu = here;
     else if (!npu && (o->dev == DEV_NPU || !whole)) {
+#ifdef PK_QNN
+        if (o->dev == DEV_NPU && whole
+            && ((e && e->kind == ED_QNN) || getenv("PKTITO_QNN_TARGET") || getenv("PKTITO_QNN_CACHE")))
+            build = 1;
+        else
+#endif
         if (!e || e->kind == ED_CPU) {
             if (o->dev == DEV_NPU)
                 die("--npu: this pktito-c runs no NPU here for %s (a build with ANE=1 on a Mac, QNN=1 on a "
                     "Snapdragon; pktito-c models)", model_path);
             die("%s is a slim model file, which runs only on an NPU, and this pktito-c runs none here: the "
                 "whole model runs on the CPU (pktito-c models)", model_path);
-        }
-#ifdef PK_QNN
-        else if (o->dev == DEV_NPU && whole && e->kind == ED_QNN)
-            build = 1;
-#endif
-        else
+        } else
             die("%s runs on %s with its encoder, %s, beside it, or one named with --encoder (pktito-c models "
                 "says where to get it)", model_path, e->about, last_slash(here) ? last_slash(here) + 1 : here);
     }
@@ -3125,11 +3129,14 @@ static int cohere(const opts *o, pk_model *m) {
     pk_cohere *c = pk_cohere_new(m, o->threads);
     if (!c)
         die("out of memory");
-    const char *enc_name = NULL;
+    const char *enc_kind = NULL, *enc_name = NULL;
     pk_gpu_info gi = { 0 };
     int on_gpu = 0;
 #ifdef PK_ANE
     pk_ane *ane = NULL;
+#endif
+#ifdef PK_QNN
+    pk_qnn *qnn = NULL;
 #endif
     if (o->dev == DEV_CPU || o->dev == DEV_GPU) {
         if (!pk_model_has_encoder(m))
@@ -3146,22 +3153,60 @@ static int cohere(const opts *o, pk_model *m) {
         const ed_edition *e = NULL;
         const char *npu = o->npu;
         const int whole = pk_model_has_encoder(m);
+        int build_qnn = 0;
         if (!npu && edition_encoder(m, here, sizeof here, &e))
             npu = here;
-        else if (!npu && (o->dev == DEV_NPU || !whole))
+        else if (!npu && (o->dev == DEV_NPU || !whole)) {
+#ifdef PK_QNN
+            if (o->dev == DEV_NPU && whole
+                && ((e && e->kind == ED_QNN) || getenv("PKTITO_QNN_TARGET") || getenv("PKTITO_QNN_CACHE")))
+                build_qnn = 1;
+            else
+#endif
             die("%s: --npu needs an encoder (--encoder FILE or beside the model)", model_path);
+        }
         if (npu) {
-#ifdef PK_ANE
-            hush_begin();
-            ane = pk_ane_open(npu, m, err, sizeof err);
-            hush_end();
-            if (!ane)
-                die("%s: %s", npu, err);
-            pk_cohere_set_ane(c, ane);
-            enc_name = npu;
+            const size_t nlen = strlen(npu);
+            if (nlen > 4 && !strcmp(npu + nlen - 4, ".qnn")) {
+#ifdef PK_QNN
+                hush_begin();
+                qnn = pk_qnn_open(m, 0, npu, err, sizeof err);
+                hush_end();
+                if (!qnn)
+                    die("%s: %s", npu, err);
+                pk_cohere_set_qnn(c, qnn);
+                enc_kind = "the Hexagon NPU";
+                enc_name = npu;
 #else
-            (void)err;
-            die("%s: this pktito was built without ANE=1", npu);
+                (void)err;
+                die("%s: this pktito was built without QNN=1", npu);
+#endif
+            } else {
+#ifdef PK_ANE
+                hush_begin();
+                ane = pk_ane_open(npu, m, err, sizeof err);
+                hush_end();
+                if (!ane)
+                    die("%s: %s", npu, err);
+                pk_cohere_set_ane(c, ane);
+                enc_kind = "Apple's Neural Engine";
+                enc_name = npu;
+#else
+                (void)err;
+                die("%s: this pktito was built without ANE=1", npu);
+#endif
+            }
+        } else if (build_qnn) {
+#ifdef PK_QNN
+            const char *cache = utf8_getenv("PKTITO_QNN_CACHE");
+            hush_begin();
+            qnn = pk_qnn_open(m, 0, cache, err, sizeof err);
+            hush_end();
+            if (!qnn)
+                die("--npu: %s", err);
+            pk_cohere_set_qnn(c, qnn);
+            enc_kind = "the Hexagon NPU";
+            enc_name = cache ? cache : "the graph built here";
 #endif
         } else {
             on_gpu = pk_cohere_gpu_open(c, &gi);
@@ -3196,7 +3241,7 @@ static int cohere(const opts *o, pk_model *m) {
         printf("model     %s\n", pk_model_name(m));
         printf("backend   %s, %d threads\n", pk_backend(), pk_cohere_threads(c));
         if (enc_name)
-            printf("encoder   Apple's Neural Engine (%s)\n", enc_name);
+            printf("encoder   %s (%s)\n", enc_kind, enc_name);
         else if (on_gpu)
             printf("encoder   %s (%s, %s)\n", gi.device, gi.api, gi.tier);
         printf("audio     %.2f s, %zu chunks of %.2f s in all, %zu tokens\n", audio, out.chunks, out.audio,
@@ -3210,6 +3255,9 @@ static int cohere(const opts *o, pk_model *m) {
     pk_cohere_free(c);
 #ifdef PK_ANE
     pk_ane_free(ane);
+#endif
+#ifdef PK_QNN
+    pk_qnn_free(qnn);
 #endif
     return rc;
 }

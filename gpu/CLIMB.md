@@ -521,8 +521,11 @@ at `align_boundary_layer`) with full compute/transfer/host barriers.
 
 - **`tests/vkcheck`** (extended with RMSNorm, SiLU `conv3x3s2`, SwiGLU,
   QK-RMSNorm+RoPE, and Cohere FlashAttention): **121/121 ok** on NVIDIA GB10
-  (`T1=1 T2=1 T3=1`), **113/113 ok** on Intel Iris Xe ADL GT2 (`T1=0 T2=1 T3=1`).
+  (`T1=1 T2=1 T3=1`) and NVIDIA RTX 5090 (`T1=1 T2=1 T3=1`), **113/113 ok** on
+  Intel Iris Xe ADL GT2 (`T1=0 T2=1 T3=1`) and Qualcomm Adreno X2-85
+  (`T1=0 T2=1 T3=1`, T2 error `6.1e-5 <= 1e-4`).
 - **`PKTITO_GPU_CHECK=1` encoder cosine vs CPU int8 (`test.wav`, 3 chunks, 0 NaNs):**
+  - RTX 5090: nano T1 `0.99982–0.99996`, 2B T1 `0.99729–0.99982`
   - GB10 nano: T1 `0.99982–0.99996`, T2 `0.99991–0.99995`, T3 `0.99734–0.99992`
   - GB10 2B (48 layers): T1 `0.99729–0.99982`, T2 `0.99906–0.99985`, T3 `0.99233–0.99966`
   - Iris Xe nano: T2 `0.99988–0.99994`, T3 `0.99739–0.99992`
@@ -561,10 +564,18 @@ peak GEMM; T2 is `98–103 ms/chunk`) on 2B. End-to-end climb hypotheses:
 
 #### End-to-End Speed Benchmarks (`pktito-c bench`, Best of 3, vs Climbed CPU)
 
-| Board                      | Host CPU            | Model | Clip              | CPU Time (×RT)   | Vulkan T1 (×RT)      | Vulkan T2 (×RT)      | Best GPU vs CPU                    |
-| -------------------------- | ------------------- | ----- | ----------------- | ---------------- | -------------------- | -------------------- | ---------------------------------- |
-| **DGX Spark GB10** (Linux) | 20c Grace SVE+I8MM  | nano  | `test.wav` (60 s) | 0.358 s (167.4×) | **0.179 s (334.7×)** | 0.195 s (307.5×)     | **2.00×** (T1 auto)                |
-| **DGX Spark GB10** (Linux) | 20c Grace SVE+I8MM  | nano  | `ch01` (640.5 s)  | 3.500 s (183.0×) | 1.441 s (444.5×)     | **1.435 s (446.2×)** | **2.44×** (T1 auto)                |
-| **DGX Spark GB10** (Linux) | 20c Grace SVE+I8MM  | 2B    | `test.wav` (60 s) | —                | **0.397 s (151.0×)** | 0.421 s (142.5×)     | T1 +6% over T2                     |
-| **DGX Spark GB10** (Linux) | 20c Grace SVE+I8MM  | 2B    | `ch01` (640.5 s)  | 11.704 s (54.7×) | **2.764 s (231.7×)** | 3.074 s (208.4×)     | **4.23×** (T1 auto)                |
-| **Iris Xe** (Linux)        | 14c i9-12900HK VNNI | nano  | `ch01` (640.5 s)  | 7.467 s (85.8×)  | n/a                  | **6.731 s (95.2×)**  | **1.11×** (`--gpu`, declined auto) |
+| Board                          | Host CPU               | Model | Clip              | CPU Time (×RT)   | Vulkan T1 (×RT)      | Vulkan T2 (×RT)      | Best GPU vs CPU                     |
+| ------------------------------ | ---------------------- | ----- | ----------------- | ---------------- | -------------------- | -------------------- | ----------------------------------- |
+| **RTX 5090** (Win11)           | 16c 9950X AVX-512 VNNI | nano  | `test.wav` (60 s) | 0.255 s (235.7×) | **0.171 s (351.6×)** | —                    | **1.49×** (T1 auto, 8.7 ms/chunk)   |
+| **RTX 5090** (Win11)           | 16c 9950X AVX-512 VNNI | nano  | `ch01` (640.5 s)  | 2.543 s (251.9×) | 1.378 s (464.9×)     | **1.359 s (471.4×)** | **1.87×** (T1 auto, 18 ms enc wait) |
+| **RTX 5090** (Win11)           | 16c 9950X AVX-512 VNNI | 2B    | `test.wav` (60 s) | —                | **0.341 s (175.8×)** | —                    | 30.9 ms/chunk (`B=2`), 55 ms wait   |
+| **RTX 5090** (Win11)           | 16c 9950X AVX-512 VNNI | 2B    | `ch01` (640.5 s)  | 7.724 s (82.9×)  | 2.740 s (233.7×)     | **2.710 s (236.4×)** | **2.85×** (T1 auto, 62 ms enc wait) |
+| **DGX Spark GB10** (Linux)     | 20c Grace SVE+I8MM     | nano  | `test.wav` (60 s) | 0.358 s (167.4×) | **0.179 s (334.7×)** | 0.195 s (307.5×)     | **2.00×** (T1 auto)                 |
+| **DGX Spark GB10** (Linux)     | 20c Grace SVE+I8MM     | nano  | `ch01` (640.5 s)  | 3.500 s (183.0×) | 1.441 s (444.5×)     | **1.435 s (446.2×)** | **2.44×** (T1 auto)                 |
+| **DGX Spark GB10** (Linux)     | 20c Grace SVE+I8MM     | 2B    | `test.wav` (60 s) | —                | **0.397 s (151.0×)** | 0.421 s (142.5×)     | T1 +6% over T2                      |
+| **DGX Spark GB10** (Linux)     | 20c Grace SVE+I8MM     | 2B    | `ch01` (640.5 s)  | 11.704 s (54.7×) | **2.764 s (231.7×)** | 3.074 s (208.4×)     | **4.23×** (T1 auto)                 |
+| **Iris Xe** (Linux)            | 14c i9-12900HK VNNI    | nano  | `ch01` (640.5 s)  | 7.467 s (85.8×)  | n/a                  | **6.731 s (95.2×)**  | **1.11×** (`--gpu`, declined auto)  |
+| **Adreno X2-85** (Win11 ARM64) | 6P Oryon SVE+I8MM      | nano  | `test.wav` (60 s) | 0.595 s (100.8×) | n/a                  | 1.251 s (48.0×)      | 0.48× (`--gpu`, declined auto)      |
+| **Adreno X2-85** (Win11 ARM64) | 6P Oryon SVE+I8MM      | nano  | `ch01` (640.5 s)  | 7.638 s (83.9×)  | n/a                  | 12.999 s (49.3×)     | 0.59× (`--gpu`, declined auto)      |
+
+On RTX 5090 (`gpucheck.exe`: `50,969 vs 6,583 GMAC/s = 7.7×` nano, `50,549 vs 6,902 = 7.3×` 2B), `PKTITO_GPU_PROFILE=1` T1 (`B=2`) runs at **8.70 ms/chunk** on nano and **30.87 ms/chunk** on 2B; on `ch01` the encoder is >97% hidden behind 16-core Zen 5 CPU decoding (`18 ms` wait nano, `62 ms` wait 2B), so T1 and T2 reach virtually identical wall times (`464.9×–471.4×` nano, `233.7×–236.4×` 2B).

@@ -113,6 +113,10 @@ void       pk_cohere_times_get(const pk_cohere *c, pk_cohere_times *out);
 struct pk_ane;
 void       pk_cohere_set_ane(pk_cohere *c, struct pk_ane *e);
 #endif
+#ifdef PK_QNN
+struct pk_qnn;
+void       pk_cohere_set_qnn(pk_cohere *c, struct pk_qnn *e);
+#endif
 int        pk_cohere_set_gpu(pk_cohere *c, int mode);
 int        pk_cohere_ensure_gpu(pk_cohere *c);
 int        pk_cohere_gpu(const pk_cohere *c, pk_gpu_info *out);
@@ -191,6 +195,12 @@ struct pk_cohere {
     struct pk_ane *ane;            /* borrowed from pk_asr or caller; not freed here */
     float *ane_x;                  /* [Te][D] when encoder runs on ANE (avoids CPU ebuf) */
     size_t ane_x_cap;
+#endif
+#ifdef PK_QNN
+    struct pk_qnn *qnn;            /* borrowed from pk_asr or caller; not freed here */
+    float *qnn_x;                  /* [Te][D] when encoder runs on QNN (single-chunk) */
+    size_t qnn_x_cap;
+    void *qnn_slots;               /* persistent double-buffered QNN pipeline workspace */
 #endif
     pk_gpu_cohere *gpu;            /* Vulkan GPU encoder when active */
     int            gpu_mode;       /* PK_GPU_MODE_OFF / AUTO / FORCE */
@@ -274,9 +284,10 @@ struct pk_cohere {
     int n_slots;
 };
 
-/* bytes of memory, 64-byte aligned, or NULL: aligned_alloc with the size
- * made the whole lines C11 asks of it */
+/* bytes of memory, 64-byte aligned, or NULL: aligned_alloc (_aligned_malloc on
+ * Windows) with the size made the whole lines C11 asks of it; free with co_free */
 void *co_alloc(size_t bytes);
+void  co_free(void *p);
 
 /* A buffer of at least bytes, 64-byte aligned, its old contents gone: 0, or
  * -1 out of memory, with *p and *cap as they were. */

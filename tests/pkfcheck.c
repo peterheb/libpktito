@@ -1303,6 +1303,135 @@ static void graph_cases(void) {
     pk_model_free(m);
 #undef GRAPH
 }
+
+typedef struct {
+    char magic[32], key[176], chip[32], made[64], built[64];
+    uint32_t n_out, pad;
+    char names[8][16];
+    uint32_t id[8], rank[8], dims[8][4];
+    uint64_t bytes;
+} cohere_graph_head;
+_Static_assert(sizeof(cohere_graph_head) == 704, "Cohere graph file header");
+
+static void cohere_graph_write(cohere_graph_head *h, const pk_model *m, const uint8_t digest[32],
+                               uint32_t T0, const char *chip) {
+    const uint32_t T1 = (T0 + 1) / 2, T2 = (T1 + 1) / 2, T3 = (T2 + 1) / 2;
+    const uint32_t shape[6][4] = { { 1, T0, m->n_mels, 1 }, { 1, T1, 1, 1 }, { 1, T2, 1, 1 },
+                                   { T3, 1 },               { 1, 1, T3 },    { T3, m->d_model } };
+    static const uint32_t rank[6] = { 4, 4, 4, 2, 3, 2 };
+    const uint32_t n_out = (m->co && m->co->has_align) ? 3u : 1u;
+    memset(h, 0, sizeof *h);
+    strcpy(h->magic, "pktito-qnn-cohere 1");
+    const char *src = pk_model_meta(m, "source_sha256"), *conv = pk_model_meta(m, "converter");
+    if (src && conv) {
+        snprintf(h->key, sizeof h->key, "%s %s %u %u", src, conv, T0, m->n_layers);
+    } else {
+        char hex[65];
+        for (int i = 0; i < 32; i++)
+            snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+        snprintf(h->key, sizeof h->key, "%s %u %u", hex, T0, m->n_layers);
+    }
+    snprintf(h->chip, sizeof h->chip, "%s", chip);
+    strcpy(h->made, "pktito 0.1.0 pkfcheck");
+    strcpy(h->built, "v2.51.0.260929181845");
+    h->n_out = n_out;
+    h->pad = 0;
+    for (uint32_t k = 0; k < 5u + n_out; k++) {
+        const uint32_t idx = k < 5u ? k : 5u;
+        snprintf(h->names[k], sizeof h->names[k], "t%u", k < 5u ? k : 5500u + k);
+        h->id[k] = k < 5u ? k + 1u : 3300u + k;
+        h->rank[k] = rank[idx];
+        memcpy(h->dims[k], shape[idx], sizeof shape[idx]);
+    }
+    h->bytes = GRAPH_BIN;
+}
+
+static void expect_cohere_graph(const char *what, const pk_model *m, uint32_t frames, const char *chip,
+                                const cohere_graph_head *h, size_t n, uint64_t size, int want) {
+    unsigned char *p = malloc(n ? n : 1);
+    memcpy(p, h, n);
+    char err[256] = "";
+    g_cases++;
+    const int taken = pk_qnn_check(m, frames, chip, p, n, size, err, sizeof err) == 0;
+    if (taken != want)
+        FAIL("%s: %s", what, taken ? "taken" : err);
+    else if (!taken && !err[0])
+        FAIL("%s: refused without a reason", what);
+    free(p);
+}
+
+static void cohere_graph_cases(void) {
+    char err[256], what[96];
+    pk_model *m = pk_model_from_bytes(g_file, g_n, err, sizeof err);
+    g_cases++;
+    if (!m) {
+        FAIL("the tiny Cohere model, for its graph: %s", err);
+        return;
+    }
+    static const char chip[] = "88,81,8,1,1";
+    const uint64_t size = sizeof(cohere_graph_head) + GRAPH_BIN;
+    cohere_graph_head h0, h;
+    cohere_graph_write(&h0, m, g_m.digest, 3072, chip);
+    const uint32_t nio = 5u + h0.n_out;
+#define CGRAPH(why, on, stmt) do { h = h0; stmt; expect_cohere_graph(why, m, 0, on, &h, sizeof h, size, 0); } while (0)
+
+    expect_cohere_graph("a Cohere graph", m, 0, chip, &h0, sizeof h0, size, 1);
+    expect_cohere_graph("a Cohere graph, where QNN names no chip", m, 0, NULL, &h0, sizeof h0, size, 1);
+    expect_cohere_graph("a Cohere graph, on another SoC of its Hexagon", m, 0, "87,81,8,1,0", &h0, sizeof h0, size, 1);
+    h = h0;
+    memset(h.chip, 0, sizeof h.chip);
+    expect_cohere_graph("a Cohere graph that names no chip", m, 0, chip, &h, sizeof h, size, 1);
+    CGRAPH("a Cohere graph of another Hexagon's", "69,79,8,1,0", (void)0);
+
+    for (size_t n = 0; n < sizeof h0; n++)
+        expect_cohere_graph("a Cohere header cut short", m, 0, chip, &h0, n, n, 0);
+    expect_cohere_graph("a Cohere header cut short of the file", m, 0, chip, &h0, sizeof h0 - 1, size, 0);
+    expect_cohere_graph("a Cohere header longer than its file", m, 0, chip, &h0, sizeof h0, sizeof h0 - 1, 0);
+    expect_cohere_graph("a Cohere binary a byte short", m, 0, chip, &h0, sizeof h0, size - 1, 0);
+    expect_cohere_graph("a Cohere binary a byte long", m, 0, chip, &h0, sizeof h0, size + 1, 0);
+
+    CGRAPH("a Cohere graph with pad nonzero", chip, h.pad = 1);
+    CGRAPH("a Cohere graph with n_out 0", chip, h.n_out = 0);
+    CGRAPH("a Cohere graph with n_out 2", chip, h.n_out = 2);
+    CGRAPH("a Cohere graph with wrong n_out", chip, h.n_out = h0.n_out == 3u ? 1u : 3u);
+    CGRAPH("Parakeet magic on a Cohere graph", chip, memset(h.magic, 0, sizeof h.magic); strcpy(h.magic, "pktito-qnn-graph 2"));
+    for (size_t i = 0; i < sizeof h0.magic; i++)
+        CGRAPH("Cohere magic a bit off", chip, h.magic[i] ^= 1);
+    for (size_t i = 0; i < sizeof h0.key; i++)
+        CGRAPH("Cohere key a bit off", chip, h.key[i] ^= 1);
+    cohere_graph_write(&h, m, g_m.digest, 3000, chip);
+    expect_cohere_graph("a Cohere graph for 3000 frames, read for 3072", m, 0, chip, &h, sizeof h, size, 0);
+    expect_cohere_graph("a Cohere graph for 3000 frames, read for 3000", m, 3000, chip, &h, sizeof h, size, 1);
+
+    for (uint32_t k = 0; k < nio; k++) {
+        snprintf(what, sizeof what, "Cohere io %u name empty", k);
+        CGRAPH(what, chip, memset(h.names[k], 0, sizeof h.names[k]));
+        snprintf(what, sizeof what, "Cohere io %u name unterminated", k);
+        CGRAPH(what, chip, memset(h.names[k], 'n', sizeof h.names[k]));
+        for (uint32_t j = 0; j < k; j++) {
+            snprintf(what, sizeof what, "Cohere io %u dup name %u", k, j);
+            CGRAPH(what, chip, memcpy(h.names[k], h.names[j], sizeof h.names[k]));
+            snprintf(what, sizeof what, "Cohere io %u dup id %u", k, j);
+            CGRAPH(what, chip, h.id[k] = h.id[j]);
+        }
+        snprintf(what, sizeof what, "Cohere io %u wrong rank", k);
+        CGRAPH(what, chip, h.rank[k] = h0.rank[k] + 1);
+        snprintf(what, sizeof what, "Cohere io %u wrong dim 0", k);
+        CGRAPH(what, chip, h.dims[k][0] = h0.dims[k][0] + 1);
+    }
+
+    CGRAPH("Cohere binary 0 bytes", chip, h.bytes = 0);
+    CGRAPH("Cohere binary short", chip, h.bytes = GRAPH_BIN - 1);
+    CGRAPH("Cohere binary long", chip, h.bytes = GRAPH_BIN + 1);
+    h = h0;
+    h.bytes = (uint64_t)1 << 32;
+    expect_cohere_graph("Cohere binary 4 GiB", m, 0, chip, &h, sizeof h, sizeof h + h.bytes, 0);
+    h.bytes = ((uint64_t)1 << 32) - 1;
+    expect_cohere_graph("Cohere binary 4 GiB - 1", m, 0, chip, &h, sizeof h, sizeof h + h.bytes, 1);
+
+    pk_model_free(m);
+#undef CGRAPH
+}
 #endif
 
 /* ------------------------------------------------------------- the engine --- */
@@ -2733,7 +2862,9 @@ int main(int argc, char **argv) {
     }
     meaning = g_cases - at, at = g_cases;
 #ifdef PK_QNN
-    if (!g_diar && !g_embed && !g_cohere)
+    if (g_cohere)
+        cohere_graph_cases();
+    else if (!g_diar && !g_embed)
         graph_cases();
 #endif
     graph = g_cases - at, at = g_cases;

@@ -296,17 +296,14 @@ int pk_asr_ane_warm(pk_asr *a, char *err, size_t errlen) {
 }
 
 int pk_asr_use_qnn(pk_asr *a, int on, const char *cache, char *err, size_t errlen) {
-    if (a->co && on) {
-        if (err && errlen)
-            snprintf(err, errlen, "%s runs on the CPU alone", pk_model_name(a->m));
-        return -1;
-    }
 #ifdef PK_QNN
     pk_qnn *e = NULL;
     if (on && !(e = pk_qnn_open(a->m, 0, cache, err, errlen)))
         return -1;
     pk_qnn_free(a->qnn);
     a->qnn = e;
+    if (a->co)
+        pk_cohere_set_qnn(a->co, e);
     return 0;
 #else
     (void)a;
@@ -341,8 +338,6 @@ int pk_asr_use_encoder(pk_asr *a, const char *path, char *err, size_t errlen) {
     if (ends_with(p, n, ".mlmodelc"))
         return pk_asr_use_ane(a, p, err, errlen);
     if (ends_with(p, n, ".qnn")) {
-        if (a->co)
-            return refuse(err, errlen, "this Cohere model has no QNN encoder yet");
         /* a graph that isn't there would have pk_asr_use_qnn compile one
          * from the whole model and write it there, 714 MB in a minute or
          * two: what --npu asks for with no graph beside the model, and not what naming a file does */

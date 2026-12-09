@@ -94,7 +94,7 @@ static int co_cross_into(pk_cohere *c, float **ck_p, float **cv_p, size_t *cap_p
     const size_t cap = up16z(A);
     pk_act a;
     if (A > *cap_p || !*ck_p) {
-        free(*ck_p), free(*cv_p);
+        co_free(*ck_p), co_free(*cv_p);
         *ck_p = co_alloc(per * cap * sizeof(float));
         *cv_p = co_alloc(per * cap * sizeof(float));
         *cap_p = *ck_p && *cv_p ? cap : 0;
@@ -102,7 +102,7 @@ static int co_cross_into(pk_cohere *c, float **ck_p, float **cv_p, size_t *cap_p
             return -1;
     }
     if (cap > c->xb_cap || !c->xb) {
-        free(c->xb);
+        co_free(c->xb);
         c->xb = co_alloc(cap * ((size_t)H + 2 * Q) * sizeof(float));
         c->xb_cap = c->xb ? cap : 0;
         if (!c->xb_cap)
@@ -490,10 +490,10 @@ long co_score(pk_cohere *c, const uint32_t *prompt, size_t P, const uint32_t *id
 void co_slot_free(co_slot *s) {
     if (!s)
         return;
-    free(s->feat), free(s->hc), free(s->hb);
-    free(s->ck), free(s->cv);
-    free(s->kc), free(s->vc);
-    free(s->ids);
+    co_free(s->feat), co_free(s->hc), co_free(s->hb);
+    co_free(s->ck), co_free(s->cv);
+    co_free(s->kc), co_free(s->vc);
+    co_free(s->ids);
     memset(s, 0, sizeof *s);
 }
 

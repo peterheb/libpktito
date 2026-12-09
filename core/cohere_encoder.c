@@ -42,6 +42,9 @@
 #ifdef PK_ANE
 #include "ane.h"
 #endif
+#ifdef PK_QNN
+#include "qnn.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -405,6 +408,39 @@ int co_encode(pk_cohere *c, uint32_t T0) {
             return -1;
     }
 #endif
+#ifdef PK_QNN
+    int qnn_ran = 0;
+    float *qnn_hc = NULL, *qnn_hb = NULL;
+    if (c->qnn && T0 <= pk_qnn_frames(c->qnn)) {
+        if (co_grow((void **)&c->qnn_x, &c->qnn_x_cap, (size_t)T3 * D * sizeof(float)))
+            return -1;
+        const int check = pk_env_on("PKTITO_QNN_CHECK");
+        if (check && w->has_align) {
+            qnn_hc = co_alloc((size_t)T3 * D * sizeof(float));
+            qnn_hb = co_alloc((size_t)T3 * D * sizeof(float));
+            if (!qnn_hc || !qnn_hb) {
+                co_free(qnn_hc), co_free(qnn_hb);
+                return -1;
+            }
+        }
+        const uint32_t Te = pk_qnn_encode_taps(c->qnn, c->feat, T0, c->qnn_x,
+                                               w->has_align ? (check ? qnn_hc : c->hc) : NULL,
+                                               w->has_align ? (check ? qnn_hb : c->hb) : NULL);
+        if (Te) {
+            if (!check) {
+                c->x = c->qnn_x;
+                c->A = Te;
+                return 0;
+            }
+            qnn_ran = 1;
+        } else {
+            co_free(qnn_hc), co_free(qnn_hb);
+            qnn_hc = qnn_hb = NULL;
+            if (m->encoder_coreml)
+                return -1;
+        }
+    }
+#endif
     if (m->encoder_coreml)
         return -1;
     if (pk_cohere_ensure_gpu(c)) {
@@ -439,17 +475,80 @@ int co_encode(pk_cohere *c, uint32_t T0) {
             pk_sincosf((float)t * w->rope[i], &c->rs[(size_t)t * (dk / 2) + i],
                        &c->rc[(size_t)t * (dk / 2) + i]);
 
-    for (uint32_t i = 0; i < m->n_layers; i++) {
+    uint32_t n_run = m->n_layers;
+#ifdef PK_QNN
+    if (qnn_ran && pk_qnn_layers(c->qnn) < m->n_layers)
+        n_run = pk_qnn_layers(c->qnn);
+#endif
+    for (uint32_t i = 0; i < n_run; i++) {
         const pk_co_enc *L = &w->el[i];
-        if (ff(c, &L->ff1, T3) || attention(c, L, T3) || convolution(c, L, T3) || ff(c, &L->ff2, T3))
+        if (ff(c, &L->ff1, T3) || attention(c, L, T3) || convolution(c, L, T3) || ff(c, &L->ff2, T3)) {
+#ifdef PK_QNN
+            co_free(qnn_hc), co_free(qnn_hb);
+#endif
             return -1;
+        }
         /* the alignment heads read two blocks' outputs (core/cohere_align.c) */
         if (w->has_align && i == w->al.ctc_layer)
             memcpy(c->hc, c->x, (size_t)T3 * D * sizeof(float));
         if (w->has_align && i == w->al.boundary_layer)
             memcpy(c->hb, c->x, (size_t)T3 * D * sizeof(float));
     }
-    co_rms_rows(c, c->x, c->x, T3, D, w->enc_norm, w->rms_eps);
+    if (n_run == m->n_layers)
+        co_rms_rows(c, c->x, c->x, T3, D, w->enc_norm, w->rms_eps);
+#ifdef PK_QNN
+    if (qnn_ran) {
+        const size_t cnt = (size_t)T3 * D;
+        const float *qs[3] = { c->qnn_x, qnn_hc, qnn_hb };
+        const float *cs[3] = { c->x, c->hc, c->hb };
+        const char *tag[3] = { "x", "hc", "hb" };
+        const int nchk = (n_run == m->n_layers && w->has_align && qnn_hc && qnn_hb) ? 3 : 1;
+        for (int which = 0; which < nchk; which++) {
+            double mean_c = 0.0, worst_c = 1.0, maxd = 0.0, w_qn = 0.0, w_cn = 0.0;
+            uint32_t worst_t = 0, max_t = 0;
+            size_t nans = 0;
+            for (uint32_t t = 0; t < T3; t++) {
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (uint32_t d = 0; d < D; d++) {
+                    double qv = qs[which][(size_t)t * D + d], cv = cs[which][(size_t)t * D + d];
+                    if (!isfinite(qv)) { nans++; continue; }
+                    dot += qv * cv;
+                    na += qv * qv;
+                    nb += cv * cv;
+                    double diff = fabs(qv - cv);
+                    if (diff > maxd) { maxd = diff; max_t = t; }
+                }
+                double cs_t = (na > 0.0 && nb > 0.0) ? dot / (sqrt(na) * sqrt(nb)) : 0.0;
+                mean_c += cs_t;
+                if (cs_t < worst_c) { worst_c = cs_t; worst_t = t; w_qn = sqrt(na); w_cn = sqrt(nb); }
+            }
+            fprintf(stderr, "cohere qnn check[%s] L=%u T3=%u: mean_cos=%.6f worst=%.6f@t=%u(|q|=%.3g,|c|=%.3g) max_abs=%.4g@t=%u nans=%zu\n",
+                    tag[which], n_run, T3, mean_c / (double)T3, worst_c, worst_t, w_qn, w_cn, maxd, max_t, nans);
+        }
+        if (n_run == m->n_layers) {
+            memcpy(c->x, c->qnn_x, cnt * sizeof(float));
+            if (w->has_align && qnn_hc && qnn_hb) {
+                memcpy(c->hc, qnn_hc, cnt * sizeof(float));
+                memcpy(c->hb, qnn_hb, cnt * sizeof(float));
+            }
+        } else {
+            /* finish remaining CPU layers so transcription remains valid */
+            for (uint32_t i = n_run; i < m->n_layers; i++) {
+                const pk_co_enc *L = &w->el[i];
+                if (ff(c, &L->ff1, T3) || attention(c, L, T3) || convolution(c, L, T3) || ff(c, &L->ff2, T3)) {
+                    co_free(qnn_hc), co_free(qnn_hb);
+                    return -1;
+                }
+                if (w->has_align && i == w->al.ctc_layer)
+                    memcpy(c->hc, c->x, cnt * sizeof(float));
+                if (w->has_align && i == w->al.boundary_layer)
+                    memcpy(c->hb, c->x, cnt * sizeof(float));
+            }
+            co_rms_rows(c, c->x, c->x, T3, D, w->enc_norm, w->rms_eps);
+        }
+        co_free(qnn_hc), co_free(qnn_hb);
+    }
+#endif
     if (c->gpu && pk_env_on("PKTITO_GPU_CHECK")) {
         double dot = 0.0, na = 0.0, nb = 0.0, maxd = 0.0;
         const size_t cnt = (size_t)T3 * D;

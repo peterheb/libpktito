@@ -1504,3 +1504,104 @@ tools/pktito_tools/wer.py normalizes them:
 v3's graph strays from its CPU as far as v2's does from its own. The run
 files are pktito-mac's (pktito-app ALICEBENCH.md's x2elite rows, 90e9d3c
 for v2).
+
+# 2026-12-09 - Cohere Transcribe 2 (nano and 2B) on Hexagon V81
+
+## The machines and the tools
+
+|            |                                                                                                                                                               |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| compiler   | 9950X WSL2 (Ubuntu, gcc 15.2.0 + QAIRT 2.51.0.260929 x86_64 prepare library); Windows ARM64 cross-builds with llvm-mingw 20260922 (clang, `QNN=1`)            |
+| NPU board  | x2elite (HP OmniBook 5 16, Snapdragon X2 Elite X2E-84-100, Hexagon V81 `88,81,8,1,1`, 6 Prime + 6 Perf Oryon cores, 32 GB, Windows 11 Home 26H1, mains)       |
+| models     | cohere-transcribe-2.0-nano.pkf (24L, D=768, 502.0 MB; slim 140.8 MB), cohere-transcribe-2.0.pkf (48L, D=1280, 2224.7 MB; slim 239.9 MB)                       |
+| graph file | `pktito-qnn-cohere 1`, 704-byte little-endian header (`n_out` = 3: `enc`, `hc`, `hb` alignment taps, 8 I/O tensors), validated by `tests/pkfcheck`            |
+| profiling  | `PKTITO_QNN_PROFILE=1` (`3004 Accelerator (execute) time`, reversed-order A/B across test.wav's 3 chunks, 2 rounds) and `PKTITO_QNN_CHECK=1` against CPU      |
+| whole runs | `pktito-c.exe bench` (best of 3) on `tests/data/test.wav` (60 s, 3 chunks) and AliceBench `ch01` (640.5 s, 23 chunks), continuous batching in `core/cohere.c` |
+| accuracy   | `tests/cocheck.exe --encoder *.qnn` against int8 CPU over 498 recordings <= 30.72 s (`ls200` + 5 FLEURS languages: de, es, fr, it, pl; 5,069 s)               |
+
+## Graph design and FP16 stabilization (kept)
+
+Cohere's FastConformer graph (`make_cohere_graph` in `npu/qnn.c`) builds:
+
+- SiLU subsampling (`conv0`, `dw1`, `sub_pw1`, `dw2`, `sub_pw2`, `sub_out`),
+  masking padded frames with `[1][T1][1][1]` and `[1][T2][1][1]`;
+- Static residual scaling (`scale=4` nano, `8` for 2B), SwiGLU `ff_scale=16`
+  (up divided by 16, down weights multiplied by 16), and `qk_scale=32` into
+  QK-Norm, matching `tools/ane/cohere_encoder.py`;
+- Native `QNN_OP_RMS_NORM` on the residual stream and QK-Norm;
+- Wide `[1][1][T3][D]` depthwise convolution with SiLU before reshaping back to
+  `[T3][D]`;
+- Three `APP_READ` outputs (`enc`, unscaled `hc` at `ctc_layer`, unscaled `hb`
+  at `boundary_layer`) so word-boundary alignment runs unchanged on CPU.
+
+`PKTITO_QNN_CHECK=1` on `test.wav` shows `hc` and `hb` match CPU to `0.999992–0.999997`
+mean cosine (`worst >= 0.99987`), and final `enc` matches to `0.995–0.9998` mean
+cosine (a single silence/register-spike frame in chunk 2 `t=244..248` where one
+channel peaks at ~733 accounts for the `0.14–0.26` single-frame cosine floor,
+with exact transcript parity to CPU on both nano and 2B).
+
+## Hexagon V81 graph climb (X2 Elite, reversed-order A/B)
+
+Initial nano baseline (`r0s0`: 3D broadcast `[1][T3][half]` split-half RoPE,
+`FullyConnected` for `sub_pw1`/`sub_pw2`, native `RmsNorm`, `P=13`,
+`highPrecisionSigmoid=true`) ran `46.90–48.04 ms` per chunk (`513.6 M` cycles:
+`att 203.3 M`, `sub 65.5 M`). Each candidate was compiled on 9950X and measured
+on X2 Elite in reversed-order A/B (`3004 Accelerator (execute) time`, 3 chunks
+of `test.wav`, 2 rounds):
+
+| variant (nano unless noted)                         | accel ms (3 chunks, 2 rounds)          | total cycles  | verdict / note                                                                 |
+| --------------------------------------------------- | -------------------------------------- | ------------- | ------------------------------------------------------------------------------ |
+| `r0s0` baseline (`P=13`, native RmsNorm, `scale=4`) | 46.90–48.04 ms                         | 513.6 M       | baseline (`att 203.3 M`, `sub 65.5 M`, `363 MB`)                               |
+| `mm` (max-abs pre-scaled RMSNorm)                   | ~65 ms (`ch01` 203.5x vs 266.2x)       | —             | rejected (`431 MB`, slower, worse cosine than native `QNN_OP_RMS_NORM`)        |
+| `r1` / `r2` / `r3` (2D / split-matmul RoPE)         | 58–67 ms                               | —             | rejected (`ElementWiseSubtract` spiked 20x to 1.0 M/L on unaligned `half=48`)  |
+| `s1` (FP16 1x1 `Conv2d` for `sub_pw1`/`sub_pw2`)    | 41.18–41.80 ms (-12.2%)                | —             | kept (`sub` 65.5 M -> 32.9 M cycles; stays 4D NHWC crouton, fuses Conv2d+SiLU) |
+| `s2` (2D `[T][F*C]*[T][1]` subsampling masks)       | ~45.4 ms (+4.2 ms vs `s1`)             | —             | rejected (4D crouton broadcast masks beat 2D reshapes)                         |
+| `c1` (2D `[T][D]` conv SiLU on nano)                | ~43.5–44.5 ms (+2–3 ms vs `s1`)        | —             | rejected on nano                                                               |
+| `P=none` / `P=0` / `hpsig=0` on `r0s1`              | 42.9–50.8 / 47.9 / 43.7–47.0 vs 41.57  | —             | rejected (`P=13` + `highPrecisionSigmoid=true` kept)                           |
+| `r4s1` (full-width 32-aligned `[1][T3][dk]` RoPE)   | 39.68 ms (vs `P=5` 39.89 ms)           | —             | intermediate win: `x*[cos\|cos] + [x1\|x0]*[-sin\|+sin]`, 0 `sub`, half `mul`  |
+| **`r5s1`** (`r4` + tiled `[H][T3][dk]` RoPE + `s1`) | **38.06–38.69 ms (-18.8%, 807x NPU)**  | **428.4 M**   | **kept**: `att` 203.3 -> 128.9 M (-36.6%), `sub` 65.5 -> 33.0 M (-50%), 362 MB |
+| 2B `r0s0` baseline                                  | 261.5–279.1 ms                         | 1,993.6 M     | baseline (`test.wav` 1.080 s / 55.6x, `ch01` 7.60–8.31 s)                      |
+| **2B `r5s1`**                                       | **252.9–260.2 ms**                     | **1,718.3 M** | **kept**: -13.8% cycles (`sub` 34.3 M, `att` 474.7 M), `test.wav` 0.921 s      |
+| 2B `r5s1c1` (2D `[T][D]` conv SiLU on 2B)           | 253.1–259.3 ms (vs `r5s1` 255.2–260.2) | 1,711.6 M     | rejected: within 0.4% noise on 2B and +2–3 ms slower on nano                   |
+
+## Continuous batching and scheduler tuning (`co_run_chunks_qnn`)
+
+`core/cohere.c` runs QNN encoding asynchronously on `c->gpu_pool` while the CPU
+thread pool decodes ready chunks in lockstep (B=16 nano, B=8 2B). A/B tests on
+X2 Elite (`nano-r5s1.qnn` and `2b-r5s1.qnn`, `neon-sve`, 6 Prime threads):
+
+- Per-recording `vote(1)`/`vote(0)` vs per-chunk `vote`: within 0.4% thermal
+  noise on 2B `ch01` (7.274 vs 7.347 s) and inside run-to-run spread on nano
+  `ch01` (1.962–2.277 s); rejected to keep `npu/qnn.h` minimal.
+- `min_batch` on 3-chunk `test.wav`: `min_batch=1` beats `min_batch=2` and `3`
+  on both nano (0.257 s / 233.3x vs 0.270 s / 222.3x and 0.297 s) and 2B
+  (0.880 s / 68.1x vs 0.897 s and 1.045 s), matching `co_run_chunks_ane`.
+- `min_batch` on 23-chunk 2B `ch01`: `min_batch=2` (7.274 s / 88.1x), `4`
+  (7.397 s), `6` (7.269 s), `8` (8.227 s) — at `min_batch=2` the 2B NPU is
+  already saturated across all 23 chunks (`enc + tokens = 5.96 s` vs `5.99 s` at
+  `min_batch=6`). Kept `min_batch = (B >= 2 && n >= 4) ? 2 : 1`.
+
+Whole runs on Snapdragon X2 Elite (`pktito-c.exe bench`, best of 3, 6 Prime
+threads, `neon-sve`):
+
+| model | recording       | CPU (6 Prime)    | Hexagon V81 (`r5s1`) | speedup | NPU enc wait |
+| ----- | --------------- | ---------------- | -------------------- | ------- | ------------ |
+| nano  | test.wav (60 s) | 0.625 s (96.0x)  | 0.257 s (233.3x)     | 2.43x   | 0.045 s      |
+| nano  | ch01 (640.5 s)  | 6.706 s (95.5x)  | 1.962 s (326.5x)     | 3.42x   | 0.077 s      |
+| 2B    | test.wav (60 s) | 2.75 s (~21.8x)  | 0.880 s (68.1x)      | 3.13x   | 0.368 s      |
+| 2B    | ch01 (640.5 s)  | 29.088 s (22.0x) | 7.274 s (88.1x)      | 4.00x   | 2.054 s      |
+
+## Corpus accuracy vs int8 CPU (498 recordings <= 30.72 s, 5,069 s, ls200 + 5 FLEURS)
+
+Measured on Snapdragon X2 Elite (Hexagon V81, `r5s1` graphs with slim `.pkf`
+files) via `tests/cocheck.exe`:
+
+| model         | changed  | WER CPU -> QNN (diff)  | dlogp/tok (paired t) | flips | word times exact / <=10ms / >90ms |
+| ------------- | -------- | ---------------------- | -------------------- | ----- | --------------------------------- |
+| nano (`r5s1`) | 16 / 498 | 2.80% -> 2.77% (0.06%) | -0.00010 (t=-2.1)    | 16    | 96.02% / 99.50% / 7 of 10,648     |
+| 2B (`r5s1`)   | 5 / 498  | 2.02% -> 2.02% (0.01%) | -0.00007 (t=-2.1)    | 5     | 96.46% / 99.48% / 9 of 10,643     |
+
+Run-to-run determinism on `ch01` (`--json`, 3 consecutive runs):
+
+- nano `r5s1`: 3/3 byte-for-byte identical (SHA-256 `1d50667f726f0779...`).
+- 2B `r5s1`: 3/3 byte-for-byte identical (SHA-256 `7370150934de2dca...`; full == slim parity verified on both).
