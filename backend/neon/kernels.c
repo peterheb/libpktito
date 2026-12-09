@@ -1904,6 +1904,31 @@ static void k_layernorm(float *out, size_t os, const float *x, size_t xs, uint32
     }
 }
 
+static void k_rmsnorm(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                      const float *w, float eps) {
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        float32x4_t a0 = vdupq_n_f32(0), a1 = a0, a2 = a0, a3 = a0;
+        for (uint32_t i = 0; i < n; i += 16) {
+            float32x4_t c0 = vld1q_f32(v + i), c1 = vld1q_f32(v + i + 4);
+            float32x4_t c2 = vld1q_f32(v + i + 8), c3 = vld1q_f32(v + i + 12);
+            a0 = vaddq_f32(a0, vmulq_f32(c0, c0));
+            a1 = vaddq_f32(a1, vmulq_f32(c1, c1));
+            a2 = vaddq_f32(a2, vmulq_f32(c2, c2));
+            a3 = vaddq_f32(a3, vmulq_f32(c3, c3));
+        }
+        float ms = lanes_sum(a0, a1, a2, a3) / (float)n;
+        float32x4_t rv = vdupq_n_f32(1.0f / sqrtf(ms + eps));
+        for (uint32_t i = 0; i < n; i += 16) {
+            vst1q_f32(o + i, vmulq_f32(vmulq_f32(vld1q_f32(v + i), rv), vld1q_f32(w + i)));
+            vst1q_f32(o + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(v + i + 4), rv), vld1q_f32(w + i + 4)));
+            vst1q_f32(o + i + 8, vmulq_f32(vmulq_f32(vld1q_f32(v + i + 8), rv), vld1q_f32(w + i + 8)));
+            vst1q_f32(o + i + 12, vmulq_f32(vmulq_f32(vld1q_f32(v + i + 12), rv), vld1q_f32(w + i + 12)));
+        }
+    }
+}
+
 static void k_softmax(float *x, uint32_t n, float scale) {
     const float32x4_t sv = vdupq_n_f32(scale);
     float32x4_t mv = vdupq_n_f32(-INFINITY);
@@ -2755,6 +2780,7 @@ const pk_kernels pk_kernels_neon = {
     .chanscale = k_chanscale,
     .layernorm_div = k_layernorm_div,
     .gelu_tanh = k_gelu_tanh,
+    .rmsnorm = k_rmsnorm,
     /* .tanh is ref's: the embedder's 51 k values a 4 s clip in NEON were
      * inside pi5a's spread (CLIMB.md, 2026-12-03) */
 };

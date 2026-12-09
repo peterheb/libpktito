@@ -37,10 +37,31 @@ int co_grow(void **p, size_t *cap, size_t bytes) {
     return 0;
 }
 
+static void co_pack_ensure(pk_cohere *c, uint32_t T, uint32_t n) {
+    if (!pk_k_packs() || T < 16)
+        return;
+    const size_t cap = PK_PACKED_CAP(T, n);
+    if (cap <= c->packed.cap)
+        return;
+    int8_t *x = co_alloc(cap);
+    float *d = co_alloc((cap / 32) * sizeof(float));
+    _Atomic unsigned char *st = co_alloc(cap / 512);
+    if (!x || !d || !st) {
+        free(x), free(d), free(st);
+        return;
+    }
+    free(c->packed.x), free(c->packed.d), free(c->packed.st);
+    c->packed.x = x;
+    c->packed.d = d;
+    c->packed.st = st;
+    c->packed.cap = cap;
+}
+
 int co_quantize(pk_cohere *c, pk_act *act, const float *x, size_t xs, uint32_t T, uint32_t n) {
     if (co_grow((void **)&c->aq, &c->aq_cap, (size_t)T * n)
         || co_grow((void **)&c->ad, &c->ad_cap, (size_t)T * (n / CO_QB) * sizeof(float)))
         return -1;
+    co_pack_ensure(c, T, n);
     act->q = c->aq;
     act->d = c->ad;
     pk_quantize_on(c->pool, act, x, xs, T, n, CO_QB);
@@ -51,6 +72,7 @@ int co_act(pk_cohere *c, pk_act *act, uint32_t T, uint32_t n) {
     if (co_grow((void **)&c->aq, &c->aq_cap, (size_t)T * n)
         || co_grow((void **)&c->ad, &c->ad_cap, (size_t)T * (n / CO_QB) * sizeof(float)))
         return -1;
+    co_pack_ensure(c, T, n);
     act->q = c->aq;
     act->d = c->ad;
     act->n = n;
@@ -91,15 +113,15 @@ void co_product(pk_cohere *c, float *out, size_t os, const pk_mat *m, const floa
         pk_pool_run(c->pool, f32_item, &j, (int)((m->rows + 63) / 64));
         return;
     }
-    pk_gemm_on(c->pool, NULL, out, os, &m->q, bias, act, 0, NULL, NULL);
+    pk_gemm_on(c->pool, &c->packed, out, os, &m->q, bias, act, 0, NULL, NULL);
     if (m->lo.q)                        /* the second plane, added to the first's */
-        pk_gemm_on(c->pool, NULL, out, os, &m->lo, NULL, act, 1, NULL, NULL);
+        pk_gemm_on(c->pool, &c->packed, out, os, &m->lo, NULL, act, 1, NULL, NULL);
 }
 
 void co_product_add(pk_cohere *c, float *x, float *tmp, size_t os, const pk_mat *m, const float *bias,
                     const pk_act *act, const float *in, size_t xs, uint32_t T) {
     if (!m->f && !m->lo.q) {
-        pk_gemm_on(c->pool, NULL, x, os, &m->q, bias, act, 1, NULL, NULL);
+        pk_gemm_on(c->pool, &c->packed, x, os, &m->q, bias, act, 1, NULL, NULL);
         return;
     }
     co_product(c, tmp, os, m, bias, act, in, xs, T);
@@ -123,16 +145,7 @@ void co_product_here(float *out, size_t os, const pk_mat *m, const float *bias, 
 /* transformers' CohereAsrV2RMSNorm, T5's layer norm: no mean taken out and
  * no bias. n is a multiple of 16. */
 void co_rms(float *out, const float *x, uint32_t n, const float *w, float eps) {
-    float acc[PK_LANES] = { 0 };
-    for (uint32_t i = 0; i < n; i += PK_LANES)
-        for (uint32_t l = 0; l < PK_LANES; l++)
-            acc[l] = acc[l] + x[i + l] * x[i + l];
-    for (int h = PK_LANES / 2; h >= 1; h /= 2)
-        for (int l = 0; l < h; l++)
-            acc[l] = acc[l] + acc[l + h];
-    const float r = 1.0f / sqrtf(acc[0] / (float)n + eps);
-    for (uint32_t i = 0; i < n; i++)
-        out[i] = x[i] * r * w[i];
+    pk_k_rmsnorm(out, n, x, n, 1, n, w, eps);
 }
 
 typedef struct { const float *x; float *out; uint32_t n; const float *w; float eps; } rms_job;
@@ -140,16 +153,17 @@ typedef struct { const float *x; float *out; uint32_t n; const float *w; float e
 static void rms_item(void *arg, int i, int th) {
     (void)th;
     rms_job *j = arg;
-    co_rms(j->out + (size_t)i * j->n, j->x + (size_t)i * j->n, j->n, j->w, j->eps);
+    pk_k_rmsnorm(j->out + (size_t)i * j->n, j->n, j->x + (size_t)i * j->n, j->n, 1, j->n, j->w, j->eps);
 }
 
 typedef struct { rms_job r; const pk_act *act; } rmsq_job;
 
 static void rmsq_item(void *arg, int i, int th) {
+    (void)th;
     rmsq_job *j = arg;
     const uint32_t t0 = (uint32_t)i * 16, nt = j->act->T - t0 < 16 ? j->act->T - t0 : 16;
-    for (uint32_t t = t0; t < t0 + nt; t++)
-        rms_item(&j->r, (int)t, th);
+    pk_k_rmsnorm(j->r.out + (size_t)t0 * j->r.n, j->r.n, j->r.x + (size_t)t0 * j->r.n, j->r.n, nt,
+                 j->r.n, j->r.w, j->r.eps);
     co_quantize_rows(j->act, j->r.out, j->r.n, t0, nt);
 }
 
@@ -252,10 +266,14 @@ void pk_cohere_free(pk_cohere *c) {
     free(c->ane_x);
 #endif
     free(c->y), free(c->feat), free(c->win), free(c->ebuf), free(c->aq), free(c->ad), free(c->dbuf);
+    free(c->packed.x), free(c->packed.d), free(c->packed.st);
     free(c->kc), free(c->vc), free(c->xb), free(c->ck), free(c->cv), free(c->logits), free(c->ids);
     free(c->text);
     free(c->hc), free(c->hb), free(c->words), free(c->labels), free(c->ctc), free(c->em), free(c->alpha);
     free(c->bbuf), free(c->bp), free(c->span), free(c->score), free(c->dp), free(c->toks), free(c->wout), free(c->panel);
+    for (int i = 0; c->slots && i < c->n_slots; i++)
+        co_slot_free(&c->slots[i]);
+    free(c->slots);
     free(c);
 }
 
@@ -529,11 +547,86 @@ size_t pk_cohere_text(const pk_model *m, const uint32_t *ids, size_t n, char *ou
 /* Samples the VAD takes in one call: 16 s */
 #define CO_VAD_RUN (512 * PK_VAD_SAMPLES)
 
+/* Run pk_cohere_align on a saved co_slot without copying feat/hc/hb. */
+static long co_align_slot(pk_cohere *c, const co_slot *s, const pk_cohere_opts *o,
+                          const pk_ftok **toks, const pk_cohere_word **words) {
+    float *save_feat = c->feat, *save_hc = c->hc, *save_hb = c->hb;
+    const uint32_t save_T = c->T, save_A = c->A;
+    c->feat = s->feat;
+    c->hc = s->hc;
+    c->hb = s->hb;
+    c->T = s->T0;
+    c->A = s->A;
+    const long nw = pk_cohere_align(c, o, s->ids, s->n_ids, toks, words);
+    c->feat = save_feat;
+    c->hc = save_hc;
+    c->hb = save_hb;
+    c->T = save_T;
+    c->A = save_A;
+    return nw;
+}
+
+static int co_slot_save_feat(co_slot *ds, const float *feat, uint32_t T0, uint32_t M) {
+    ds->T0 = T0;
+    if (!T0)
+        return 0;
+    const size_t fbytes = (size_t)T0 * M * sizeof(float);
+    if (co_grow((void **)&ds->feat, &ds->feat_cap, fbytes))
+        return -1;
+    memcpy(ds->feat, feat, fbytes);
+    return 0;
+}
+
+static int co_slot_save_taps(co_slot *ds, const float *hc, const float *hb, uint32_t A, uint32_t D) {
+    if (!A)
+        return 0;
+    const size_t xbytes = (size_t)A * D * sizeof(float);
+    if (xbytes > ds->tap_cap) {
+        free(ds->hc), free(ds->hb);
+        ds->hc = co_alloc(xbytes);
+        ds->hb = co_alloc(xbytes);
+        ds->tap_cap = ds->hc && ds->hb ? xbytes : 0;
+        if (!ds->tap_cap)
+            return -1;
+    }
+    memcpy(ds->hc, hc, xbytes);
+    memcpy(ds->hb, hb, xbytes);
+    return 0;
+}
+
+static co_slot *co_ensure_slots(pk_cohere *c, int B) {
+    if (B > c->n_slots) {
+        co_slot *s = realloc(c->slots, (size_t)B * sizeof *s);
+        if (!s)
+            return NULL;
+        memset(s + c->n_slots, 0, (size_t)(B - c->n_slots) * sizeof *s);
+        c->slots = s;
+        c->n_slots = B;
+    }
+    for (int k = 0; k < B; k++) {
+        c->slots[k].active = 0;
+        c->slots[k].state = 0;
+        c->slots[k].n_ids = 0;
+        c->slots[k].A = 0;
+        c->slots[k].T0 = 0;
+    }
+    return c->slots;
+}
+
+static int co_batch_size(const pk_cohere *c, size_t n) {
+    const int def = c->w->dec_layers <= 4 ? 16 : 8;
+    int b = pk_env_int("PKTITO_COHERE_BATCH", def);
+    if (b < 1)
+        b = 1;
+    if (b > CO_BATCH_MAX)
+        b = CO_BATCH_MAX;
+    if ((size_t)b > n)
+        b = (int)n;
+    return b;
+}
+
 #ifdef PK_ANE
-/* One chunk's asynchronous Neural Engine encode in co_run_chunks: its own
- * feature input and encoder/tap outputs so up to depth calls run in flight
- * while the CPU pool runs cross-attention, autoregressive decode and word
- * alignment on the chunk before. */
+/* One chunk's asynchronous Neural Engine encode in co_run_chunks_ane. */
 typedef struct {
     pk_cohere *c;
     int slot, cpu, failed;
@@ -611,17 +704,20 @@ static int co_ane_send(pk_cohere *c, const pk_audio *x, pk_seg seg, float *pcm, 
     return 0;
 }
 
+/* Continuous batching over ANE: up to depth Neural Engine predictions stay in
+ * flight while up to B ready chunks decode together in lockstep on the CPU
+ * pool. Chunks join the active batch as soon as ANE finishes them and retire
+ * (align + emit in order) as soon as they hit EOS. */
 static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
-                             const pk_cohere_opts *o, int depth, co_chunk_done_fn fn, void *arg) {
+                             const pk_cohere_opts *o, int depth, int B, co_chunk_done_fn fn, void *arg) {
     uint32_t prompt[CO_PROMPT];
     if (make_prompt(c->m, o, prompt) < 0)
         return -2;
-    /* Keep depth calls in flight on ANE plus 1 spare slot so sending the next
-     * chunk (which computes co_mel in c->feat) never overwrites the current
-     * chunk's saved features before co_align reads c->feat. */
+    /* depth in-flight ANE slots plus 1 spare slot so we dispatch the next ANE
+     * prediction BEFORE running co_slot_cross/prefill on the chunk just taken. */
     if (depth > PK_ANE_SLOTS - 2)
         depth = PK_ANE_SLOTS - 2;
-    const int nslots = depth + 1;
+    const int n_ane = depth + 1;
     size_t longest = 1;
     for (size_t i = 0; i < n; i++) {
         const size_t cn = (size_t)(segs[i].end - segs[i].start);
@@ -631,121 +727,298 @@ static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs
     float *pcm = malloc(longest * sizeof *pcm);
     if (!pcm)
         return -1;
-    co_ane_slot slots[PK_ANE_SLOTS - 1];
-    memset(slots, 0, sizeof slots);
-    for (int k = 0; k < nslots; k++) {
-        slots[k].c = c;
-        slots[k].slot = k;
-        slots[k].done = dispatch_semaphore_create(0);
+    co_slot *dec_slots = co_ensure_slots(c, B);
+    if (!dec_slots) {
+        free(pcm);
+        return -1;
     }
+    co_ane_slot ane_slots[PK_ANE_SLOTS - 1];
+    memset(ane_slots, 0, sizeof ane_slots);
+    for (int k = 0; k < n_ane; k++) {
+        ane_slots[k].c = c;
+        ane_slots[k].slot = k;
+        ane_slots[k].done = dispatch_semaphore_create(0);
+    }
+
     const pk_model *m = c->m;
     const pk_coherew *w = c->w;
-    size_t sent = 0, i = 0;
-    int rc = 0;
-    while (sent < n && sent < (size_t)depth && !rc) {
-        if (co_ane_send(c, x, segs[sent], pcm, longest, &slots[sent % (size_t)nslots]))
-            rc = -1;
-        sent++;
-    }
-    for (; i < n && !rc; i++) {
-        co_ane_slot *s = &slots[i % (size_t)nslots];
-        double t0 = pk_os_now();
-        dispatch_semaphore_wait(s->done, DISPATCH_TIME_FOREVER);
-        c->times.encoder += pk_os_now() - t0;
-        if (s->failed) {
-            rc = -1;
-            break;
-        }
-        /* Send chunk `sent` into a distinct free slot BEFORE restoring chunk i's
-         * features into c->feat, since co_ane_send uses c->feat as mel scratch. */
-        if (sent < n) {
-            if (co_ane_send(c, x, segs[sent], pcm, longest, &slots[sent % (size_t)nslots]))
+    size_t ane_sent = 0, ane_taken = 0, next_emit = 0;
+    int n_used = 0, rc = 0;
+
+    while (next_emit < n && !rc) {
+        /* 1. Keep ANE pipeline filled up to depth. */
+        while (ane_sent < n && (ane_sent - ane_taken) < (size_t)depth) {
+            if (co_ane_send(c, x, segs[ane_sent], pcm, longest, &ane_slots[ane_sent % (size_t)n_ane]))
                 rc = -1;
-            sent++;
+            ane_sent++;
+            if (rc)
+                break;
         }
         if (rc)
             break;
-        const pk_seg seg = s->seg;
-        const uint32_t T0 = s->T0, Te = s->Te;
-        const int use_cpu = s->cpu;
-        c->T = T0;
-        c->A = 0;
-        if (T0 > 0) {
-            const size_t fbytes = (size_t)T0 * m->n_mels * sizeof(float);
-            if (co_grow((void **)&c->feat, &c->feat_cap, fbytes)) {
+
+        /* 2. Admit finished ANE chunks into free decoder slots (blocking when
+         *    nothing is decoding, or on multi-chunk runs until at least 2
+         *    chunks are ready so the decoder batches instead of chasing ANE
+         *    at T=1). */
+        const int min_batch = (B >= 2 && n >= 4) ? 2 : 1;
+        while (ane_taken < ane_sent && n_used < B) {
+            int nact = 0;
+            for (int k = 0; k < B; k++)
+                nact += dec_slots[k].state == 1;
+            co_ane_slot *as = &ane_slots[ane_taken % (size_t)n_ane];
+            if (nact == 0 || (nact < min_batch && ane_taken < n)) {
+                const double t0 = pk_os_now();
+                dispatch_semaphore_wait(as->done, DISPATCH_TIME_FOREVER);
+                c->times.encoder += pk_os_now() - t0;
+            } else {
+                if (dispatch_semaphore_wait(as->done, DISPATCH_TIME_NOW) != 0)
+                    break;
+            }
+            const size_t chunk_i = ane_taken++;
+            if (as->failed) {
                 rc = -1;
                 break;
             }
-            memcpy(c->feat, s->feat, fbytes);
-            if (!use_cpu) {
-                const size_t xbytes = (size_t)Te * m->d_model * sizeof(float);
-                if (co_grow((void **)&c->ane_x, &c->ane_x_cap, xbytes)
-                    || (w->has_align && (co_grow((void **)&c->hc, &c->hc_cap, xbytes)
-                                         || co_grow((void **)&c->hb, &c->hb_cap, xbytes)))) {
+            /* Immediately fire the next ANE prediction into the spare slot so
+             * the Neural Engine never waits on CPU cross-projection/prefill. */
+            if (ane_sent < n && (ane_sent - ane_taken) < (size_t)depth) {
+                if (co_ane_send(c, x, segs[ane_sent], pcm, longest, &ane_slots[ane_sent % (size_t)n_ane]))
                     rc = -1;
+                ane_sent++;
+                if (rc)
+                    break;
+            }
+            int di = -1;
+            for (int k = 0; k < B; k++)
+                if (dec_slots[k].state == 0) {
+                    di = k;
                     break;
                 }
-                c->x = c->ane_x;
-                memcpy(c->x, s->x, xbytes);
-                if (w->has_align) {
-                    memcpy(c->hc, s->hc, xbytes);
-                    memcpy(c->hb, s->hb, xbytes);
+            co_slot *ds = &dec_slots[di];
+            ds->chunk_idx = chunk_i;
+            ds->seg = as->seg;
+            ds->A = 0;
+            ds->n_ids = 0;
+            ds->active = 0;
+            if (co_slot_save_feat(ds, as->feat, as->T0, m->n_mels)) {
+                rc = -1;
+                break;
+            }
+            if (as->T0 > 0) {
+                const float *enc_x = as->x;
+                uint32_t enc_A = as->Te;
+                const float *enc_hc = as->hc, *enc_hb = as->hb;
+                if (as->cpu) {
+                    const size_t fbytes = (size_t)as->T0 * m->n_mels * sizeof(float);
+                    if (co_grow((void **)&c->feat, &c->feat_cap, fbytes)) {
+                        rc = -1;
+                        break;
+                    }
+                    memcpy(c->feat, as->feat, fbytes);
+                    const double t0 = pk_os_now();
+                    if (co_encode(c, as->T0)) {
+                        rc = -1;
+                        break;
+                    }
+                    c->times.encoder += pk_os_now() - t0;
+                    enc_x = c->x;
+                    enc_A = c->A;
+                    enc_hc = c->hc;
+                    enc_hb = c->hb;
                 }
-                c->A = Te;
+                if (enc_A > 0) {
+                    if (w->has_align && co_slot_save_taps(ds, enc_hc, enc_hb, enc_A, m->d_model)) {
+                        rc = -1;
+                        break;
+                    }
+                    const double t0 = pk_os_now();
+                    if (co_slot_cross(c, ds, enc_x, enc_A)) {
+                        rc = -1;
+                        break;
+                    }
+                    c->times.cross += pk_os_now() - t0;
+                    if (co_slot_prefill(c, ds, prompt, CO_PROMPT)) {
+                        rc = -1;
+                        break;
+                    }
+                    ds->state = 1;
+                } else {
+                    ds->state = 2;
+                }
+            } else {
+                ds->state = 2;
             }
+            n_used++;
         }
-        if (T0 > 0 && use_cpu) {
-            t0 = pk_os_now();
-            if (co_encode(c, T0)) {
-                rc = -1;
-                break;
-            }
-            c->times.encoder += pk_os_now() - t0;
-        }
-        long got = 0;
-        if (c->A) {
-            t0 = pk_os_now();
-            if (co_cross(c)) {
-                rc = -1;
-                break;
-            }
-            c->times.cross += pk_os_now() - t0;
-            got = co_generate(c, prompt, CO_PROMPT, w->max_tokens - CO_PROMPT);
-            if (got < 0) {
-                rc = -1;
-                break;
-            }
-        }
-        const pk_ftok *toks;
-        const pk_cohere_word *words;
-        const long nw = pk_cohere_align(c, o, c->ids, (size_t)got, &toks, &words);
-        if (nw < 0) {
-            rc = -1;
+        if (rc)
             break;
+
+        /* 3. Step all active decoder slots together in one batched pass. */
+        co_slot *act[CO_BATCH_MAX];
+        uint32_t nact = 0;
+        for (int k = 0; k < B; k++)
+            if (dec_slots[k].state == 1)
+                act[nact++] = &dec_slots[k];
+        if (nact > 0) {
+            if (co_slots_step(c, act, nact, w->max_tokens - CO_PROMPT)) {
+                rc = -1;
+                break;
+            }
+            for (uint32_t k = 0; k < nact; k++)
+                if (!act[k]->active)
+                    act[k]->state = 2;
         }
-        rc = fn(arg, i, seg, c->ids, got, toks, words, nw);
+
+        /* 4. Align and deliver consecutive completed chunks in order. */
+        while (next_emit < n && !rc) {
+            int found = -1;
+            for (int k = 0; k < B; k++)
+                if (dec_slots[k].state == 2 && dec_slots[k].chunk_idx == next_emit) {
+                    found = k;
+                    break;
+                }
+            if (found < 0)
+                break;
+            co_slot *ds = &dec_slots[found];
+            const pk_ftok *toks;
+            const pk_cohere_word *words;
+            const long nw = co_align_slot(c, ds, o, &toks, &words);
+            if (nw < 0) {
+                rc = -1;
+                break;
+            }
+            rc = fn(arg, next_emit, ds->seg, ds->ids, (long)ds->n_ids, toks, words, nw);
+            ds->state = 0;
+            n_used--;
+            next_emit++;
+        }
     }
-    /* Wait for any remaining in-flight ANE calls before freeing slot buffers. */
-    for (size_t j = i + 1; j < sent; j++)
-        dispatch_semaphore_wait(slots[j % (size_t)nslots].done, DISPATCH_TIME_FOREVER);
-    for (int k = 0; k < nslots; k++) {
-        free(slots[k].feat), free(slots[k].x), free(slots[k].hc), free(slots[k].hb);
-        dispatch_release(slots[k].done);
+
+    for (size_t j = ane_taken; j < ane_sent; j++)
+        dispatch_semaphore_wait(ane_slots[j % (size_t)n_ane].done, DISPATCH_TIME_FOREVER);
+    for (int k = 0; k < n_ane; k++) {
+        free(ane_slots[k].feat), free(ane_slots[k].x), free(ane_slots[k].hc), free(ane_slots[k].hb);
+        dispatch_release(ane_slots[k].done);
     }
     free(pcm);
     return rc;
 }
 #endif
 
+static int co_run_chunks_batch(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                               const pk_cohere_opts *o, int B, co_chunk_done_fn fn, void *arg) {
+    uint32_t prompt[CO_PROMPT];
+    if (make_prompt(c->m, o, prompt) < 0)
+        return -2;
+    size_t longest = 1;
+    for (size_t i = 0; i < n; i++) {
+        const size_t cn = (size_t)(segs[i].end - segs[i].start);
+        if (cn > longest)
+            longest = cn;
+    }
+    float *pcm = malloc(longest * sizeof *pcm);
+    if (!pcm)
+        return -1;
+    co_slot *slots = co_ensure_slots(c, B);
+    if (!slots) {
+        free(pcm);
+        return -1;
+    }
+    const pk_model *m = c->m;
+    const pk_coherew *w = c->w;
+    int rc = 0;
+
+    for (size_t base = 0; base < n && !rc; base += (size_t)B) {
+        const size_t nb = n - base < (size_t)B ? n - base : (size_t)B;
+        /* 1. Encode, cross-project, and prefill each chunk in this wave. */
+        for (size_t k = 0; k < nb && !rc; k++) {
+            co_slot *s = &slots[k];
+            const pk_seg seg = segs[base + k];
+            const size_t cn = (size_t)(seg.end - seg.start);
+            s->chunk_idx = base + k;
+            s->seg = seg;
+            s->A = 0;
+            s->n_ids = 0;
+            s->active = 0;
+            if (cn > (size_t)CO_MAX_CHUNK_S * m->sample_rate || pk_audio_read(x, seg.start, pcm, cn)) {
+                rc = -1;
+                break;
+            }
+            double t0 = pk_os_now();
+            const long T = co_mel(c, pcm, cn);
+            c->times.mel += pk_os_now() - t0;
+            if (T < 0 || co_slot_save_feat(s, c->feat, (uint32_t)T, m->n_mels)) {
+                rc = -1;
+                break;
+            }
+            c->T = (uint32_t)T;
+            if (T == 0)
+                continue;
+            t0 = pk_os_now();
+            if (co_encode(c, (uint32_t)T)) {
+                rc = -1;
+                break;
+            }
+            c->times.encoder += pk_os_now() - t0;
+            if (!c->A)
+                continue;
+            if (w->has_align && co_slot_save_taps(s, c->hc, c->hb, c->A, m->d_model)) {
+                rc = -1;
+                break;
+            }
+            t0 = pk_os_now();
+            if (co_slot_cross(c, s, c->x, c->A)) {
+                rc = -1;
+                break;
+            }
+            c->times.cross += pk_os_now() - t0;
+            if (co_slot_prefill(c, s, prompt, CO_PROMPT)) {
+                rc = -1;
+                break;
+            }
+        }
+        /* 2. Decode all chunks in this wave together until every one finishes. */
+        while (!rc) {
+            co_slot *act[CO_BATCH_MAX];
+            uint32_t nact = 0;
+            for (size_t k = 0; k < nb; k++)
+                if (slots[k].active)
+                    act[nact++] = &slots[k];
+            if (!nact)
+                break;
+            if (co_slots_step(c, act, nact, w->max_tokens - CO_PROMPT))
+                rc = -1;
+        }
+        /* 3. Align and emit each chunk in order. */
+        for (size_t k = 0; k < nb && !rc; k++) {
+            const pk_ftok *toks;
+            const pk_cohere_word *words;
+            const long nw = co_align_slot(c, &slots[k], o, &toks, &words);
+            if (nw < 0) {
+                rc = -1;
+                break;
+            }
+            rc = fn(arg, base + k, slots[k].seg, slots[k].ids, (long)slots[k].n_ids, toks, words, nw);
+        }
+    }
+
+    free(pcm);
+    return rc;
+}
+
 int co_run_chunks(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
                   const pk_cohere_opts *o, co_chunk_done_fn fn, void *arg) {
     if (n == 0)
         return 0;
+    const int B = co_batch_size(c, n);
 #ifdef PK_ANE
     const int depth = pk_env_int("PKTITO_ANE_INFLIGHT", pk_os_cores() >= 20 ? 2 : 1);
     if (c->ane && n > 1 && depth >= 1)
-        return co_run_chunks_ane(c, x, segs, n, o, depth, fn, arg);
+        return co_run_chunks_ane(c, x, segs, n, o, depth, B, fn, arg);
 #endif
+    if (n > 1 && B > 1)
+        return co_run_chunks_batch(c, x, segs, n, o, B, fn, arg);
     size_t longest = 1;
     for (size_t i = 0; i < n; i++) {
         const size_t cn = (size_t)(segs[i].end - segs[i].start);

@@ -1534,6 +1534,45 @@ static void k_layernorm(float *out, size_t os, const float *x, size_t xs, uint32
     }
 }
 
+static void k_rmsnorm(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                      const float *w, float eps) {
+#ifdef __AVX512F__
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        __m512 a = _mm512_setzero_ps();
+        for (uint32_t i = 0; i < n; i += 16) {
+            __m512 c = _mm512_loadu_ps(v + i);
+            a = _mm512_add_ps(a, _mm512_mul_ps(c, c));
+        }
+        float ms = lanes_sum(z_lo(a), z_hi(a)) / (float)n;
+        __m512 rv = _mm512_set1_ps(1.0f / sqrtf(ms + eps));
+        for (uint32_t i = 0; i < n; i += 16)
+            _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(v + i), rv),
+                                                  _mm512_loadu_ps(w + i)));
+    }
+    return;
+#endif
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0;
+        for (uint32_t i = 0; i < n; i += 16) {
+            __m256 c0 = _mm256_loadu_ps(v + i), c1 = _mm256_loadu_ps(v + i + 8);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(c0, c0));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(c1, c1));
+        }
+        float ms = lanes_sum(a0, a1) / (float)n;
+        __m256 rv = _mm256_set1_ps(1.0f / sqrtf(ms + eps));
+        for (uint32_t i = 0; i < n; i += 16) {
+            _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(v + i), rv),
+                                                  _mm256_loadu_ps(w + i)));
+            _mm256_storeu_ps(o + i + 8, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(v + i + 8), rv),
+                                                      _mm256_loadu_ps(w + i + 8)));
+        }
+    }
+}
+
 static void k_softmax(float *x, uint32_t n, float scale) {
     const __m256 sv = _mm256_set1_ps(scale);
     __m256 mv = _mm256_set1_ps(-INFINITY);
@@ -2269,4 +2308,5 @@ const pk_kernels pk_kernels_avx2 = {
     .layernorm_div = k_layernorm_div,
     .gelu_tanh = k_gelu_tanh,
     .tanh = k_tanh,
+    .rmsnorm = k_rmsnorm,
 };

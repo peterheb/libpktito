@@ -171,8 +171,17 @@ static int ff(pk_cohere *c, const pk_co_ff *f, uint32_t T) {
     pk_act a;
     if (co_rms_quantize(c, &a, c->n, c->x, T, D, f->norm, c->w->rms_eps))
         return -1;
-    co_product(c, c->g, F, &f->gate, f->gate_b, &a, c->n, D, T);
-    co_product(c, c->u, F, &f->up, f->up_b, &a, c->n, D, T);
+    if (!f->gate.f && !f->gate.lo.q && !f->up.f && !f->up.lo.q) {
+        pk_gemm_job j[2];
+        const pk_part p[2] = {
+            pk_gemm_part(&j[0], c->pool, &c->packed, c->g, F, &f->gate.q, f->gate_b, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&j[1], c->pool, &c->packed, c->u, F, &f->up.q, f->up_b, &a, 0, 0, 0, NULL, NULL),
+        };
+        pk_parts_on(c->pool, p, 2);
+    } else {
+        co_product(c, c->g, F, &f->gate, f->gate_b, &a, c->n, D, T);
+        co_product(c, c->u, F, &f->up, f->up_b, &a, c->n, D, T);
+    }
     if (co_act(c, &a, T, F))                /* after the products: it is their input's room too */
         return -1;
     gate_job gj = { c->g, c->u, F, &a };
@@ -183,7 +192,7 @@ static int ff(pk_cohere *c, const pk_co_ff *f, uint32_t T) {
 
 /* ----------------------------------------------------------- attention --- */
 
-typedef struct { pk_cohere *c; const pk_co_enc *L; uint32_t T, Tp; } att_job;
+typedef struct { pk_cohere *c; const pk_co_enc *L; uint32_t T, Tp; int direct_v; } att_job;
 
 /* Frame t's queries and keys, a head at a time: normed over the head's
  * dimensions, then rotated by t; and its keys and values into the panels
@@ -199,15 +208,21 @@ static void qkv_frame(att_job *j, uint32_t t) {
     const float eps = c->w->rms_eps;
     for (uint32_t h = 0; h < H; h++) {
         float *q = c->q + (size_t)t * D + h * dk, *k = c->k + (size_t)t * D + h * dk;
-        const float *v = c->v + (size_t)t * D + h * dk;
         co_rms(q, q, dk, j->L->qn, eps);
         co_rotate(q, rc, rs, dk);
         co_rms(k, k, dk, j->L->kn, eps);
         co_rotate(k, rc, rs, dk);
-        float *kp = c->kp + (size_t)h * j->Tp * dk, *vp = c->vp + (size_t)h * T * dk;
-        for (uint32_t d = 0; d < dk; d++) {
-            kp[((size_t)(t / 16) * dk + d) * 16 + t % 16] = k[d];
-            vp[((size_t)(d / 16) * T + t) * 16 + d % 16] = v[d];
+        float *kp = c->kp + (size_t)h * j->Tp * dk;
+        if (j->direct_v) {
+            for (uint32_t d = 0; d < dk; d++)
+                kp[((size_t)(t / 16) * dk + d) * 16 + t % 16] = k[d];
+        } else {
+            const float *v = c->v + (size_t)t * D + h * dk;
+            float *vp = c->vp + (size_t)h * T * dk;
+            for (uint32_t d = 0; d < dk; d++) {
+                kp[((size_t)(t / 16) * dk + d) * 16 + t % 16] = k[d];
+                vp[((size_t)(d / 16) * T + t) * 16 + d % 16] = v[d];
+            }
         }
     }
 }
@@ -242,14 +257,26 @@ static void att_item(void *arg, int item, int th) {
 }
 
 static int attention(pk_cohere *c, const pk_co_enc *L, uint32_t T) {
-    const uint32_t D = c->m->d_model, H = c->m->n_heads;
+    const uint32_t D = c->m->d_model, H = c->m->n_heads, dk = D / H;
     pk_act a;
     if (co_rms_quantize(c, &a, c->n, c->x, T, D, L->att_n, c->w->rms_eps))
         return -1;
-    co_product(c, c->q, D, &L->q, NULL, &a, c->n, D, T);
-    co_product(c, c->k, D, &L->k, NULL, &a, c->n, D, T);
-    co_product(c, c->v, D, &L->v, NULL, &a, c->n, D, T);
-    att_job aj = { c, L, T, up16(T) };
+    const int direct_v = (dk % 16 == 0) && !L->q.f && !L->q.lo.q && !L->k.f && !L->k.lo.q && !L->v.f && !L->v.lo.q;
+    if (direct_v) {
+        pk_gemm_job jq, jk;
+        pk_panel_job jv;
+        const pk_part p[3] = {
+            pk_gemm_part(&jq, c->pool, &c->packed, c->q, D, &L->q.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&jk, c->pool, &c->packed, c->k, D, &L->k.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_panels_part(&jv, c->pool, &c->packed, c->vp, (size_t)T * 16, &L->v.q, &a),
+        };
+        pk_parts_on(c->pool, p, 3);
+    } else {
+        co_product(c, c->q, D, &L->q, NULL, &a, c->n, D, T);
+        co_product(c, c->k, D, &L->k, NULL, &a, c->n, D, T);
+        co_product(c, c->v, D, &L->v, NULL, &a, c->n, D, T);
+    }
+    att_job aj = { c, L, T, up16(T), direct_v };
     pk_pool_run(c->pool, qkv_item, &aj, (int)((T + 15) / 16));
     pk_pool_run(c->pool, att_item, &aj, (int)(H * ((T + CO_ATT_BLOCK - 1) / CO_ATT_BLOCK)));
     if (co_quantize(c, &a, c->o, D, T, D))

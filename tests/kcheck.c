@@ -344,6 +344,16 @@ static void rows_cases(void) {
         kr->layernorm(o2, xs, o2, xs, T, n, w, b, 1e-5f);
         for (uint32_t t = 0; t < T; t++)
             same("layernorm in place", o1 + t * xs, o2 + t * xs, n, 4);
+        (kt->rmsnorm ? kt->rmsnorm : kr->rmsnorm)(o1, xs, x, xs, T, n, w, 2.4414e-10f);
+        kr->rmsnorm(o2, xs, x, xs, T, n, w, 2.4414e-10f);
+        for (uint32_t t = 0; t < T; t++)
+            same("rmsnorm", o1 + t * xs, o2 + t * xs, n, 4);
+        memcpy(o1, x, (size_t)T * xs * sizeof *x);
+        memcpy(o2, x, (size_t)T * xs * sizeof *x);
+        (kt->rmsnorm ? kt->rmsnorm : kr->rmsnorm)(o1, xs, o1, xs, T, n, w, 2.4414e-10f);
+        kr->rmsnorm(o2, xs, o2, xs, T, n, w, 2.4414e-10f);
+        for (uint32_t t = 0; t < T; t++)
+            same("rmsnorm in place", o1 + t * xs, o2 + t * xs, n, 4);
 
         uint32_t m = 1 + rnd() % 700;                        /* any length, tails and all */
         float *s1 = xmalloc(m * sizeof *s1), *s2 = xmalloc(m * sizeof *s2);

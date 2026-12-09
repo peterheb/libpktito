@@ -546,42 +546,135 @@ static int forced_align(pk_cohere *c, const float *em, size_t T, const int32_t *
 
 typedef struct {
     pk_cohere *c;
-    const float *in;           /* [T][A], or with taps 5 the padded features */
+    const float *in;
     float *out;
     const float *w, *bias;
     uint32_t T, n, taps, dil, rows;
-    int gather;
-} conv_job;
+} conv1_job;
 
-/* 16 frames of a convolution over time as a product: frame t's input is
- * its taps' frames end to end, t + (k - taps / 2) dil, zeros past the ends */
-static void conv_item(void *arg, int item, int th) {
-    conv_job *j = arg;
+static void conv1_item(void *arg, int item, int th) {
+    (void)th;
+    conv1_job *j = arg;
     const uint32_t t0 = (uint32_t)item * 16, nt = j->T - t0 < 16 ? j->T - t0 : 16;
     const uint32_t cols = j->taps * j->n;
-    const float *x = j->in + (size_t)t0 * j->n;
-    size_t xs = j->n;
-    if (j->gather) {
-        float *g = j->c->tws[th].gather;
-        for (uint32_t t = 0; t < nt; t++)
-            for (uint32_t k = 0; k < j->taps; k++) {
-                const long at = (long)(t0 + t) + ((long)k - (long)(j->taps / 2)) * (long)j->dil;
-                float *dst = g + (size_t)t * cols + (size_t)k * j->n;
-                if (at < 0 || at >= (long)j->T)
-                    memset(dst, 0, j->n * sizeof *dst);
-                else
-                    memcpy(dst, j->in + (size_t)at * j->n, j->n * sizeof *dst);
-            }
-        x = g;
-        xs = cols;
-    }
-    pk_k_gemm_f32(j->out + (size_t)t0 * j->rows, j->rows, j->w, cols, j->rows, cols, x, xs, nt, j->bias, 0, 0);
+    pk_k_gemm_f32(j->out + (size_t)t0 * j->rows, j->rows, j->w, cols, j->rows, cols,
+                  j->in + (size_t)t0 * j->n, j->n, nt, j->bias, 0, 0);
 }
 
-static void conv(pk_cohere *c, float *out, const float *in, const float *w, const float *bias, uint32_t T,
-                 uint32_t n, uint32_t taps, uint32_t dil, uint32_t rows, int gather) {
-    conv_job j = { c, in, out, w, bias, T, n, taps, dil, rows, gather };
-    pk_pool_run(c->pool, conv_item, &j, (int)((T + 15) / 16));
+static void score_frame(pk_cohere *c, const pk_co_align *a, const float *xt, uint32_t t, uint32_t Ah) {
+    for (int o = 0; o < 2; o++) {
+        float acc = 0;
+        for (uint32_t k = 0; k < Ah; k++)
+            acc = acc + a->out_w[(size_t)o * Ah + k] * xt[k];
+        const float v = acc + a->out_b[o];
+        /* log(sigmoid(v)) = min(v, 0) - log(1 + exp(-|v|)) */
+        c->score[2 * (size_t)t + (size_t)o] = (double)((v < 0 ? v : 0) - pk_logf(1.0f + pk_expf(-fabsf(v))));
+    }
+}
+
+static void frame_stats(const float *xt, uint32_t Ah, double *s1_out, double *s2_out) {
+    double s1 = 0, s2 = 0;
+    for (uint32_t k = 0; k < Ah; k++) {
+        s1 += xt[k];
+        s2 += (double)xt[k] * xt[k];
+    }
+    *s1_out = s1;
+    *s2_out = s2;
+}
+
+typedef struct {
+    pk_cohere *c;
+    const float *fp, *e;
+    float *x;
+    double *stats;
+    uint32_t T, M, Ah;
+    int do_score;
+} mel_init_job;
+
+/* 16 frames of mel conv + (enc + sub + mel) + first GroupNorm's per-frame sums */
+static void mel_init_item(void *arg, int item, int th) {
+    (void)th;
+    mel_init_job *j = arg;
+    const pk_co_align *a = &j->c->w->al;
+    const uint32_t t0 = (uint32_t)item * 16, nt = j->T - t0 < 16 ? j->T - t0 : 16;
+    const uint32_t cols = 5 * j->M, Ah = j->Ah;
+    pk_k_gemm_f32(j->x + (size_t)t0 * Ah, Ah, a->mel, cols, Ah, cols,
+                  j->fp + (size_t)t0 * j->M, j->M, nt, a->mel_b, 0, 0);
+    for (uint32_t t = t0; t < t0 + nt; t++) {
+        const float *et = j->e + (size_t)(t / 8) * Ah, *st = a->sub + (size_t)(t % 8) * Ah;
+        float *xt = j->x + (size_t)t * Ah;
+        for (uint32_t k = 0; k < Ah; k++)
+            xt[k] = (et[k] + st[k]) + xt[k];
+        if (j->do_score)
+            score_frame(j->c, a, xt, t, Ah);
+        else
+            frame_stats(xt, Ah, &j->stats[2 * (size_t)t], &j->stats[2 * (size_t)t + 1]);
+    }
+}
+
+typedef struct {
+    const float *x, *nw, *nb;
+    float *nrm;
+    uint32_t T, Ah;
+    float mf, r;
+} gn_apply_job;
+
+static void gn_apply_item(void *arg, int item, int th) {
+    (void)th;
+    gn_apply_job *j = arg;
+    const uint32_t t0 = (uint32_t)item * 32, nt = j->T - t0 < 32 ? j->T - t0 : 32;
+    const uint32_t Ah = j->Ah;
+    const float mf = j->mf, r = j->r;
+    const float *nw = j->nw, *nb = j->nb;
+    for (uint32_t t = t0; t < t0 + nt; t++) {
+        const float *xt = j->x + (size_t)t * Ah;
+        float *nt_p = j->nrm + (size_t)t * Ah;
+        for (uint32_t k = 0; k < Ah; k++)
+            nt_p[k] = (xt[k] - mf) * r * nw[k] + nb[k];
+    }
+}
+
+typedef struct {
+    pk_cohere *c;
+    const float *nrm;
+    float *x;
+    float *tile;               /* per-thread [2][16 * Ah] scratch for y and pw out */
+    double *stats;
+    uint32_t T, Ah, b;
+    int last;
+} bblock_job;
+
+/* One 16-frame tile of a boundary block in L1: gather + dilated conv -> GELU
+ * -> pointwise conv -> residual add -> next block's per-frame GroupNorm sums
+ * (or final log-sigmoid output scores on the last block). */
+static void bblock_item(void *arg, int item, int th) {
+    bblock_job *j = arg;
+    const pk_co_align *a = &j->c->w->al;
+    const uint32_t t0 = (uint32_t)item * 16, nt = j->T - t0 < 16 ? j->T - t0 : 16;
+    const uint32_t Ah = j->Ah, K = a->K, dil = a->b[j->b].dil, cols = K * Ah;
+    float *g = j->c->tws[th].gather;
+    for (uint32_t t = 0; t < nt; t++)
+        for (uint32_t k = 0; k < K; k++) {
+            const long at = (long)(t0 + t) + ((long)k - (long)(K / 2)) * (long)dil;
+            float *dst = g + (size_t)t * cols + (size_t)k * Ah;
+            if (at < 0 || at >= (long)j->T)
+                memset(dst, 0, Ah * sizeof *dst);
+            else
+                memcpy(dst, j->nrm + (size_t)at * Ah, Ah * sizeof *dst);
+        }
+    float *yt = j->tile + (size_t)th * 32 * Ah;
+    float *pt = yt + (size_t)16 * Ah;
+    pk_k_gemm_f32(yt, Ah, a->b[j->b].conv, cols, Ah, cols, g, cols, nt, a->b[j->b].conv_b, 0, 0);
+    pk_k_gelu(yt, (size_t)nt * Ah);
+    pk_k_gemm_f32(pt, Ah, a->b[j->b].pw, Ah, Ah, Ah, yt, Ah, nt, a->b[j->b].pw_b, 0, 0);
+    co_add(j->x + (size_t)t0 * Ah, pt, (size_t)nt * Ah);
+    for (uint32_t t = t0; t < t0 + nt; t++) {
+        const float *xt = j->x + (size_t)t * Ah;
+        if (j->last)
+            score_frame(j->c, a, xt, t, Ah);
+        else
+            frame_stats(xt, Ah, &j->stats[2 * (size_t)t], &j->stats[2 * (size_t)t + 1]);
+    }
 }
 
 /* The word boundary head (transformers' CohereAsrV2AlignmentHeadProjector
@@ -601,61 +694,43 @@ static int boundary_head(pk_cohere *c, const float *hb, uint32_t T) {
     const pk_model *m = c->m;
     const pk_co_align *a = &c->w->al;
     const uint32_t Ah = a->A, M = m->n_mels, D = m->d_model, A = c->A;
-    const size_t need = ((size_t)T * Ah * 3 + (size_t)(T + 4) * M + (size_t)A * Ah) * sizeof(float);
+    const size_t ffloats = (size_t)T * Ah * 2 + (size_t)(T + 4) * M + (size_t)A * Ah + (size_t)c->nth * 32 * Ah;
+    const size_t fbytes = ((ffloats * sizeof(float)) + 63) & ~(size_t)63;
+    const size_t need = fbytes + 2 * (size_t)T * sizeof(double);
     if (co_grow((void **)&c->bbuf, &c->bbuf_cap, need)
         || co_grow((void **)&c->score, &c->score_cap, 2 * ((size_t)T + 1) * sizeof(double)))
         return -1;
     for (int i = 0; i < c->nth; i++)
         if (!c->tws[i].gather && !(c->tws[i].gather = co_alloc((size_t)16 * a->K * Ah * sizeof(float))))
             return -1;
-    float *x = c->bbuf, *nrm = x + (size_t)T * Ah, *y = nrm + (size_t)T * Ah;
-    float *fp = y + (size_t)T * Ah, *e = fp + (size_t)(T + 4) * M;
+    float *x = c->bbuf, *nrm = x + (size_t)T * Ah;
+    float *fp = nrm + (size_t)T * Ah, *e = fp + (size_t)(T + 4) * M;
+    float *tile = e + (size_t)A * Ah;
+    double *stats = (double *)(void *)((char *)c->bbuf + fbytes);
 
     memset(fp, 0, 2 * (size_t)M * sizeof *fp);
     memcpy(fp + 2 * (size_t)M, c->feat, (size_t)T * M * sizeof *fp);
     memset(fp + (size_t)(T + 2) * M, 0, 2 * (size_t)M * sizeof *fp);
-    conv(c, x, fp, a->mel, a->mel_b, T, M, 5, 1, Ah, 0);
-    conv(c, e, hb, a->enc, a->enc_b, A, D, 1, 1, Ah, 0);
-    for (uint32_t t = 0; t < T; t++) {
-        const float *et = e + (size_t)(t / 8) * Ah, *st = a->sub + (size_t)(t % 8) * Ah;
-        float *xt = x + (size_t)t * Ah;
-        for (uint32_t k = 0; k < Ah; k++)
-            xt[k] = (et[k] + st[k]) + xt[k];
-    }
+    conv1_job ej = { c, hb, e, a->enc, a->enc_b, A, D, 1, 1, Ah };
+    pk_pool_run(c->pool, conv1_item, &ej, (int)((A + 15) / 16));
+    mel_init_job mj = { c, fp, e, x, stats, T, M, Ah, a->blocks == 0 };
+    pk_pool_run(c->pool, mel_init_item, &mj, (int)((T + 15) / 16));
     for (uint32_t b = 0; b < a->blocks; b++) {
         /* a group norm of one group: the mean and variance of every channel
-         * of every frame, the sums in float64 a frame at a time */
+         * of every frame, summed in exact frame order in float64 */
         double sum = 0, sq = 0;
         for (uint32_t t = 0; t < T; t++) {
-            const float *xt = x + (size_t)t * Ah;
-            double s1 = 0, s2 = 0;
-            for (uint32_t k = 0; k < Ah; k++) {
-                s1 += xt[k];
-                s2 += (double)xt[k] * xt[k];
-            }
-            sum += s1;
-            sq += s2;
+            sum += stats[2 * (size_t)t];
+            sq += stats[2 * (size_t)t + 1];
         }
         const double count = (double)T * Ah, mean = sum / count;
         const double var = sq / count - mean * mean;
         const float mf = (float)mean, r = (float)(1.0 / sqrt((var > 0 ? var : 0) + (double)a->gn_eps));
-        for (uint32_t t = 0; t < T; t++)
-            for (uint32_t k = 0; k < Ah; k++)
-                nrm[(size_t)t * Ah + k] = (x[(size_t)t * Ah + k] - mf) * r * a->b[b].nw[k] + a->b[b].nb[k];
-        conv(c, y, nrm, a->b[b].conv, a->b[b].conv_b, T, Ah, a->K, a->b[b].dil, Ah, 1);
-        pk_k_gelu(y, (size_t)T * Ah);
-        conv(c, nrm, y, a->b[b].pw, a->b[b].pw_b, T, Ah, 1, 1, Ah, 0);
-        co_add(x, nrm, (size_t)T * Ah);
+        gn_apply_job gj = { x, a->b[b].nw, a->b[b].nb, nrm, T, Ah, mf, r };
+        pk_pool_run(c->pool, gn_apply_item, &gj, (int)((T + 31) / 32));
+        bblock_job bj = { c, nrm, x, tile, stats, T, Ah, b, b + 1 == a->blocks };
+        pk_pool_run(c->pool, bblock_item, &bj, (int)((T + 15) / 16));
     }
-    for (uint32_t t = 0; t < T; t++)
-        for (int o = 0; o < 2; o++) {
-            float acc = 0;
-            for (uint32_t k = 0; k < Ah; k++)
-                acc = acc + a->out_w[(size_t)o * Ah + k] * x[(size_t)t * Ah + k];
-            const float v = acc + a->out_b[o];
-            /* log(sigmoid(v)) = min(v, 0) - log(1 + exp(-|v|)) */
-            c->score[2 * (size_t)t + o] = (double)((v < 0 ? v : 0) - pk_logf(1.0f + pk_expf(-fabsf(v))));
-        }
     /* one position more, where the last word may end: the last frame's again */
     c->score[2 * (size_t)T] = c->score[2 * (size_t)T - 2];
     c->score[2 * (size_t)T + 1] = c->score[2 * (size_t)T - 1];

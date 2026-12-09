@@ -64,7 +64,7 @@ static void to_panels(float *kp, float *vp, size_t cap, const float *k, const fl
 
 /* ------------------------------------------------------ cross-attention --- */
 
-typedef struct { pk_cohere *c; const pk_co_att *L; uint32_t l; } cross_job;
+typedef struct { pk_cohere *c; const pk_co_att *L; float *ck, *cv; size_t cap; uint32_t l; int direct_v; } cross_job;
 
 /* Frame t's cross keys, normed a head, and its values, into layer l's panels */
 static void cross_item(void *arg, int it, int th) {
@@ -73,48 +73,82 @@ static void cross_item(void *arg, int it, int th) {
     pk_cohere *c = j->c;
     const pk_coherew *w = c->w;
     const uint32_t HD = w->HD, QH = w->QH, Q = QH * HD;
-    const size_t t = (size_t)it, cap = c->cross_cap;
+    const size_t t = (size_t)it, cap = j->cap;
     for (uint32_t h = 0; h < QH; h++) {
         float *k = c->xk + t * Q + h * HD;
         co_rms(k, k, HD, j->L->kn, w->dec_rms_eps);
-        to_panels(c->ck + ((size_t)j->l * QH + h) * up16z(cap) * HD, c->cv + ((size_t)j->l * QH + h) * cap * HD,
-                  cap, k, c->xv + t * Q + h * HD, 0, t, 1, HD);
+        float *kp = j->ck + ((size_t)j->l * QH + h) * up16z(cap) * HD;
+        if (j->direct_v) {
+            for (uint32_t d = 0; d < HD; d++)
+                kp[((t / 16) * HD + d) * 16 + t % 16] = k[d];
+        } else {
+            to_panels(kp, j->cv + ((size_t)j->l * QH + h) * cap * HD, cap, k, c->xv + t * Q + h * HD, 0, t, 1, HD);
+        }
     }
 }
 
-int co_cross(pk_cohere *c) {
+static int co_cross_into(pk_cohere *c, float **ck_p, float **cv_p, size_t *cap_p, const float *x, uint32_t A) {
     const pk_coherew *w = c->w;
-    const uint32_t A = c->A, H = w->H, HD = w->HD, QH = w->QH, Q = QH * HD, D = c->m->d_model;
+    const uint32_t H = w->H, HD = w->HD, QH = w->QH, Q = QH * HD, D = c->m->d_model;
     const size_t per = (size_t)w->dec_layers * QH * HD;
+    const size_t cap = up16z(A);
     pk_act a;
-    if (A > c->cross_cap || !c->ck) {
-        free(c->ck), free(c->cv), free(c->xb);
-        const size_t cap = up16z(A);
-        c->ck = co_alloc(per * cap * sizeof(float));
-        c->cv = co_alloc(per * cap * sizeof(float));
+    if (A > *cap_p || !*ck_p) {
+        free(*ck_p), free(*cv_p);
+        *ck_p = co_alloc(per * cap * sizeof(float));
+        *cv_p = co_alloc(per * cap * sizeof(float));
+        *cap_p = *ck_p && *cv_p ? cap : 0;
+        if (!*cap_p)
+            return -1;
+    }
+    if (cap > c->xb_cap || !c->xb) {
+        free(c->xb);
         c->xb = co_alloc(cap * ((size_t)H + 2 * Q) * sizeof(float));
-        c->cross_cap = c->ck && c->cv && c->xb ? cap : 0;
-        if (!c->cross_cap)
+        c->xb_cap = c->xb ? cap : 0;
+        if (!c->xb_cap)
             return -1;
         c->xk = c->xb + cap * H;
         c->xv = c->xk + cap * Q;
     }
     /* a key panel's rows past A are read by the scores' product and by
      * nothing after it: zeros */
-    memset(c->ck, 0, per * c->cross_cap * sizeof(float));
-    if (co_quantize(c, &a, c->x, D, A, D))
+    memset(*ck_p, 0, per * (*cap_p) * sizeof(float));
+    if (co_quantize(c, &a, x, D, A, D))
         return -1;
-    co_product(c, c->xb, H, &w->bridge, NULL, &a, c->x, D, A);
+    co_product(c, c->xb, H, &w->bridge, NULL, &a, x, D, A);
     if (co_quantize(c, &a, c->xb, H, A, H))
         return -1;
     for (uint32_t l = 0; l < w->dec_layers; l++) {
         const pk_co_att *L = &w->dl[l].cross;
-        co_product(c, c->xk, Q, &L->k, NULL, &a, c->xb, H, A);
-        co_product(c, c->xv, Q, &L->v, NULL, &a, c->xb, H, A);
-        cross_job j = { c, L, l };
+        const int direct_v = (HD % 16 == 0) && !L->k.f && !L->k.lo.q && !L->v.f && !L->v.lo.q;
+        if (direct_v) {
+            pk_gemm_job jk;
+            pk_panel_job jv;
+            float *cv = *cv_p + (size_t)l * QH * (*cap_p) * HD;
+            const pk_part p[2] = {
+                pk_gemm_part(&jk, c->pool, &c->packed, c->xk, Q, &L->k.q, NULL, &a, 0, 0, 0, NULL, NULL),
+                pk_panels_part(&jv, c->pool, &c->packed, cv, (*cap_p) * 16, &L->v.q, &a),
+            };
+            pk_parts_on(c->pool, p, 2);
+        } else {
+            co_product(c, c->xk, Q, &L->k, NULL, &a, c->xb, H, A);
+            co_product(c, c->xv, Q, &L->v, NULL, &a, c->xb, H, A);
+        }
+        cross_job j = { c, L, *ck_p, *cv_p, *cap_p, l, direct_v };
         pk_pool_run(c->pool, cross_item, &j, (int)A);
     }
     return 0;
+}
+
+int co_cross(pk_cohere *c) {
+    return co_cross_into(c, &c->ck, &c->cv, &c->cross_cap, c->x, c->A);
+}
+
+int co_slot_cross(pk_cohere *c, co_slot *s, const float *x, uint32_t A) {
+    s->A = A;
+    if (!A)
+        return 0;
+    return co_cross_into(c, &s->ck, &s->cv, &s->cross_cap, x, A);
 }
 
 /* --------------------------------------------------------------- a layer --- */
@@ -212,9 +246,19 @@ static int layer(pk_cohere *c, uint32_t l, uint32_t T, size_t pos) {
 
     if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->self.norm, w->dec_rms_eps))
         return -1;
-    co_product(c, c->dq, Q, &L->self.q, NULL, &a, c->dn, H, T);
-    co_product(c, c->dk, K, &L->self.k, NULL, &a, c->dn, H, T);
-    co_product(c, c->dv, K, &L->self.v, NULL, &a, c->dn, H, T);
+    if (!L->self.q.f && !L->self.q.lo.q && !L->self.k.f && !L->self.k.lo.q && !L->self.v.f && !L->self.v.lo.q) {
+        pk_gemm_job j[3];
+        const pk_part p[3] = {
+            pk_gemm_part(&j[0], c->pool, &c->packed, c->dq, Q, &L->self.q.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&j[1], c->pool, &c->packed, c->dk, K, &L->self.k.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&j[2], c->pool, &c->packed, c->dv, K, &L->self.v.q, NULL, &a, 0, 0, 0, NULL, NULL),
+        };
+        pk_parts_on(c->pool, p, 3);
+    } else {
+        co_product(c, c->dq, Q, &L->self.q, NULL, &a, c->dn, H, T);
+        co_product(c, c->dk, K, &L->self.k, NULL, &a, c->dn, H, T);
+        co_product(c, c->dv, K, &L->self.v, NULL, &a, c->dn, H, T);
+    }
     att_job aj = { c, L, l, T, pos, 0 };
     run(c, kv_item, &aj, T);
     pk_pool_run(c->pool, att_item, &aj, (int)blocks);
@@ -235,8 +279,17 @@ static int layer(pk_cohere *c, uint32_t l, uint32_t T, size_t pos) {
 
     if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->mlp_n, w->dec_rms_eps))
         return -1;
-    co_product(c, c->dg, P, &L->gate, NULL, &a, c->dn, H, T);
-    co_product(c, c->du, P, &L->up, NULL, &a, c->dn, H, T);
+    if (!L->gate.f && !L->gate.lo.q && !L->up.f && !L->up.lo.q) {
+        pk_gemm_job j[2];
+        const pk_part p[2] = {
+            pk_gemm_part(&j[0], c->pool, &c->packed, c->dg, P, &L->gate.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&j[1], c->pool, &c->packed, c->du, P, &L->up.q, NULL, &a, 0, 0, 0, NULL, NULL),
+        };
+        pk_parts_on(c->pool, p, 2);
+    } else {
+        co_product(c, c->dg, P, &L->gate, NULL, &a, c->dn, H, T);
+        co_product(c, c->du, P, &L->up, NULL, &a, c->dn, H, T);
+    }
     pk_k_silu(c->dg, (size_t)T * P);
     for (size_t i = 0; i < (size_t)T * P; i++)
         c->dg[i] = c->dg[i] * c->du[i];
@@ -430,4 +483,279 @@ long co_score(pk_cohere *c, const uint32_t *prompt, size_t P, const uint32_t *id
         *flips += best != ids[t];
     }
     return (long)n;
+}
+
+/* ----------------------------------------------------- batched decoding --- */
+
+void co_slot_free(co_slot *s) {
+    if (!s)
+        return;
+    free(s->feat), free(s->hc), free(s->hb);
+    free(s->ck), free(s->cv);
+    free(s->kc), free(s->vc);
+    free(s->ids);
+    memset(s, 0, sizeof *s);
+}
+
+static int room_batch(pk_cohere *c, uint32_t T, size_t max_sc) {
+    const pk_coherew *w = c->w;
+    const uint32_t H = w->H, P = w->P, HD = w->HD, Q = w->QH * HD, K = w->KH * HD;
+    const size_t unit = (size_t)H * 3 + Q * 2 + K * 2 + P * 2 + HD;
+    if (co_grow((void **)&c->dbuf, &c->dbuf_cap, (size_t)T * unit * sizeof(float)))
+        return -1;
+    float *p = c->dbuf;
+    c->h = p, p += (size_t)T * H;
+    c->dn = p, p += (size_t)T * H;
+    c->dr = p, p += (size_t)T * H;
+    c->dq = p, p += (size_t)T * Q;
+    c->da = p, p += (size_t)T * Q;
+    c->dk = p, p += (size_t)T * K;
+    c->dv = p, p += (size_t)T * K;
+    c->dg = p, p += (size_t)T * P;
+    c->du = p, p += (size_t)T * P;
+    c->drc = p, p += (size_t)T * (HD / 2);
+    c->drs = p;
+    for (int i = 0; i < c->nth; i++)
+        if (co_grow((void **)&c->tws[i].sc, &c->tws[i].sc_cap, (size_t)CO_ATT_BLOCK * max_sc * sizeof(float)))
+            return -1;
+    return 0;
+}
+
+int co_slot_prefill(pk_cohere *c, co_slot *s, const uint32_t *prompt, size_t P) {
+    const pk_coherew *w = c->w;
+    if (!P || P > w->max_tokens)
+        return -1;
+    const size_t cap = up16z(w->max_tokens), per = (size_t)w->dec_layers * w->KH * w->HD;
+    if (!s->kc) {
+        s->kc = co_alloc(per * cap * sizeof(float));
+        s->vc = co_alloc(per * cap * sizeof(float));
+        if (!s->kc || !s->vc)
+            return -1;
+        s->cache_cap = cap;
+    }
+    memset(s->kc, 0, per * s->cache_cap * sizeof(float));
+    if (co_grow((void **)&s->ids, &s->ids_cap, (w->max_tokens + 1) * sizeof *s->ids))
+        return -1;
+    /* Temporarily point c's single-chunk caches at s so pass() and head() run
+     * unchanged on the P prompt tokens. */
+    float *save_kc = c->kc, *save_vc = c->vc, *save_ck = c->ck, *save_cv = c->cv;
+    const size_t save_cc = c->cache_cap, save_xc = c->cross_cap;
+    const uint32_t save_A = c->A;
+    c->kc = s->kc;
+    c->vc = s->vc;
+    c->cache_cap = s->cache_cap;
+    c->ck = s->ck;
+    c->cv = s->cv;
+    c->cross_cap = s->cross_cap;
+    c->A = s->A;
+    const double t0 = pk_os_now();
+    int rc = room(c, (uint32_t)P);
+    if (!rc) {
+        for (size_t i = 0; i < P; i++)
+            embed_row(c->h + i * w->H, w, prompt[i]);
+        rc = pass(c, (uint32_t)P, 0) || head(c, c->h + (P - 1) * w->H, 1);
+    }
+    c->times.prefill += pk_os_now() - t0;
+    c->kc = save_kc;
+    c->vc = save_vc;
+    c->cache_cap = save_cc;
+    c->ck = save_ck;
+    c->cv = save_cv;
+    c->cross_cap = save_xc;
+    c->A = save_A;
+    if (rc)
+        return -1;
+    s->next_tok = argmax(c->logits, w->V);
+    s->pos = P;
+    s->n_ids = 0;
+    s->active = 1;
+    return 0;
+}
+
+typedef struct { pk_cohere *c; const pk_co_dec *L; co_slot **slots; uint32_t l, nb; int cross; } batch_att_job;
+
+static void batch_kv_item(void *arg, int it, int th) {
+    (void)th;
+    batch_att_job *j = arg;
+    pk_cohere *c = j->c;
+    const pk_coherew *w = c->w;
+    const uint32_t t = (uint32_t)it, HD = w->HD, QH = w->QH, KH = w->KH, half = HD / 2;
+    co_slot *s = j->slots[t];
+    const size_t cap = s->cache_cap;
+    const float *rc = c->drc + (size_t)t * half, *rs = c->drs + (size_t)t * half;
+    for (uint32_t h = 0; h < QH; h++) {
+        float *q = c->dq + (size_t)t * QH * HD + h * HD;
+        co_rms(q, q, HD, j->L->self.qn, w->dec_rms_eps);
+        co_rotate(q, rc, rs, HD);
+    }
+    for (uint32_t h = 0; h < KH; h++) {
+        float *k = c->dk + (size_t)t * KH * HD + h * HD;
+        co_rms(k, k, HD, j->L->self.kn, w->dec_rms_eps);
+        co_rotate(k, rc, rs, HD);
+        to_panels(s->kc + ((size_t)j->l * KH + h) * up16z(cap) * HD,
+                  s->vc + ((size_t)j->l * KH + h) * cap * HD,
+                  cap, k, c->dv + (size_t)t * KH * HD + h * HD, 0, s->pos, 1, HD);
+    }
+}
+
+static void batch_att_item(void *arg, int it, int th) {
+    batch_att_job *j = arg;
+    pk_cohere *c = j->c;
+    const pk_coherew *w = c->w;
+    const uint32_t HD = w->HD, QH = w->QH, Q = QH * HD;
+    const uint32_t t = (uint32_t)it / QH, h = (uint32_t)it % QH;
+    const co_slot *s = j->slots[t];
+    const float scale = 1.0f / sqrtf((float)HD);
+    const float *q = c->dq + (size_t)t * Q + h * HD;
+    float *out = c->da + (size_t)t * Q + h * HD, *sc = c->tws[th].sc;
+    if (j->cross) {
+        const size_t cap = s->cross_cap, A = s->A, rows = up16z(A);
+        const float *kp = s->ck + ((size_t)j->l * QH + h) * up16z(cap) * HD;
+        const float *vp = s->cv + ((size_t)j->l * QH + h) * cap * HD;
+        pk_k_gemm_f32(sc, rows, kp, HD, (uint32_t)rows, HD, q, Q, 1, NULL, 0, 0);
+        pk_k_softmax(sc, (uint32_t)A, scale);
+        pk_k_gemm_f32(out, Q, vp, (uint32_t)cap, HD, (uint32_t)A, sc, rows, 1, NULL, 0, 0);
+    } else {
+        const uint32_t KH = w->KH, kh = h / (QH / KH);
+        const size_t cap = s->cache_cap, n1 = s->pos + 1, rows = up16z(n1);
+        const float *kp = s->kc + ((size_t)j->l * KH + kh) * up16z(cap) * HD;
+        const float *vp = s->vc + ((size_t)j->l * KH + kh) * cap * HD;
+        pk_k_gemm_f32(sc, rows, kp, HD, (uint32_t)rows, HD, q, Q, 1, NULL, 0, 0);
+        pk_k_softmax(sc, (uint32_t)n1, scale);
+        pk_k_gemm_f32(out, Q, vp, (uint32_t)cap, HD, (uint32_t)n1, sc, rows, 1, NULL, 0, 0);
+    }
+}
+
+typedef struct { float *dg; const float *du; uint32_t P; const pk_act *act; } batch_mlp_job;
+
+static void batch_mlp_item(void *arg, int it, int th) {
+    (void)th;
+    batch_mlp_job *j = arg;
+    const uint32_t t = (uint32_t)it;
+    float *g = j->dg + (size_t)t * j->P;
+    const float *u = j->du + (size_t)t * j->P;
+    pk_k_silu(g, j->P);
+    for (uint32_t i = 0; i < j->P; i++)
+        g[i] = g[i] * u[i];
+    co_quantize_rows(j->act, j->dg, j->P, t, 1);
+}
+
+static int layer_batch(pk_cohere *c, uint32_t l, co_slot **slots, uint32_t T) {
+    const pk_coherew *w = c->w;
+    const pk_co_dec *L = &w->dl[l];
+    const uint32_t H = w->H, P = w->P, HD = w->HD, Q = w->QH * HD, K = w->KH * HD;
+    pk_act a;
+
+    if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->self.norm, w->dec_rms_eps))
+        return -1;
+    if (!L->self.q.f && !L->self.q.lo.q && !L->self.k.f && !L->self.k.lo.q && !L->self.v.f && !L->self.v.lo.q) {
+        pk_gemm_job j[3];
+        const pk_part p[3] = {
+            pk_gemm_part(&j[0], c->pool, &c->packed, c->dq, Q, &L->self.q.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&j[1], c->pool, &c->packed, c->dk, K, &L->self.k.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&j[2], c->pool, &c->packed, c->dv, K, &L->self.v.q, NULL, &a, 0, 0, 0, NULL, NULL),
+        };
+        pk_parts_on(c->pool, p, 3);
+    } else {
+        co_product(c, c->dq, Q, &L->self.q, NULL, &a, c->dn, H, T);
+        co_product(c, c->dk, K, &L->self.k, NULL, &a, c->dn, H, T);
+        co_product(c, c->dv, K, &L->self.v, NULL, &a, c->dn, H, T);
+    }
+    batch_att_job aj = { c, L, slots, l, T, 0 };
+    run(c, batch_kv_item, &aj, T);
+    pk_pool_run(c->pool, batch_att_item, &aj, (int)(T * w->QH));
+    if (co_quantize(c, &a, c->da, Q, T, Q))
+        return -1;
+    co_product_add(c, c->h, c->dr, H, &L->self.o, NULL, &a, c->da, Q, T);
+
+    if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->cross.norm, w->dec_rms_eps))
+        return -1;
+    co_product(c, c->dq, Q, &L->cross.q, NULL, &a, c->dn, H, T);
+    qnorm_job qj = { c, L->cross.qn };
+    run(c, qnorm_item, &qj, T);
+    aj.cross = 1;
+    pk_pool_run(c->pool, batch_att_item, &aj, (int)(T * w->QH));
+    if (co_quantize(c, &a, c->da, Q, T, Q))
+        return -1;
+    co_product_add(c, c->h, c->dr, H, &L->cross.o, NULL, &a, c->da, Q, T);
+
+    if (co_rms_quantize(c, &a, c->dn, c->h, T, H, L->mlp_n, w->dec_rms_eps))
+        return -1;
+    if (!L->gate.f && !L->gate.lo.q && !L->up.f && !L->up.lo.q) {
+        pk_gemm_job j[2];
+        const pk_part p[2] = {
+            pk_gemm_part(&j[0], c->pool, &c->packed, c->dg, P, &L->gate.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            pk_gemm_part(&j[1], c->pool, &c->packed, c->du, P, &L->up.q, NULL, &a, 0, 0, 0, NULL, NULL),
+        };
+        pk_parts_on(c->pool, p, 2);
+    } else {
+        co_product(c, c->dg, P, &L->gate, NULL, &a, c->dn, H, T);
+        co_product(c, c->du, P, &L->up, NULL, &a, c->dn, H, T);
+    }
+    if (co_act(c, &a, T, P))
+        return -1;
+    batch_mlp_job mj = { c->dg, c->du, P, &a };
+    run(c, batch_mlp_item, &mj, T);
+    co_product_add(c, c->h, c->dr, H, &L->down, NULL, &a, c->dg, P, T);
+    return 0;
+}
+
+int co_slots_step(pk_cohere *c, co_slot **slots, uint32_t nb, size_t max_new) {
+    const pk_coherew *w = c->w;
+    co_slot *active[CO_BATCH_MAX];
+    uint32_t nrun = 0;
+    size_t max_sc = 16;
+    for (uint32_t i = 0; i < nb; i++) {
+        co_slot *s = slots[i];
+        if (!s->active)
+            continue;
+        if (s->next_tok == w->tok_eos || s->n_ids == max_new) {
+            s->active = 0;
+            continue;
+        }
+        s->ids[s->n_ids++] = s->next_tok;
+        active[nrun++] = s;
+        if (s->cache_cap > max_sc)
+            max_sc = s->cache_cap;
+        const size_t ac = up16z(s->A);
+        if (ac > max_sc)
+            max_sc = ac;
+    }
+    if (!nrun)
+        return 0;
+    if (room_batch(c, nrun, max_sc))
+        return -1;
+    const double t0 = pk_os_now();
+    int want = c->nth;
+    if (nrun == 1) {
+        if (c->nth <= 2)
+            c->tok_wide = c->nth;
+        want = c->tok_wide ? c->tok_wide : c->nth;
+    }
+    if (pk_pool_active(c->pool) != want)
+        pk_pool_set_active(c->pool, want);
+    const uint32_t half = w->HD / 2;
+    for (uint32_t t = 0; t < nrun; t++) {
+        const co_slot *s = active[t];
+        embed_row(c->h + (size_t)t * w->H, w, s->ids[s->n_ids - 1]);
+        for (uint32_t i = 0; i < half; i++)
+            pk_sincosf((float)s->pos * w->dec_rope[i], &c->drs[(size_t)t * half + i],
+                       &c->drc[(size_t)t * half + i]);
+    }
+    int rc = 0;
+    for (uint32_t l = 0; l < w->dec_layers && !rc; l++)
+        rc = layer_batch(c, l, active, nrun);
+    if (!rc)
+        rc = head(c, c->h, nrun);
+    if (pk_pool_active(c->pool) != c->nth)
+        pk_pool_set_active(c->pool, c->nth);
+    if (rc)
+        return -1;
+    for (uint32_t t = 0; t < nrun; t++) {
+        active[t]->pos++;
+        active[t]->next_tok = argmax(c->logits + (size_t)t * w->V, w->V);
+    }
+    c->times.generate += pk_os_now() - t0;
+    c->times.tokens += nrun;
+    return 0;
 }

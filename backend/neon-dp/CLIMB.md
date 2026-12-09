@@ -5518,3 +5518,215 @@ binaries turn about:
 Level on both, so the constant costs neither. The M4 Pro writes
 tests/data/test.cohere-nano.json's bytes with it and passes make
 check-c.
+
+## 2026-12-09 - Cohere on neon-sme: pk_packed in co_product / co_product_add (hypothesis)
+
+In core/cohere.c, co_product and co_product_add pass NULL for pk_packed to
+pk_gemm_on, whereas Parakeet's core/encoder.c passes &a->packed. On neon-sme
+(M4 Pro, Base M4, M5 Ultra), passing NULL forces every 64-row tile of every
+encoder and cross-attention int8 product (T >= 16) to re-pack the activations
+with pk_k_act_pack instead of packing each 16-column group once per product
+(on Parakeet, packing once cut test.wav from 0.289 to 0.270 s on M4 Pro,
+2026-11-23).
+
+Hypothesis: adding pk_packed to pk_cohere and passing &c->packed to pk_gemm_on
+in co_product and co_product_add will cut Cohere nano's M4 Pro CPU encoder time
+on test.wav by ~15-25 ms (~8-12% of the 0.205 s encoder, ~5-7% of the 0.350 s
+total) and 2B's encoder by ~100-150 ms (~10-15% of 0.978 s), with zero cost on
+non-packing backends (pk_k_packs() == 0) and byte-exact output against ref.
+
+## 2026-12-09 - Cohere on neon-sme: pk_packed in co_product / co_product_add (result: kept)
+
+M4 Pro (neon-sme, 8 threads, Apple clang), Cohere nano and 2B on
+tests/data/test.wav, interleaved best of 3:
+
+| model | before (total / encoder)                | after (total / encoder)                 | gain                     |
+| ----- | --------------------------------------- | --------------------------------------- | ------------------------ |
+| nano  | 0.350, 0.351, 0.361 s (enc 0.207-0.209) | 0.317, 0.326, 0.319 s (enc 0.173-0.176) | -9.4% total, -16.4% enc  |
+| 2B    | 1.243, 1.256 s (enc 0.962, 0.959)       | 1.064, 1.070 s (enc 0.770, 0.787)       | -14.4% total, -19.7% enc |
+
+Bit-exact to ref and tests/data/test.cohere-nano.json. KEPT.
+
+## 2026-12-09 - Cohere: combined pk_parts_on (QKV + direct V panels, Gate+Up, Cross KV) (hypothesis)
+
+In core/cohere_encoder.c and core/cohere_decoder.c, projections sharing the same
+quantized activation (encoder ff gate+up, encoder attention q+k+v, decoder self
+q+k+v, decoder mlp gate+up, decoder cross k+v) run as separate pk_gemm_on calls,
+incurring 2-3x pool barriers, 2-3x pk_packed re-packs on neon-sme, small tile
+counts per run (D=768 is only 12 slices of 64), and an extra transpose pass for
+encoder V and cross V into pk_k_gemm_f32 panels.
+
+Hypothesis: combining each group into one pk_parts_on call — and writing encoder
+V and cross V straight into their panels via pk_panels_part when dk/HD is a
+multiple of 16 — will cut encoder time further across M4 Pro (shared packing +
+direct V panels), GB10 (10 threads), 12900HK (6 threads), and Pi 5 (less memory
+traffic on V), and cut decoder token latency by removing 3 pool barriers per
+layer (12/token nano, 24/token 2B). Output stays bit-exact to ref.
+
+## 2026-12-09 - Cohere: combined pk_parts_on (QKV + direct V panels, Gate+Up, Cross KV) (result: kept)
+
+`pktito-c bench` on tests/data/test.wav (best of 3), interleaved against H1a on
+M4 Pro and against 933a585 baseline on Pi 5, GB10, and 12900HK:
+
+| board (backend, threads)     | before                                  | after                                   | gain                          |
+| ---------------------------- | --------------------------------------- | --------------------------------------- | ----------------------------- |
+| M4 Pro (neon-sme, 8), nano   | 0.324, 0.322, 0.325 s (enc 0.175-0.176) | 0.316, 0.316, 0.323 s (enc 0.170-0.172) | -2.5% vs H1a (-10.2% vs base) |
+| M4 Pro (neon-sme, 8), 2B     | 1.141, 1.077 s (enc 0.855, 0.781)       | 1.031, 1.058 s (enc 0.755, 0.776)       | -2.8% vs H1a (-18.9% vs base) |
+| Pi 5 (neon-dp-a76, 4), nano  | 3.820, 3.812 s (enc 2.164-2.166)        | 3.751, 3.760 s (enc 2.117-2.121)        | -1.6% total, -2.1% enc        |
+| GB10 (neon-sve, 10), nano    | 0.554, 0.549 s (enc 0.229-0.231)        | 0.553, 0.555 s (enc 0.225-0.226)        | -2.2% enc (tokens noisy)      |
+| 12900HK (avx2-vnni, 6), nano | 0.851, 0.853 s (enc 0.457-0.459)        | 0.845, 0.845 s (enc 0.452)              | -0.8% total, -1.3% enc        |
+
+Bit-exact to ref and tests/data/test.cohere-nano.json on all four boards. KEPT.
+
+## 2026-12-09 - Cohere: fused parallel boundary_head in co_align (hypothesis)
+
+Word times take 0.035 s of M4 Pro's test.wav (19% of pipelined ANE total),
+0.370 s of M4 Pro's ch01 (17% of nano ANE), 0.620 s of Base M4's ch01, 0.216 s
+of Pi 5's test.wav, and 0.059 s of 12900HK's test.wav. In core/cohere_align.c,
+boundary_head runs GroupNorm reduction, GroupNorm apply, pk_k_gelu, residual add,
+mel+enc+sub add, and the output head serially on 1 thread over [T][Ah] (T up to
+3000), and materializes full [T][Ah] y and pw outputs between conv and pw.
+
+Hypothesis: fusing each block's dilated conv -> pk_k_gelu -> pw conv -> residual
+add -> next block's per-frame (s1, s2) sums (or final output scores) into one
+16-frame L1-resident parallel pool pass (and parallelizing GroupNorm apply and
+mel+enc+sub+s1/s2), while summing per-frame (s1, s2) in exact frame order 0..T-1,
+will cut word times by 2-3x across all boards while staying bit-exact to ref.
+
+## 2026-12-09 - Cohere: fused parallel boundary_head in co_align (result: kept)
+
+`pktito-c bench` (best of 3), interleaved against H1b, word times stage and
+total:
+
+| board (backend, threads)             | before word times | after word times | gain (word times)                       |
+| ------------------------------------ | ----------------- | ---------------- | --------------------------------------- |
+| M4 Pro (neon-sme, 8), test.wav CPU   | 0.034–0.035 s     | 0.025 s          | -29% (CPU total 0.315 -> 0.298 s, 201x) |
+| M4 Pro (neon-sme, 8), ch01 ANE       | 0.372 s           | 0.265 s          | -29% (ANE total 2.114 -> 1.980 s, 323x) |
+| Pi 5 (neon-dp-a76, 4), test.wav CPU  | 0.215 s           | 0.185–0.186 s    | -14% (total 3.762 -> 3.726 s)           |
+| GB10 (neon-sve, 10), test.wav CPU    | 0.034 s           | 0.021–0.022 s    | -37%                                    |
+| 12900HK (avx2-vnni, 6), test.wav CPU | 0.059 s           | 0.047 s          | -20% (total 0.844 -> 0.834 s)           |
+
+Bit-exact to ref and tests/data/test.cohere-nano.json on all four boards. KEPT.
+
+## 2026-12-09 - Cohere: bit-exact multi-chunk batched decoding and ANE continuous batching (hypothesis)
+
+Single-chunk decoding (T=1) reads 73 MB of nano decoder+head weights (or ~141 MB
+for 2B) per token, making decoding memory-bandwidth bound on every CPU board
+(7.1 ms/tok on Pi 5, 1.56 ms on 12900HK, 1.45 ms on GB10, 0.51 ms on M4 Pro,
+1.27 ms on M5 Ultra) and 72–85% of total runtime when the encoder runs on ANE.
+
+Each chunk in Cohere Transcribe 2 is independent. Running up to B active chunks
+together in lockstep (T=nb GEMMs instead of T=1 GEMVs, each chunk keeping its
+own self-KV cache, cross-KV cache, and position index, and admitting/retiring
+chunks continuously as ANE finishes them) reads every decoder and lm_head weight
+matrix once for all nb chunks — multiplying arithmetic intensity by nb (and
+activating SME2 SMOPA 16x16 tiles at nb=16 on neon-sme) while executing the
+exact same per-column math as T=1 (bit-exact to ref).
+
+Hypothesis: batched decoding (PKTITO_COHERE_BATCH, default 8) will cut decoder
+token time by 2–3x on 3-chunk test.wav across CPU boards (Pi 5, 12900HK, GB10,
+M4 Pro, M5 Ultra) and by 3–5x on 23-chunk AliceBench ch01 (pushing M4 Pro nano
+ANE from 323x toward 550–650x and M5 Ultra 2B ANE toward 250–300x), while
+staying byte-for-byte identical to T=1 and ref.
+
+## 2026-12-09 - Cohere: bit-exact multi-chunk batched decoding and ANE continuous batching (result: kept)
+
+Implemented persistent `co_slot` pool on `pk_cohere`, `co_slot_cross` /
+`co_slot_prefill` / `co_slots_step` in core/cohere_decoder.c, wave batching in
+`co_run_chunks_batch` (CPU), and continuous batching with immediate ANE refill
+and `min_batch = (B >= 2 && n >= 4) ? 2 : 1` in `co_run_chunks_ane` (ANE).
+
+Byte-for-byte identical to `B=1`, `ref`, and `tests/data/test.cohere-nano.json`
+across all boards (verified on test.wav and ch01 at B=1, B=8, and B=16).
+
+`pktito-c bench` (best of 3), nano unless noted:
+
+| board (backend, threads) | workload     | before (B=1 / Milestone 1) | after (B=8; \*B=16) | tokens (ms/tok) |
+| ------------------------ | ------------ | -------------------------- | ------------------- | --------------- |
+| M4 Pro (neon-sme, 8)     | test.wav CPU | 0.302 s (198.9x)           | 0.290 s (207.0x)    | 0.50 -> 0.36    |
+| M4 Pro (neon-sme, 8)     | ch01 CPU     | 3.760 s (170.3x)           | 3.040 s\* (210.7x)  | 0.52 -> 0.21    |
+| M4 Pro (neon-sme, 8)     | ch01 ANE     | 2.009 s (318.9x)           | 1.174 s (545.7x)    | 0.51 -> 0.23    |
+| M4 Pro (neon-sme, 8)     | 2B ch01 CPU  | 13.018 s (49.2x)           | 10.086 s (63.5x)    | 1.46 -> 0.43    |
+| M4 Pro (neon-sme, 8)     | 2B ch01 ANE  | 3.758 s (170.4x)           | 3.367 s (190.3x)    | 0.96 -> 0.61    |
+| Base M4 (neon-sme, 4)    | ch01 CPU     | 8.435 s base (75.9x)       | 5.091 s (125.8x)    | 1.30 -> 0.41    |
+| Base M4 (neon-sme, 4)    | ch01 ANE     | 4.809 s M1 (133.2x)        | 2.213 s (289.5x)    | 1.31 -> 0.45    |
+| Base M4 (neon-sme, 4)    | 2B ch01 ANE  | 8.300 s M1 (77.2x)         | 4.229 s (151.4x)    | 2.40 -> 0.99    |
+| M5 Ultra (neon-sme, 12)  | ch01 CPU     | 5.988 s base (107.0x)      | 2.365 s (270.8x)    | 1.31 -> 0.17    |
+| M5 Ultra (neon-sme, 12)  | ch01 ANE     | 2.563 s M1 (249.9x)        | 0.907 s\* (706.1x)  | 0.71 -> 0.18    |
+| M5 Ultra (neon-sme, 12)  | 2B ch01 CPU  | 11.380 s base (56.3x)      | 7.331 s (87.4x)     | 1.36 -> 0.31    |
+| M5 Ultra (neon-sme, 12)  | 2B ch01 ANE  | 4.390 s M1 (145.9x)        | 1.855 s (345.2x)    | 1.27 -> 0.44    |
+| Pi 5 (neon-dp-a76, 4)    | test.wav CPU | 3.741 s (16.0x)            | 3.335 s (18.0x)     | 7.07 -> 4.80    |
+| Pi 5 (neon-dp-a76, 4)    | ch01 CPU     | ~45 s est                  | 34.618 s (18.5x)    | 7.07 -> 2.66    |
+| GB10 (neon-sve, 10)      | test.wav CPU | 0.614 s (97.7x)            | 0.358 s (167.8x)    | 1.85 -> 0.47    |
+| GB10 (neon-sve, 10)      | ch01 CPU     | ~7.2 s est                 | 3.619 s (177.0x)    | 1.45 -> 0.27    |
+| 12900HK (avx2-vnni, 6)   | test.wav CPU | 0.834 s (71.9x)            | 0.721 s (83.2x)     | 1.57 -> 0.92    |
+| 12900HK (avx2-vnni, 6)   | ch01 CPU     | ~10.4 s est                | 7.599 s (84.3x)     | 1.57 -> 0.55    |
+
+KEPT. Note: on M4 Pro 2B ch01 ANE, `min_batch=2` was critical (without it,
+chunk 0 finished T=1 decode before chunk 1 arrived from ANE so `nact` stayed 1,
+costing 3.817 s vs 3.367 s with `min_batch=2`, 1.03 s encoder wait = ANE-bound).
+
+## 2026-12-09 - Cohere: SIMD pk_k_rmsnorm kernel (hypothesis)
+
+co_rms in core/cohere.c is scalar C in PK_LANES=16 order (called 4 + 2\*H = 20
+times per encoder layer — 480 times in nano, 960 in 2B — plus ~20 times per
+decoder layer per step). Because of -ffp-contract=off and the explicit 16-lane
+loop, compilers do not reliably vectorize it on ARM or x86 (docs/COHERE.md,
+"Not tried").
+
+Hypothesis: adding `pk_k_rmsnorm` to backend/kernels.h (implemented with four
+NEON float32x4 vectors in backend/neon and zmm/ymm vectors in backend/avx2,
+exact PK_LANES tree reduction, tested bit-exact to ref in tests/kcheck) and
+calling it from co_rms and rmsq_item will speed up encoder norm+quantize and
+qkv head norms across M4 Pro, Pi 5, GB10, and 12900HK.
+
+## 2026-12-09 - Cohere: SIMD pk_k_rmsnorm kernel (result: kept)
+
+Implemented `pk_k_rmsnorm` in backend/ref, backend/neon (four NEON vectors,
+exact lanes_sum), and backend/avx2 (zmm/ymm, exact lanes_sum), verified bit-exact
+in tests/kcheck across neon, neon-dp, neon-dp-a76, neon-i8mm, neon-sve,
+neon-sme, avx2, and avx2-vnni under gcc and clang.
+
+Interleaved A/B (`pktito-c bench`, tests/data/test.wav, best of 3):
+
+| board (compiler, model)    | before                            | after                             | delta                   |
+| -------------------------- | --------------------------------- | --------------------------------- | ----------------------- |
+| M4 Pro (Apple clang, 2B)   | 0.970, 0.967 s                    | 0.962, 0.961 s                    | -0.7% (both rounds)     |
+| M4 Pro (Apple clang, nano) | 0.293, 0.297, 0.286 s             | 0.299, 0.299, 0.289 s             | level (clang auto-vec)  |
+| Pi 5 (gcc, nano)           | 3.343, 3.331 s (enc 2.139, 2.131) | 3.316, 3.324 s (enc 2.113, 2.121) | -0.8% enc (both rounds) |
+| GB10 (gcc, nano)           | 0.352, 0.364 s (enc 0.220, 0.222) | 0.358, 0.360 s (enc 0.220, 0.220) | level                   |
+| 12900HK (gcc, nano)        | 0.724, 0.722 s (enc 0.455, 0.456) | 0.718, 0.722 s (enc 0.452, 0.455) | -0.4%                   |
+
+KEPT: clean SIMD kernel matching layernorm, bit-exact to ref, wins on Pi 5,
+12900HK, and M4 Pro 2B without regressing any compiler/board.
+
+## 2026-12-09 - Cohere: pk_packed at T >= 10 (PK_SME_SHORT) and T=1 inline self-attention (hypothesis)
+
+1. `backend/neon/kernels.c` enters SME2 SMOPA at `T >= PK_SME_SHORT` (10), but
+   `core/passes.c:packed_for` requires `act->T >= 16`. Lowering the packing
+   threshold to `act->T >= 10` avoids per-tile re-packing whenever continuous
+   batching runs `T = 10..15` active chunks, and raising default batch size to
+   16 for nano (`dec_layers <= 4`, 8 for 2B) lets long recordings stay in SMOPA
+   (`T >= 10`) on neon-sme (M5 Ultra ch01 ANE was 0.907 s at B=16 vs 0.991 at B=8).
+2. For single-chunk decoding (`T == 1`), `cohere_decoder.c` wakes the thread
+   pool for `QH = 8` tiny self-attention heads (`pos <= 150`, ~300k FMAs total).
+   Running `T == 1` self-attention on the calling thread eliminates 1 pool
+   barrier per layer per token (4/tok nano, 8/tok 2B) on single-chunk clips
+   (docs/COHERE.md, "Not tried").
+
+## 2026-12-09 - Cohere: pk_packed at T >= 10 and T=1 inline self-attention (result: rejected; B=16 default for nano kept)
+
+M4 Pro (neon-sme, 8 threads), interleaved A/B:
+
+- `T=1` inline self-attention (`PKTITO_COHERE_BATCH=1`, nano test.wav):
+  before tokens 0.091, 0.088, 0.096 s -> after 0.145, 0.103, 0.103 s (+10-15%
+  slower: running 8 heads serially on thread 0 lets the 7 other spinning workers
+  exhaust `PK_SPIN` and park). REJECTED and reverted.
+- `pk_packed` at `T >= 10` (`PKTITO_COHERE_BATCH=16`, nano ch01 CPU):
+  before tokens 0.602, 0.605 s -> after 0.611, 0.614 s (+1.5% slower: at
+  `T = 10..15` there is only one 16-column group, so 7 threads spin waiting on
+  thread 0 to pack `st[0]` instead of packing in parallel in thread-local L1).
+  REJECTED and reverted.
+- Default `PKTITO_COHERE_BATCH` raised to 16 for nano (`dec_layers <= 4`, kept
+  8 for 2B), which won on M4 Pro CPU (3.139 -> 3.040 s) and M5 Ultra ANE
+  (0.991 -> 0.907 s, +9.3%) by keeping active batches >= 10 in SME2 SMOPA. KEPT.

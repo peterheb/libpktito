@@ -326,6 +326,15 @@ void pk_k_gelu_tanh(float *x, size_t n);
 /* x[i] = pk_tanhf(x[i]), in place over n: the attentive pooling's */
 void pk_k_tanh(float *x, size_t n);
 
+/* T rows of n (a multiple of 16), row t at x + t * xs, RMS-normalized into
+ * out + t * os (which may be x):
+ *
+ *   ms  = sum(x^2) / n                   (the sum in PK_LANES lanes, unfused)
+ *   r   = 1 / sqrtf(ms + eps)
+ *   out = x * r * w                      (left to right) */
+void pk_k_rmsnorm(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                  const float *w, float eps);
+
 /* ------------------------------------------------------------ backends --
  *
  * Every function above is a call through the table of the backend in use.
@@ -391,6 +400,8 @@ typedef struct {
                           const float *w, const float *b, float eps);
     void (*gelu_tanh)(float *x, size_t n);
     void (*tanh)(float *x, size_t n);
+    void (*rmsnorm)(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                    const float *w, float eps);
 } pk_kernels;
 
 extern const pk_kernels pk_kernels_ref, pk_kernels_neon, pk_kernels_neon_dp, pk_kernels_neon_sve,

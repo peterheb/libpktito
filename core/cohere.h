@@ -15,6 +15,7 @@
 #define PK_COHERE_H
 
 #include "model.h"
+#include "passes.h"
 #include "pool.h"
 
 /* ------------------------------------------------- Cohere Transcribe 2 --- */
@@ -154,6 +155,27 @@ typedef struct {
 /* The tokens each side of co_generate's race times (core/cohere_decoder.c) */
 #define CO_TOK_RACE 8
 
+/* Multi-chunk batched decoding slot (core/cohere_decoder.c, core/cohere.c):
+ * holds one chunk's saved features, alignment taps, self/cross KV caches, and
+ * generated token state so up to CO_BATCH_MAX chunks share every decoder and
+ * head matrix read in lockstep (bit-exact to T=1). */
+#define CO_BATCH_MAX 16
+typedef struct {
+    size_t chunk_idx;
+    pk_seg seg;
+    uint32_t T0, A;
+    float *feat, *hc, *hb;
+    size_t feat_cap, tap_cap;
+    float *ck, *cv;
+    size_t cross_cap;
+    float *kc, *vc;
+    size_t cache_cap;
+    uint32_t *ids;
+    size_t ids_cap, n_ids, pos;
+    uint32_t next_tok;
+    int active, state;         /* state: 0 free, 1 decoding, 2 done */
+} co_slot;
+
 struct pk_cohere {
     const pk_model *m;
     const pk_coherew *w;
@@ -190,6 +212,7 @@ struct pk_cohere {
     int8_t *aq;
     float *ad;
     size_t aq_cap, ad_cap;
+    pk_packed packed;
 
     /* the decoder: every buffer T tokens of its width */
     float *dbuf;
@@ -199,6 +222,7 @@ struct pk_cohere {
     size_t cache_cap;          /* tokens they hold */
     float *xb;                 /* [A][H]: the encoder's output at the decoder's width */
     float *xk, *xv;            /* [A][Q]: a layer's cross keys and values before the panels */
+    size_t xb_cap;             /* frames xb/xk/xv hold */
     float *ck, *cv;            /* every layer's, as panels */
     size_t cross_cap;          /* frames they hold */
     float *logits;
@@ -230,6 +254,10 @@ struct pk_cohere {
     size_t toks_cap;
     pk_cohere_word *wout;
     size_t wout_cap;
+
+    /* persistent multi-chunk decoder slots (avoids per-call page faults) */
+    co_slot *slots;
+    int n_slots;
 };
 
 /* bytes of memory, 64-byte aligned, or NULL: aligned_alloc with the size
@@ -300,6 +328,11 @@ int co_cross(pk_cohere *c);
 /* The decoder over the prompt's P tokens, then writing up to max_new into
  * c->ids, stopping before the end token: how many, or -1 out of memory. */
 long co_generate(pk_cohere *c, const uint32_t *prompt, size_t P, size_t max_new);
+
+void co_slot_free(co_slot *s);
+int  co_slot_cross(pk_cohere *c, co_slot *s, const float *x, uint32_t A);
+int  co_slot_prefill(pk_cohere *c, co_slot *s, const uint32_t *prompt, size_t P);
+int  co_slots_step(pk_cohere *c, co_slot **slots, uint32_t nb, size_t max_new);
 
 /* How well the model, over prompt with ids[0, n - 1) after it, gives ids:
  * *sum the log probabilities, *flips the tokens it would have put another

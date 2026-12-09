@@ -436,3 +436,8 @@ void pk_k_layernorm_div(float *out, size_t os, const float *x, size_t xs, uint32
 void pk_k_gelu_tanh(float *x, size_t n) { K_OR_REF(gelu_tanh)(x, n); }
 
 void pk_k_tanh(float *x, size_t n) { K_OR_REF(tanh)(x, n); }
+
+void pk_k_rmsnorm(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                  const float *w, float eps) {
+    K_OR_REF(rmsnorm)(out, os, x, xs, T, n, w, eps);
+}
