@@ -100,8 +100,9 @@ static int fields(char *line, char *f[MAX_COLS]) {
     return n;
 }
 
-/* a table of language, system, os, qnn and the model ed_best gives, over
- * catalog's n models: 0, 1 having said which rows were wrong, or 2 */
+/* a table of language, system, os, qnn, cores ("-" not known), gpu ("gpu"
+ * or "-") and the model ed_best gives, over catalog's n models: 0, 1
+ * having said which rows were wrong, or 2 */
 static int best(const char *path, const ed_model *catalog, int n) {
     FILE *in = fopen(path, "r");
     char line[1024], *f[MAX_COLS];
@@ -109,7 +110,7 @@ static int best(const char *path, const ed_model *catalog, int n) {
     while (in && fgets(line, sizeof line, in)) {
         if (line[0] == '#' || line[0] == '\n')
             continue;
-        if (fields(line, f) != 5) {
+        if (fields(line, f) != 7) {
             fprintf(stderr, "editioncheck: %s: a line of the wrong width: %s\n", path, f[0]);
             return 2;
         }
@@ -123,11 +124,13 @@ static int best(const char *path, const ed_model *catalog, int n) {
             return 2;
         }
         snprintf(d.qnn, sizeof d.qnn, "%s", strcmp(f[3], "-") ? f[3] : "");
+        d.cores = strcmp(f[4], "-") ? atoi(f[4]) : 0;
+        d.gpu = !strcmp(f[5], "gpu");
         const ed_model *m = ed_best(catalog, n, f[0], &d, NULL);
         const char *got = m ? m->name : "-";
         rows++;
-        if (strcmp(got, f[4])) {
-            printf("editioncheck: FAIL - %s on %s: %s, not %s\n", f[0], f[1], got, f[4]);
+        if (strcmp(got, f[6])) {
+            printf("editioncheck: FAIL - %s on %s: %s, not %s\n", f[0], f[1], got, f[6]);
             bad++;
         }
     }

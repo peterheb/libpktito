@@ -87,12 +87,25 @@ extern const ed_model ed_catalog[];
 extern const int ed_n_models;
 
 /* a device as the rule sees it: its system (as Rust's std::env::consts::OS
- * names them), its version, and QNN's name for its NPU, "" for none */
+ * names them), its version, QNN's name for its NPU ("" for none), its
+ * logical CPUs (0 for not known), and whether a transcriber left to choose
+ * runs on its GPU (pk_gpu_info.asr) */
 typedef struct {
     char system[16];
     int os[2];
     char qnn[64];
+    int cores;
+    int gpu;
 } ed_device;
+
+/* A computer with fewer logical CPUs than this, no GPU a transcriber runs
+ * on, and only the CPU edition of its pick starts on a phone's pick: the
+ * smaller model, as a phone does. Peter, 2026-12-10: the 2B runs on a Pi 5
+ * or a four-core laptop, only slower, so it stays one choice away (and
+ * the app says so); a Mac's Neural Engine, a Snapdragon X's QNN or a GPU
+ * runs it at 230x and more (gpu/CLIMB.md: RTX 5090 236x, GB10 232x on
+ * AliceBench chapter 1), and any of them keeps the computer's pick. */
+#define ED_SMALL_CORES 8
 
 /* How well e fits d: 3 Core ML on a system at its floor or later, or QNN
  * for d's chip exactly; 2 QNN for another chip of the same Hexagon with no
@@ -123,7 +136,9 @@ const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run
  *
  * First the measured pick: where models.json's picks name a model for the
  * language and d's class (ED_COMPUTER, ED_PHONE), and that model is one
- * of the n and has an edition ed_choose gives unnamed, that model. The
+ * of the n and has an edition ed_choose gives unnamed, that model; a
+ * computer small by ED_SMALL_CORES takes the phone's pick instead, where
+ * there is one and it can run. The
  * picks are PickBench's (~/pktito-share/pickbench, REPORT-phase1.md and
  * REPORT-phase2.md; Peter, 2026-12-10): each model run on every kind of
  * recording a language has (English nine: read, second-language,
@@ -189,8 +204,10 @@ const ed_edition *ed_cpu(const ed_model *m);
 /* the model of that name, or NULL */
 const ed_model *ed_find(const char *name);
 
-/* this machine, as far as it can tell: its system and version, and QNN's
- * chip where qnn_chip is given and finds one */
+/* this machine, as far as it can tell: its system and version, its
+ * logical CPUs, and QNN's chip where qnn_chip is given and finds one. gpu
+ * is left 0: core/ does not open Vulkan, so the caller sets it from
+ * pk_gpu_describe where it matters (cores under ED_SMALL_CORES) */
 void ed_this_device(ed_device *d, int (*qnn_chip)(char *chip, unsigned cap));
 
 #endif

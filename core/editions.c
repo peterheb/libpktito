@@ -13,6 +13,11 @@
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 /* a chip's five numbers in QNN's words (soc,arch,vtcm,dlbc,signed): 1, or
  * 0 for anything else */
@@ -170,18 +175,34 @@ static const ed_model *best_of(const ed_model *catalog, int n, int pick, const c
     return best;
 }
 
-/* the model models.json's picks start d's class on in language, where it
- * is one of catalog's n and may run on d: NULL where none is */
-static const ed_model *picked(const ed_model *catalog, int n, const char *language, const ed_device *d,
-                              int (*can_run)(const ed_edition *)) {
-    const int phone = !strcmp(d->system, "android") || !strcmp(d->system, "ios");
+/* the model models.json's picks start a device of class on in language,
+ * where it is one of catalog's n and may run on d: NULL where none is */
+static const ed_model *picked_of(const ed_model *catalog, int n, int class, const char *language,
+                                 const ed_device *d, int (*can_run)(const ed_edition *)) {
     for (int i = 0; i < n; i++) {
-        const char *const *in = catalog[i].picked[phone ? ED_PHONE : ED_COMPUTER];
+        const char *const *in = catalog[i].picked[class];
         for (; in && *in; in++)
             if (!strcmp(*in, language))
                 return ed_choose(&catalog[i], d, can_run, 0) ? &catalog[i] : NULL;
     }
     return NULL;
+}
+
+/* d's pick: a phone's for a phone, a computer's for a computer, but a
+ * phone's for a computer ED_SMALL_CORES calls small where the computer's
+ * pick would run on its CPU alone */
+static const ed_model *picked(const ed_model *catalog, int n, const char *language, const ed_device *d,
+                              int (*can_run)(const ed_edition *)) {
+    if (!strcmp(d->system, "android") || !strcmp(d->system, "ios"))
+        return picked_of(catalog, n, ED_PHONE, language, d, can_run);
+    const ed_model *m = picked_of(catalog, n, ED_COMPUTER, language, d, can_run);
+    if (m && d->cores > 0 && d->cores < ED_SMALL_CORES && !d->gpu &&
+        ed_choose(m, d, can_run, 0)->kind == ED_CPU) {
+        const ed_model *small = picked_of(catalog, n, ED_PHONE, language, d, can_run);
+        if (small)
+            return small;
+    }
+    return m;
 }
 
 const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
@@ -237,6 +258,14 @@ void ed_this_device(ed_device *d, int (*qnn_chip)(char *chip, unsigned cap)) {
     char v[PROP_VALUE_MAX];
     if (__system_property_get("ro.build.version.sdk", v) > 0)
         d->os[0] = atoi(v);
+#endif
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    d->cores = (int)si.dwNumberOfProcessors;
+#elif defined(_SC_NPROCESSORS_ONLN)
+    const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    d->cores = cores > 0 ? (int)cores : 0;
 #endif
     if (qnn_chip && qnn_chip(d->qnn, sizeof d->qnn))
         d->qnn[0] = 0;

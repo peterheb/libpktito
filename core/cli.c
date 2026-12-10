@@ -482,13 +482,20 @@ static int qnn_chip(char *chip, unsigned cap) {
 }
 
 /* this machine as models.json's rule sees it, asked once: with QNN=1 QNN
- * loads its library to name the NPU's chip */
+ * loads its library to name the NPU's chip, and a computer with fewer
+ * CPUs than ED_SMALL_CORES runs the GPU probe (0.35-0.39 s on a GB10,
+ * pk_gpu_describe), which a bigger one is never asked for */
 static const ed_device *device(void) {
     static ed_device d;
     static int asked;
     if (!asked) {
         hush_begin();
         ed_this_device(&d, qnn_chip), asked = 1;
+        if (d.cores > 0 && d.cores < ED_SMALL_CORES) {
+            pk_gpu_info g;
+            pk_gpu_describe(&g);
+            d.gpu = g.asr;
+        }
         hush_end();
     }
     return &d;

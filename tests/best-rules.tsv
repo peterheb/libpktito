@@ -19,21 +19,21 @@
 # phone's, so the reverse. pl's computer pick, rules-best-too-new, needs
 # a newer pktito, so the rule's answer stands.
 # Both test suites read this file.
-language	system	os	qnn	model
-en	linux	0.0	-	rules-best-small
-de	linux	0.0	-	rules-best-fill
-fr	linux	0.0	-	rules-best-norows
-it	linux	0.0	-	rules-best-norows
-cs	linux	0.0	-	rules-best-small
-pl	linux	0.0	-	rules-best-norows-small
-sv	linux	0.0	-	-
-fi	linux	0.0	-	-
-ja	linux	0.0	-	rules-best-fill
-ko	linux	0.0	-	rules-best-fill
-ru	linux	0.0	-	rules-best-manual
-uk	linux	0.0	-	-
-da	linux	0.0	-	rules-pick-measured
-da	android	36.0	-	rules-pick-other
-hu	ios	18.0	-	rules-pick-measured
-hu	windows	0.0	-	rules-pick-other
-pl	macos	15.0	-	rules-best-norows-small
+language	system	os	qnn	cores	gpu	model
+en	linux	0.0	-	-	-	rules-best-small
+de	linux	0.0	-	-	-	rules-best-fill
+fr	linux	0.0	-	-	-	rules-best-norows
+it	linux	0.0	-	-	-	rules-best-norows
+cs	linux	0.0	-	-	-	rules-best-small
+pl	linux	0.0	-	-	-	rules-best-norows-small
+sv	linux	0.0	-	-	-	-
+fi	linux	0.0	-	-	-	-
+ja	linux	0.0	-	-	-	rules-best-fill
+ko	linux	0.0	-	-	-	rules-best-fill
+ru	linux	0.0	-	-	-	rules-best-manual
+uk	linux	0.0	-	-	-	-
+da	linux	0.0	-	-	-	rules-pick-measured
+da	android	36.0	-	-	-	rules-pick-other
+hu	ios	18.0	-	-	-	rules-pick-measured
+hu	windows	0.0	-	-	-	rules-pick-other
+pl	macos	15.0	-	-	-	rules-best-norows-small
