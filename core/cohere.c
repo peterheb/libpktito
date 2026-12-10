@@ -308,10 +308,12 @@ void pk_cohere_free(pk_cohere *c) {
 #endif
     co_free(c->y), co_free(c->feat), co_free(c->win), co_free(c->ebuf), co_free(c->aq), co_free(c->ad), co_free(c->dbuf);
     co_free(c->packed.x), co_free(c->packed.d), co_free(c->packed.st);
-    co_free(c->kc), co_free(c->vc), co_free(c->xb), co_free(c->ck), co_free(c->cv), co_free(c->logits), co_free(c->ids);
+    co_free(c->kc), co_free(c->vc), co_free(c->xb), co_free(c->logits), co_free(c->ids);
+    co_cross_kv_free(&c->cross);
     co_free(c->text);
     co_free(c->hc), co_free(c->hb), co_free(c->words), co_free(c->labels), co_free(c->ctc), co_free(c->em), co_free(c->alpha);
     co_free(c->bbuf), co_free(c->bp), co_free(c->span), co_free(c->score), co_free(c->dp), co_free(c->toks), co_free(c->wout), co_free(c->panel);
+    co_align_free(c->bh_q8);
     for (int i = 0; c->slots && i < c->n_slots; i++)
         co_slot_free(&c->slots[i]);
     free(c->slots);
@@ -525,7 +527,7 @@ long pk_cohere_align(pk_cohere *c, const pk_cohere_opts *o, const uint32_t *ids,
                      const pk_cohere_word **words) {
     const double t0 = pk_os_now();
     const int save = pk_pool_active(c->pool);
-    const int want = c->dec_wide ? c->dec_wide : (c->fast_nth ? c->fast_nth : save);
+    const int want = c->wide ? c->wide : save;
     if (want != save)
         pk_pool_set_active(c->pool, want);
     const int rc = co_align(c, o->language, ids, n, c->T)
@@ -759,6 +761,18 @@ static int co_batch_size(const pk_cohere *c, size_t n) {
     return b;
 }
 
+#if defined(PK_ANE) || defined(PK_QNN)
+static int co_next_seg(const pk_seg *segs, size_t n, const co_seg_src *src, pk_pool *vad_pool,
+                       size_t idx, pk_seg *out) {
+    if (src)
+        return src->get(src->arg, idx, vad_pool, out);
+    if (idx >= n)
+        return 0;
+    *out = segs[idx];
+    return 1;
+}
+#endif
+
 #ifdef PK_ANE
 /* One chunk's asynchronous Neural Engine encode in co_run_chunks_ane. */
 typedef struct {
@@ -841,8 +855,10 @@ static int co_ane_send(pk_cohere *c, const pk_audio *x, pk_seg seg, float *pcm, 
 /* Continuous batching over ANE: up to depth Neural Engine predictions stay in
  * flight while up to B ready chunks decode together in lockstep on the CPU
  * pool. Chunks join the active batch as soon as ANE finishes them and retire
- * (align + emit in order) as soon as they hit EOS. */
+ * (align + emit in order) as soon as they hit EOS. Supports both a fixed chunk
+ * list (segs, n) and a streaming source (src != NULL) without pipeline drains. */
 static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                             const co_seg_src *src, pk_pool *vad_pool, size_t max_pcm,
                              const pk_cohere_opts *o, int depth, int B, co_chunk_done_fn fn, void *arg) {
     uint32_t prompt[CO_PROMPT];
     if (make_prompt(c->m, o, prompt) < 0)
@@ -852,11 +868,13 @@ static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs
     if (depth > PK_ANE_SLOTS - 2)
         depth = PK_ANE_SLOTS - 2;
     const int n_ane = depth + 1;
-    size_t longest = 1;
-    for (size_t i = 0; i < n; i++) {
-        const size_t cn = (size_t)(segs[i].end - segs[i].start);
-        if (cn > longest)
-            longest = cn;
+    size_t longest = src && max_pcm ? max_pcm : 1;
+    if (!src) {
+        for (size_t i = 0; i < n; i++) {
+            const size_t cn = (size_t)(segs[i].end - segs[i].start);
+            if (cn > longest)
+                longest = cn;
+        }
     }
     float *pcm = malloc(longest * sizeof *pcm);
     if (!pcm)
@@ -876,13 +894,27 @@ static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs
 
     const pk_model *m = c->m;
     const pk_coherew *w = c->w;
+    size_t total_n = src ? SIZE_MAX : n;
+    int eof = src ? 0 : (n == 0);
+    const int min_batch = (!src && B >= 2 && n >= 4) ? 2 : 1;
     size_t ane_sent = 0, ane_taken = 0, next_emit = 0;
     int n_used = 0, rc = 0;
 
-    while (next_emit < n && !rc) {
+    while ((!eof || next_emit < total_n) && !rc) {
         /* 1. Keep ANE pipeline filled up to depth. */
-        while (ane_sent < n && (ane_sent - ane_taken) < (size_t)depth) {
-            if (co_ane_send(c, x, segs[ane_sent], pcm, longest, &ane_slots[ane_sent % (size_t)n_ane]))
+        while (!eof && (ane_sent - ane_taken) < (size_t)depth) {
+            pk_seg seg;
+            const int got = co_next_seg(segs, n, src, vad_pool, ane_sent, &seg);
+            if (got < 0) {
+                rc = got;
+                break;
+            }
+            if (got == 0) {
+                eof = 1;
+                total_n = ane_sent;
+                break;
+            }
+            if (co_ane_send(c, x, seg, pcm, longest, &ane_slots[ane_sent % (size_t)n_ane]))
                 rc = -1;
             ane_sent++;
             if (rc)
@@ -895,13 +927,12 @@ static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs
          *    nothing is decoding, or on multi-chunk runs until at least 2
          *    chunks are ready so the decoder batches instead of chasing ANE
          *    at T=1). */
-        const int min_batch = (B >= 2 && n >= 4) ? 2 : 1;
         while (ane_taken < ane_sent && n_used < B) {
             int nact = 0;
             for (int k = 0; k < B; k++)
                 nact += dec_slots[k].state == 1;
             co_ane_slot *as = &ane_slots[ane_taken % (size_t)n_ane];
-            if (nact == 0 || (nact < min_batch && ane_taken < n)) {
+            if (nact == 0 || (nact < min_batch && (!eof || ane_taken < total_n))) {
                 const double t0 = pk_os_now();
                 dispatch_semaphore_wait(as->done, DISPATCH_TIME_FOREVER);
                 c->times.encoder += pk_os_now() - t0;
@@ -916,12 +947,23 @@ static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs
             }
             /* Immediately fire the next ANE prediction into the spare slot so
              * the Neural Engine never waits on CPU cross-projection/prefill. */
-            if (ane_sent < n && (ane_sent - ane_taken) < (size_t)depth) {
-                if (co_ane_send(c, x, segs[ane_sent], pcm, longest, &ane_slots[ane_sent % (size_t)n_ane]))
-                    rc = -1;
-                ane_sent++;
-                if (rc)
+            if (!eof && (ane_sent - ane_taken) < (size_t)depth) {
+                pk_seg seg;
+                const int got = co_next_seg(segs, n, src, vad_pool, ane_sent, &seg);
+                if (got < 0) {
+                    rc = got;
                     break;
+                }
+                if (got == 0) {
+                    eof = 1;
+                    total_n = ane_sent;
+                } else {
+                    if (co_ane_send(c, x, seg, pcm, longest, &ane_slots[ane_sent % (size_t)n_ane]))
+                        rc = -1;
+                    ane_sent++;
+                    if (rc)
+                        break;
+                }
             }
             int di = -1;
             for (int k = 0; k < B; k++)
@@ -1005,7 +1047,7 @@ static int co_run_chunks_ane(pk_cohere *c, const pk_audio *x, const pk_seg *segs
         }
 
         /* 4. Align and deliver consecutive completed chunks in order. */
-        while (next_emit < n && !rc) {
+        while ((!eof || next_emit < total_n) && !rc) {
             int found = -1;
             for (int k = 0; k < B; k++)
                 if (dec_slots[k].state == 2 && dec_slots[k].chunk_idx == next_emit) {
@@ -1650,7 +1692,7 @@ static int co_run_chunks_batch(pk_cohere *c, const pk_audio *x, const pk_seg *se
             if (!io_lock) {
                 L = 1;
             } else {
-                const int save_wide = c->wide, save_dec = c->dec_wide, save_tune = c->tune_hybrid;
+                const int save_wide = c->wide, save_dec = c->dec_wide;
                 const double pre0 = c->times.prefill;
                 c->tune_hybrid = 0;
                 for (int j = 0; j < L; j++) {
@@ -1673,7 +1715,7 @@ static int co_run_chunks_batch(pk_cohere *c, const pk_audio *x, const pk_seg *se
                 const double wall = pk_os_now() - wt0;
                 c->wide = save_wide;
                 c->dec_wide = save_dec;
-                c->tune_hybrid = save_tune;
+                c->tune_hybrid = 0; /* multi-lane CPU encoder uses all c->nth cores */
                 pk_pool_set_active(c->pool, save_wide);
                 pk_lock_free(io_lock);
                 if (atomic_load(&ej.failed)) {
@@ -1841,6 +1883,7 @@ static int co_qnn_launch(pk_cohere *c, const pk_audio *x, pk_seg seg, size_t chu
 }
 
 static int co_run_chunks_qnn(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
+                             const co_seg_src *src, pk_pool *vad_pool, size_t max_pcm,
                              const pk_cohere_opts *o, int B, co_chunk_done_fn fn, void *arg) {
     uint32_t prompt[CO_PROMPT];
     if (make_prompt(c->m, o, prompt) < 0)
@@ -1851,12 +1894,14 @@ static int co_run_chunks_qnn(pk_cohere *c, const pk_audio *x, const pk_seg *segs
         return -1;
     co_qnn_slot *qs = c->qnn_slots;
     const int has_bg = pk_pool_threads(c->gpu_pool) >= 2;
-    const int min_batch = (B >= 2 && n >= 4) ? 2 : 1;
-    size_t longest = 1;
-    for (size_t i = 0; i < n; i++) {
-        const size_t cn = (size_t)(segs[i].end - segs[i].start);
-        if (cn > longest)
-            longest = cn;
+    const int min_batch = (!src && B >= 2 && n >= 4) ? 2 : 1;
+    size_t longest = src && max_pcm ? max_pcm : 1;
+    if (!src) {
+        for (size_t i = 0; i < n; i++) {
+            const size_t cn = (size_t)(segs[i].end - segs[i].start);
+            if (cn > longest)
+                longest = cn;
+        }
     }
     float *pcm = malloc(longest * sizeof *pcm);
     if (!pcm)
@@ -1868,17 +1913,30 @@ static int co_run_chunks_qnn(pk_cohere *c, const pk_audio *x, const pk_seg *segs
     }
     const pk_model *m = c->m;
     const pk_coherew *w = c->w;
+    size_t total_n = src ? SIZE_MAX : n;
+    int eof = src ? 0 : (n == 0);
     size_t sent = 0, next_emit = 0;
     int in_slot = 0, inflight = 0, n_used = 0, rc = 0;
 
-    while (next_emit < n && !rc) {
-        if (!inflight && sent < n) {
-            if (co_qnn_launch(c, x, segs[sent], sent, pcm, longest, &qs[in_slot])) {
-                rc = -1;
+    while ((!eof || next_emit < total_n) && !rc) {
+        if (!inflight && !eof) {
+            pk_seg seg;
+            const int got = co_next_seg(segs, n, src, vad_pool, sent, &seg);
+            if (got < 0) {
+                rc = got;
                 break;
             }
-            sent++;
-            inflight = 1;
+            if (got == 0) {
+                eof = 1;
+                total_n = sent;
+            } else {
+                if (co_qnn_launch(c, x, seg, sent, pcm, longest, &qs[in_slot])) {
+                    rc = -1;
+                    break;
+                }
+                sent++;
+                inflight = 1;
+            }
         }
         while (inflight && !rc) {
             int nact = 0;
@@ -1900,13 +1958,24 @@ static int co_run_chunks_qnn(pk_cohere *c, const pk_audio *x, const pk_seg *segs
                 rc = -1;
                 break;
             }
-            if (sent < n) {
-                if (co_qnn_launch(c, x, segs[sent], sent, pcm, longest, &qs[in_slot])) {
-                    rc = -1;
+            if (!eof) {
+                pk_seg seg;
+                const int got = co_next_seg(segs, n, src, vad_pool, sent, &seg);
+                if (got < 0) {
+                    rc = got;
                     break;
                 }
-                sent++;
-                inflight = 1;
+                if (got == 0) {
+                    eof = 1;
+                    total_n = sent;
+                } else {
+                    if (co_qnn_launch(c, x, seg, sent, pcm, longest, &qs[in_slot])) {
+                        rc = -1;
+                        break;
+                    }
+                    sent++;
+                    inflight = 1;
+                }
             }
             int di = -1;
             for (int k = 0; k < B; k++)
@@ -1997,7 +2066,7 @@ static int co_run_chunks_qnn(pk_cohere *c, const pk_audio *x, const pk_seg *segs
                 if (!act[k]->active)
                     act[k]->state = 2;
         }
-        while (next_emit < n && !rc) {
+        while ((!eof || next_emit < total_n) && !rc) {
             int found = -1;
             for (int k = 0; k < B; k++)
                 if (dec_slots[k].state == 2 && dec_slots[k].chunk_idx == next_emit) {
@@ -2035,11 +2104,11 @@ int co_run_chunks(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
 #ifdef PK_ANE
     const int depth = pk_env_int("PKTITO_ANE_INFLIGHT", pk_os_cores() >= 20 ? 2 : 1);
     if (c->ane && n > 1 && depth >= 1)
-        return co_run_chunks_ane(c, x, segs, n, o, depth, B, fn, arg);
+        return co_run_chunks_ane(c, x, segs, n, NULL, NULL, 0, o, depth, B, fn, arg);
 #endif
 #ifdef PK_QNN
     if (c->qnn && n > 1 && !pk_env_on("PKTITO_QNN_CHECK"))
-        return co_run_chunks_qnn(c, x, segs, n, o, B, fn, arg);
+        return co_run_chunks_qnn(c, x, segs, n, NULL, NULL, 0, o, B, fn, arg);
 #endif
     if (n > 1 && pk_cohere_ensure_gpu(c) && !pk_env_on("PKTITO_GPU_CHECK"))
         return co_run_chunks_gpu(c, x, segs, n, o, B, fn, arg);
@@ -2078,6 +2147,55 @@ int co_run_chunks(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
     }
     free(cx);
     return rc;
+}
+
+typedef struct {
+    co_chunk_done_fn fn;
+    void *arg;
+    size_t base;
+} co_src_cb_ctx;
+
+static int co_src_cb(void *arg, size_t i, pk_seg seg, const uint32_t *ids, long n_ids,
+                     const pk_ftok *toks, const pk_cohere_word *words, long n_words) {
+    co_src_cb_ctx *ctx = arg;
+    return ctx->fn(ctx->arg, ctx->base + i, seg, ids, n_ids, toks, words, n_words);
+}
+
+int co_run_source(pk_cohere *c, const pk_audio *x, const co_seg_src *src, pk_pool *vad_pool,
+                  size_t longest, const pk_cohere_opts *o, co_chunk_done_fn fn, void *arg) {
+    (void)longest;
+    const int B = co_batch_size(c, CO_BATCH_MAX);
+#ifdef PK_ANE
+    const int depth = pk_env_int("PKTITO_ANE_INFLIGHT", pk_os_cores() >= 20 ? 2 : 1);
+    if (c->ane && depth >= 1)
+        return co_run_chunks_ane(c, x, NULL, 0, src, vad_pool, longest, o, depth, B, fn, arg);
+#endif
+#ifdef PK_QNN
+    if (c->qnn && !pk_env_on("PKTITO_QNN_CHECK"))
+        return co_run_chunks_qnn(c, x, NULL, 0, src, vad_pool, longest, o, B, fn, arg);
+#endif
+    /* CPU / GPU fallback: growing groups of 1, 2, 4, 8, ..., B chunks so the
+     * first chunk is emitted immediately while later chunks decode in batches. */
+    pk_seg group[CO_BATCH_MAX];
+    co_src_cb_ctx ctx = { fn, arg, 0 };
+    for (size_t want = 1;; want = want < (size_t)B ? 2 * want : (size_t)B) {
+        if (want > (size_t)B)
+            want = (size_t)B;
+        size_t k = 0;
+        int got = 1;
+        while (k < want && (got = src->get(src->arg, ctx.base + k, vad_pool, &group[k])) > 0)
+            k++;
+        if (got < 0)
+            return got;
+        if (k) {
+            const int rc = co_run_chunks(c, x, group, k, o, co_src_cb, &ctx);
+            if (rc)
+                return rc;
+            ctx.base += k;
+        }
+        if (got == 0)
+            return 0;
+    }
 }
 
 typedef struct {

@@ -39,6 +39,7 @@
 #include "cohere.h"
 #include "kernels.h"
 #include "os.h"
+#include "pkf.h"
 #include "vmath.h"
 
 #include <math.h>
@@ -64,23 +65,71 @@ static void to_panels(float *kp, float *vp, size_t cap, const float *k, const fl
 
 /* ------------------------------------------------------ cross-attention --- */
 
-typedef struct { pk_cohere *c; const pk_co_att *L; float *ck, *cv; size_t cap; uint32_t l, A; int direct_v; } cross_job;
+#define CO_CROSS_Q8_MAX_HD 256u
+#define CO_CROSS_PV_THRESH 1e-5f
+
+void co_cross_kv_free(co_cross_kv *kv) {
+    if (!kv)
+        return;
+    co_free(kv->ck), co_free(kv->cv);
+    co_free(kv->ck_q), co_free(kv->cv_q);
+    co_free(kv->ck_s), co_free(kv->cv_s);
+    memset(kv, 0, sizeof *kv);
+}
+
+typedef struct { pk_cohere *c; const pk_co_att *L; co_cross_kv *kv; uint32_t l, A; int direct_v, use_q8; } cross_job;
 
 /* 16 frames per item (one key panel's column group) so threads never write the
  * same 64-byte cache line in ck, zeroing any padding lanes in the last panel
- * instead of zeroing the entire cross-key buffer up front. */
+ * instead of zeroing the entire cross-key buffer up front.
+ * When use_q8 is set (HD % 32 == 0 && HD <= 256), quantize normed K into PK_Q8
+ * panels [rows/16][HD/4][16][4] + per-frame scales and V into row-major int8
+ * [cap][HD] + per-frame scales via pk_k_quantize (3.88x smaller memory & DRAM
+ * traffic, bit-exact across all backends). */
 static void cross_item(void *arg, int it, int th) {
     (void)th;
     cross_job *j = arg;
     pk_cohere *c = j->c;
     const pk_coherew *w = c->w;
     const uint32_t HD = w->HD, QH = w->QH, Q = QH * HD;
-    const size_t t0 = (size_t)it * 16, t1 = t0 + 16 < j->A ? t0 + 16 : j->A, cap = j->cap;
+    const size_t t0 = (size_t)it * 16, t1 = t0 + 16 < j->A ? t0 + 16 : j->A, cap = j->kv->cap;
+    const size_t nt = t1 - t0, pad = 16 - nt;
+    if (j->use_q8) {
+        const size_t ng = HD / PK_QG, pstride = ng * (PK_QR * PK_QG);
+        int8_t ktmp[16 * CO_CROSS_Q8_MAX_HD];
+        for (uint32_t h = 0; h < QH; h++) {
+            const size_t hidx = (size_t)j->l * QH + h;
+            int8_t *kp = j->kv->ck_q + hidx * cap * HD + (size_t)it * pstride;
+            float *ks = j->kv->ck_s + hidx * cap + t0;
+            int8_t *vp = j->kv->cv_q + hidx * cap * HD + t0 * HD;
+            float *vs = j->kv->cv_s + hidx * cap + t0;
+            for (size_t t = t0; t < t1; t++) {
+                float *k = c->xk + t * Q + h * HD;
+                co_rms(k, k, HD, j->L->kn, w->dec_rms_eps);
+            }
+            pk_act ka = { ktmp, ks, HD, HD, (uint32_t)nt };
+            pk_k_quantize(&ka, c->xk + t0 * Q + h * HD, Q);
+            for (size_t lane = 0; lane < nt; lane++) {
+                const int8_t *kr = ktmp + lane * HD;
+                for (size_t g = 0; g < ng; g++)
+                    memcpy(kp + g * (PK_QR * PK_QG) + lane * PK_QG, kr + g * PK_QG, PK_QG);
+            }
+            if (pad) {
+                for (size_t lane = nt; lane < 16; lane++) {
+                    ks[lane] = 0.0f;
+                    for (size_t g = 0; g < ng; g++)
+                        memset(kp + g * (PK_QR * PK_QG) + lane * PK_QG, 0, PK_QG);
+                }
+            }
+            pk_act va = { vp, vs, HD, HD, (uint32_t)nt };
+            pk_k_quantize(&va, c->xv + t0 * Q + h * HD, Q);
+        }
+        return;
+    }
     const size_t cap16 = up16z(cap), pbase = (size_t)it * HD * 16;
-    const size_t pad = t0 + 16 > j->A ? t0 + 16 - j->A : 0;
     for (uint32_t h = 0; h < QH; h++) {
-        float *kp = j->ck + ((size_t)j->l * QH + h) * cap16 * HD + pbase;
-        float *vp = j->direct_v ? NULL : j->cv + ((size_t)j->l * QH + h) * cap * HD;
+        float *kp = j->kv->ck + ((size_t)j->l * QH + h) * cap16 * HD + pbase;
+        float *vp = j->direct_v ? NULL : j->kv->cv + ((size_t)j->l * QH + h) * cap * HD;
         for (size_t t = t0; t < t1; t++) {
             float *k = c->xk + t * Q + h * HD;
             co_rms(k, k, HD, j->L->kn, w->dec_rms_eps);
@@ -104,19 +153,44 @@ static void cross_item(void *arg, int it, int th) {
     }
 }
 
-static int co_cross_into(pk_cohere *c, float **ck_p, float **cv_p, size_t *cap_p, const float *x, uint32_t A) {
+static void cross_pv_q8(float *out, const int8_t *vq, const float *vs, const float *sc, uint32_t A, uint32_t HD) {
+    memset(out, 0, (size_t)HD * sizeof(float));
+    for (uint32_t k = 0; k < A; k++) {
+        const float p = sc[k];
+        if (p < CO_CROSS_PV_THRESH)
+            continue;
+        const float wt = p * vs[k];
+        const int8_t *vk = vq + (size_t)k * HD;
+        for (uint32_t d = 0; d < HD; d++)
+            out[d] = out[d] + wt * (float)vk[d];
+    }
+}
+
+static int co_cross_into(pk_cohere *c, co_cross_kv *kv, const float *x, uint32_t A) {
     const pk_coherew *w = c->w;
     const uint32_t H = w->H, HD = w->HD, QH = w->QH, Q = QH * HD, D = c->m->d_model;
-    const size_t per = (size_t)w->dec_layers * QH * HD;
+    const size_t per_heads = (size_t)w->dec_layers * QH;
+    const size_t per = per_heads * HD;
     const size_t cap = up16z(A);
+    const int use_q8 = (HD > 0 && HD % CO_QB == 0 && HD <= CO_CROSS_Q8_MAX_HD);
     pk_act a;
-    if (A > *cap_p || !*ck_p) {
-        co_free(*ck_p), co_free(*cv_p);
-        *ck_p = co_alloc(per * cap * sizeof(float));
-        *cv_p = co_alloc(per * cap * sizeof(float));
-        *cap_p = *ck_p && *cv_p ? cap : 0;
-        if (!*cap_p)
+    if (A > kv->cap || (use_q8 ? !kv->ck_q : !kv->ck)) {
+        co_cross_kv_free(kv);
+        if (use_q8) {
+            kv->ck_q = co_alloc(per * cap);
+            kv->cv_q = co_alloc(per * cap);
+            kv->ck_s = co_alloc(per_heads * cap * sizeof(float));
+            kv->cv_s = co_alloc(per_heads * cap * sizeof(float));
+            kv->cap = kv->ck_q && kv->cv_q && kv->ck_s && kv->cv_s ? cap : 0;
+        } else {
+            kv->ck = co_alloc(per * cap * sizeof(float));
+            kv->cv = co_alloc(per * cap * sizeof(float));
+            kv->cap = kv->ck && kv->cv ? cap : 0;
+        }
+        if (!kv->cap) {
+            co_cross_kv_free(kv);
             return -1;
+        }
     }
     if (cap > c->xb_cap || !c->xb) {
         co_free(c->xb);
@@ -132,37 +206,70 @@ static int co_cross_into(pk_cohere *c, float **ck_p, float **cv_p, size_t *cap_p
     co_product(c, c->xb, H, &w->bridge, NULL, &a, x, D, A);
     if (co_quantize(c, &a, c->xb, H, A, H))
         return -1;
+    /* When the encoder runs off-CPU (ANE/QNN/GPU), co_encode never runs its
+     * hybrid race for c->wide. Race fast_nth vs nth in BAAB order across the
+     * first 4 identical cross-projection layers so large-T work-stealing passes
+     * (cross keys, boundary_head, mel) pick the faster core set independently
+     * of small-B decoder steps (e.g. 6 of 6 on A18 2P+4E, 6 of 8 on S24). */
+    const int race_wide = c->tune_hybrid && c->fast_nth < c->nth && w->dec_layers >= 4 && A >= 64;
+    double rw_fast = 0.0, rw_all = 0.0;
     for (uint32_t l = 0; l < w->dec_layers; l++) {
+        int rw_side = -1;
+        if (race_wide && l < 4) {
+            rw_side = (l == 1 || l == 2) ? 1 : 0; /* BAAB: all takes cold l=0 */
+            pk_pool_set_active(c->pool, rw_side ? c->fast_nth : c->nth);
+        }
+        const double lt0 = rw_side >= 0 ? pk_os_now() : 0.0;
         const pk_co_att *L = &w->dl[l].cross;
-        const int direct_v = (HD % 16 == 0) && !L->k.f && !L->k.lo.q && !L->v.f && !L->v.lo.q;
-        if (direct_v) {
-            pk_gemm_job jk;
-            pk_panel_job jv;
-            float *cv = *cv_p + (size_t)l * QH * (*cap_p) * HD;
+        const int both_q8 = !L->k.f && !L->k.lo.q && !L->v.f && !L->v.lo.q;
+        const int direct_v = !use_q8 && (HD % 16 == 0) && both_q8;
+        if (use_q8 && both_q8) {
+            pk_gemm_job jk, jv;
             const pk_part p[2] = {
                 pk_gemm_part(&jk, c->pool, &c->packed, c->xk, Q, &L->k.q, NULL, &a, 0, 0, 0, NULL, NULL),
-                pk_panels_part(&jv, c->pool, &c->packed, cv, (*cap_p) * 16, &L->v.q, &a),
+                pk_gemm_part(&jv, c->pool, &c->packed, c->xv, Q, &L->v.q, NULL, &a, 0, 0, 0, NULL, NULL),
+            };
+            pk_parts_on(c->pool, p, 2);
+        } else if (direct_v) {
+            pk_gemm_job jk;
+            pk_panel_job jv;
+            float *cv = kv->cv + (size_t)l * QH * kv->cap * HD;
+            const pk_part p[2] = {
+                pk_gemm_part(&jk, c->pool, &c->packed, c->xk, Q, &L->k.q, NULL, &a, 0, 0, 0, NULL, NULL),
+                pk_panels_part(&jv, c->pool, &c->packed, cv, kv->cap * 16, &L->v.q, &a),
             };
             pk_parts_on(c->pool, p, 2);
         } else {
             co_product(c, c->xk, Q, &L->k, NULL, &a, c->xb, H, A);
             co_product(c, c->xv, Q, &L->v, NULL, &a, c->xb, H, A);
         }
-        cross_job j = { c, L, *ck_p, *cv_p, *cap_p, l, A, direct_v };
+        cross_job j = { c, L, kv, l, A, direct_v, use_q8 };
         pk_pool_run(c->pool, cross_item, &j, (int)((A + 15) / 16));
+        if (rw_side >= 0) {
+            const double dt = pk_os_now() - lt0;
+            if (rw_side)
+                rw_fast += dt;
+            else
+                rw_all += dt;
+            if (l == 3) {
+                c->wide = rw_all < rw_fast * 0.90 ? c->nth : c->fast_nth;
+                c->tune_hybrid = 0;
+                pk_pool_set_active(c->pool, c->wide);
+            }
+        }
     }
     return 0;
 }
 
 int co_cross(pk_cohere *c) {
-    return co_cross_into(c, &c->ck, &c->cv, &c->cross_cap, c->x, c->A);
+    return co_cross_into(c, &c->cross, c->x, c->A);
 }
 
 int co_slot_cross(pk_cohere *c, co_slot *s, const float *x, uint32_t A) {
     s->A = A;
     if (!A)
         return 0;
-    return co_cross_into(c, &s->ck, &s->cv, &s->cross_cap, x, A);
+    return co_cross_into(c, &s->cross, x, A);
 }
 
 /* --------------------------------------------------------------- a layer --- */
@@ -207,13 +314,31 @@ static void att_item(void *arg, int it, int th) {
     const float *q = c->dq + (size_t)i0 * Q + h * HD;
     float *out = c->da + (size_t)i0 * Q + h * HD, *sc = c->tws[th].sc;
     if (j->cross) {
-        const size_t cap = c->cross_cap, A = c->A, rows = up16z(A);
-        const float *kp = c->ck + ((size_t)j->l * QH + h) * up16z(cap) * HD;
-        const float *vp = c->cv + ((size_t)j->l * QH + h) * cap * HD;
-        pk_k_gemm_f32(sc, rows, kp, HD, (uint32_t)rows, HD, q, Q, nq, NULL, 0, 0);
-        for (uint32_t i = 0; i < nq; i++)
-            pk_k_softmax(sc + (size_t)i * rows, (uint32_t)A, scale);
-        pk_k_gemm_f32(out, Q, vp, (uint32_t)cap, HD, (uint32_t)A, sc, rows, nq, NULL, 0, 0);
+        const size_t cap = c->cross.cap, A = c->A, rows = up16z(A);
+        const size_t hidx = (size_t)j->l * QH + h;
+        if (c->cross.ck_q) {
+            int8_t qq[CO_ATT_BLOCK * CO_CROSS_Q8_MAX_HD];
+            float qd[CO_ATT_BLOCK];
+            pk_act qa = { qq, qd, HD, HD, nq };
+            pk_k_quantize(&qa, q, Q);
+            const int8_t *kp = c->cross.ck_q + hidx * cap * HD;
+            const float *ks = c->cross.ck_s + hidx * cap;
+            const int8_t *vp = c->cross.cv_q + hidx * cap * HD;
+            const float *vs = c->cross.cv_s + hidx * cap;
+            pk_k_gemm_q8(sc, rows, kp, ks, NULL, (uint32_t)rows, &qa, 0);
+            for (uint32_t i = 0; i < nq; i++) {
+                float *si = sc + (size_t)i * rows;
+                pk_k_softmax(si, (uint32_t)A, scale);
+                cross_pv_q8(out + (size_t)i * Q, vp, vs, si, (uint32_t)A, HD);
+            }
+        } else {
+            const float *kp = c->cross.ck + hidx * up16z(cap) * HD;
+            const float *vp = c->cross.cv + hidx * cap * HD;
+            pk_k_gemm_f32(sc, rows, kp, HD, (uint32_t)rows, HD, q, Q, nq, NULL, 0, 0);
+            for (uint32_t i = 0; i < nq; i++)
+                pk_k_softmax(sc + (size_t)i * rows, (uint32_t)A, scale);
+            pk_k_gemm_f32(out, Q, vp, (uint32_t)cap, HD, (uint32_t)A, sc, rows, nq, NULL, 0, 0);
+        }
     } else {
         const uint32_t KH = w->KH, kh = h / (QH / KH);
         const size_t cap = c->cache_cap, n1 = j->pos + i0 + nq, rows = up16z(n1);
@@ -537,7 +662,7 @@ void co_slot_free(co_slot *s) {
     if (!s)
         return;
     co_free(s->feat), co_free(s->hc), co_free(s->hb);
-    co_free(s->ck), co_free(s->cv);
+    co_cross_kv_free(&s->cross);
     co_free(s->kc), co_free(s->vc);
     co_free(s->ids);
     memset(s, 0, sizeof *s);
@@ -584,19 +709,18 @@ int co_slot_prefill(pk_cohere *c, co_slot *s, const uint32_t *prompt, size_t P) 
         return -1;
     /* Temporarily point c's single-chunk caches at s so pass() and head() run
      * unchanged on the P prompt tokens. */
-    float *save_kc = c->kc, *save_vc = c->vc, *save_ck = c->ck, *save_cv = c->cv;
-    const size_t save_cc = c->cache_cap, save_xc = c->cross_cap;
+    float *save_kc = c->kc, *save_vc = c->vc;
+    const size_t save_cc = c->cache_cap;
+    const co_cross_kv save_cross = c->cross;
     const uint32_t save_A = c->A;
     c->kc = s->kc;
     c->vc = s->vc;
     c->cache_cap = s->cache_cap;
-    c->ck = s->ck;
-    c->cv = s->cv;
-    c->cross_cap = s->cross_cap;
+    c->cross = s->cross;
     c->A = s->A;
     const double t0 = pk_os_now();
     const int save_w = pk_pool_active(c->pool);
-    const int pre_w = c->dec_wide ? c->dec_wide : (c->fast_nth ? c->fast_nth : save_w);
+    const int pre_w = c->fast_nth ? c->fast_nth : (c->dec_wide ? c->dec_wide : save_w);
     if (pre_w != save_w)
         pk_pool_set_active(c->pool, pre_w);
     int rc = room(c, (uint32_t)P);
@@ -611,9 +735,7 @@ int co_slot_prefill(pk_cohere *c, co_slot *s, const uint32_t *prompt, size_t P) 
     c->kc = save_kc;
     c->vc = save_vc;
     c->cache_cap = save_cc;
-    c->ck = save_ck;
-    c->cv = save_cv;
-    c->cross_cap = save_xc;
+    c->cross = save_cross;
     c->A = save_A;
     if (rc)
         return -1;
@@ -650,6 +772,28 @@ static void batch_kv_item(void *arg, int it, int th) {
     }
 }
 
+/* Grouped-query self-attention: compute all G = QH / KH query heads sharing
+ * one KV head in a single nq = G GEMM so K and V are read once instead of G
+ * times. Bit-exact to calling batch_att_item per query head. */
+static void batch_self_att_item(void *arg, int it, int th) {
+    batch_att_job *j = arg;
+    pk_cohere *c = j->c;
+    const pk_coherew *w = c->w;
+    const uint32_t HD = w->HD, QH = w->QH, KH = w->KH, G = QH / KH, Q = QH * HD;
+    const uint32_t t = (uint32_t)it / KH, kh = (uint32_t)it % KH;
+    const co_slot *s = j->slots[t];
+    const float scale = 1.0f / sqrtf((float)HD);
+    const size_t cap = s->cache_cap, n1 = s->pos + 1, rows = up16z(n1);
+    const float *kp = s->kc + ((size_t)j->l * KH + kh) * up16z(cap) * HD;
+    const float *vp = s->vc + ((size_t)j->l * KH + kh) * cap * HD;
+    const float *q = c->dq + (size_t)t * Q + (size_t)(kh * G) * HD;
+    float *out = c->da + (size_t)t * Q + (size_t)(kh * G) * HD, *sc = c->tws[th].sc;
+    pk_k_gemm_f32(sc, rows, kp, HD, (uint32_t)rows, HD, q, HD, G, NULL, 0, 0);
+    for (uint32_t g = 0; g < G; g++)
+        pk_k_softmax(sc + (size_t)g * rows, (uint32_t)n1, scale);
+    pk_k_gemm_f32(out, HD, vp, (uint32_t)cap, HD, (uint32_t)n1, sc, rows, G, NULL, 0, 0);
+}
+
 static void batch_att_item(void *arg, int it, int th) {
     batch_att_job *j = arg;
     pk_cohere *c = j->c;
@@ -661,12 +805,27 @@ static void batch_att_item(void *arg, int it, int th) {
     const float *q = c->dq + (size_t)t * Q + h * HD;
     float *out = c->da + (size_t)t * Q + h * HD, *sc = c->tws[th].sc;
     if (j->cross) {
-        const size_t cap = s->cross_cap, A = s->A, rows = up16z(A);
-        const float *kp = s->ck + ((size_t)j->l * QH + h) * up16z(cap) * HD;
-        const float *vp = s->cv + ((size_t)j->l * QH + h) * cap * HD;
-        pk_k_gemm_f32(sc, rows, kp, HD, (uint32_t)rows, HD, q, Q, 1, NULL, 0, 0);
-        pk_k_softmax(sc, (uint32_t)A, scale);
-        pk_k_gemm_f32(out, Q, vp, (uint32_t)cap, HD, (uint32_t)A, sc, rows, 1, NULL, 0, 0);
+        const size_t cap = s->cross.cap, A = s->A, rows = up16z(A);
+        const size_t hidx = (size_t)j->l * QH + h;
+        if (s->cross.ck_q) {
+            int8_t qq[CO_CROSS_Q8_MAX_HD];
+            float qd[1];
+            pk_act qa = { qq, qd, HD, HD, 1 };
+            pk_k_quantize(&qa, q, Q);
+            const int8_t *kp = s->cross.ck_q + hidx * cap * HD;
+            const float *ks = s->cross.ck_s + hidx * cap;
+            const int8_t *vp = s->cross.cv_q + hidx * cap * HD;
+            const float *vs = s->cross.cv_s + hidx * cap;
+            pk_k_gemm_q8(sc, rows, kp, ks, NULL, (uint32_t)rows, &qa, 0);
+            pk_k_softmax(sc, (uint32_t)A, scale);
+            cross_pv_q8(out, vp, vs, sc, (uint32_t)A, HD);
+        } else {
+            const float *kp = s->cross.ck + hidx * up16z(cap) * HD;
+            const float *vp = s->cross.cv + hidx * cap * HD;
+            pk_k_gemm_f32(sc, rows, kp, HD, (uint32_t)rows, HD, q, Q, 1, NULL, 0, 0);
+            pk_k_softmax(sc, (uint32_t)A, scale);
+            pk_k_gemm_f32(out, Q, vp, (uint32_t)cap, HD, (uint32_t)A, sc, rows, 1, NULL, 0, 0);
+        }
     } else {
         const uint32_t KH = w->KH, kh = h / (QH / KH);
         const size_t cap = s->cache_cap, n1 = s->pos + 1, rows = up16z(n1);
@@ -715,7 +874,10 @@ static int layer_batch(pk_cohere *c, uint32_t l, co_slot **slots, uint32_t T) {
     }
     batch_att_job aj = { c, L, slots, l, T, 0 };
     run(c, batch_kv_item, &aj, T);
-    pk_pool_run(c->pool, batch_att_item, &aj, (int)(T * w->QH));
+    if (w->KH < w->QH && w->QH % w->KH == 0 && w->QH / w->KH <= CO_ATT_BLOCK)
+        pk_pool_run(c->pool, batch_self_att_item, &aj, (int)(T * w->KH));
+    else
+        pk_pool_run(c->pool, batch_att_item, &aj, (int)(T * w->QH));
     if (co_quantize(c, &a, c->da, Q, T, Q))
         return -1;
     co_product_add(c, c->h, c->dr, H, &L->self.o, NULL, &a, c->da, Q, T);
@@ -778,7 +940,7 @@ int co_slots_step(pk_cohere *c, co_slot **slots, uint32_t nb, size_t max_new) {
     if (room_batch(c, nrun, max_sc))
         return -1;
     const double t0 = pk_os_now();
-    const int wide = c->wide ? c->wide : c->nth;
+    int wide = c->wide ? c->wide : c->nth;
     const int fast = c->fast_nth ? c->fast_nth : wide;
     int want = wide, race_side = -1;
     if (nrun == 1) {
@@ -787,21 +949,24 @@ int co_slots_step(pk_cohere *c, co_slot **slots, uint32_t nb, size_t max_new) {
         want = c->tok_wide ? c->tok_wide : fast;
     } else if (c->dec_wide) {
         want = c->dec_wide;
-    } else if (fast < c->nth && nrun < 4) {
-        want = fast;
     } else if (fast < c->nth) {
-        /* Race batched decode on hybrid chips: 2 warmup steps, then alternating
-         * pairs of all cores (side 0) vs fast cores (side 1) at constant nrun. */
-        if (c->dec_race_nrun != nrun) {
-            c->dec_race_nrun = nrun;
-            c->dec_warm = 0;
-            c->dec_n[0] = c->dec_n[1] = 0;
-        }
-        if (c->dec_warm < 2) {
+        /* Race batched decode on hybrid chips once nrun >= 6 in ABBA
+         * matched-nrun pairs so continuous batching does not lock dec_wide on
+         * small-B steps where barrier overhead hides strong E/Perf cores
+         * (e.g. A18 2P+4E with neon-sme). Until nrun reaches 6, run at c->wide
+         * (already tuned on chunk 0 by co_encode or co_cross_into). */
+        if (nrun < 6 && !c->dec_pairs && !c->dec_race_nrun) {
+            want = wide;
+        } else if (c->dec_warm < 2) {
             want = c->dec_warm == 0 ? fast : c->nth;
             c->dec_warm++;
+        } else if (c->dec_race_nrun == nrun) {
+            race_side = c->dec_pair_side ^ 1;
+            want = race_side ? fast : c->nth;
         } else {
-            race_side = (int)((c->dec_n[0] + c->dec_n[1]) / 2) % 2;
+            c->dec_race_nrun = nrun;
+            c->dec_pair_side = (int)(c->dec_pairs & 1u);
+            race_side = c->dec_pair_side;
             want = race_side ? fast : c->nth;
         }
     } else {
@@ -829,11 +994,25 @@ int co_slots_step(pk_cohere *c, co_slot **slots, uint32_t nb, size_t max_new) {
         run(c, argmax_item, &amj, nrun);
     }
     if (!rc && race_side >= 0) {
-        c->dec_took[race_side][c->dec_n[race_side]++] = pk_os_now() - s0;
-        if (c->dec_n[0] == CO_TOK_RACE && c->dec_n[1] == CO_TOK_RACE) {
-            const double med_all = median(c->dec_took[0], CO_TOK_RACE);
-            const double med_fast = median(c->dec_took[1], CO_TOK_RACE);
-            c->dec_wide = med_all * 1.02 < med_fast ? c->nth : fast;
+        const double dt = pk_os_now() - s0;
+        if (race_side == c->dec_pair_side) {
+            c->dec_pair_dt = dt;
+        } else {
+            const double dt_all = race_side == 0 ? dt : c->dec_pair_dt;
+            const double dt_fast = race_side == 1 ? dt : c->dec_pair_dt;
+            c->dec_race_nrun = 0;
+            if (dt_fast > 0.0)
+                c->dec_ratio[c->dec_pairs++] = dt_all / dt_fast;
+            if (c->dec_pairs >= 4) {
+                c->dec_wide = median(c->dec_ratio, c->dec_pairs) < 0.95 ? c->nth : fast;
+                /* If the encoder never ran on CPU (NPU/GPU offload), keep mel,
+                 * cross keys, prompt, and alignment off slow cores too. */
+                if (c->tune_hybrid) {
+                    c->wide = c->dec_wide;
+                    c->tune_hybrid = 0;
+                    wide = c->wide;
+                }
+            }
         }
     }
     if (pk_pool_active(c->pool) != wide)

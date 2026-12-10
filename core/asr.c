@@ -1081,14 +1081,13 @@ static int gpu_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, s
 typedef struct {
     pk_each_fn each;
     void *arg;
-    size_t base;                     /* the first chunk's index in the run */
 } co_each_ctx;
 
 static int co_each_cb(void *arg, size_t i, pk_seg seg, const uint32_t *ids, long n_ids,
                       const pk_ftok *toks, const pk_cohere_word *words, long n_words) {
     (void)seg, (void)ids, (void)words, (void)n_words;
     co_each_ctx *e = arg;
-    return e->each(e->arg, e->base + i, toks, n_ids, NULL);
+    return e->each(e->arg, i, toks, n_ids, NULL);
 }
 
 int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
@@ -1104,7 +1103,7 @@ int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
         pk_cohere_defaults(&o);
         o.language = a->ask.language;
         o.clean = a->ask.style == PK_STYLE_CLEAN;
-        co_each_ctx ctx = { each, arg, 0 };
+        co_each_ctx ctx = { each, arg };
         return co_run_chunks(a->co, x, c, n, &o, co_each_cb, &ctx);
     }
     if (most > UINT32_MAX / 4 || reserve(a, most) || reserve_pcm(a, longest))
@@ -1137,37 +1136,13 @@ int pk_run_source_with(pk_asr *a, const pk_audio *x, const pk_chunk_src *src, si
                        pk_each_fn each, void *arg) {
     const size_t most = pk_mel_frames(a->m, longest);
     if (a->co) {
-        /* Cohere's chunks in groups of 1, 2, 4, 8 and then 16, each group
-         * decoded together as a list's are (co_run_chunks): the first comes
-         * as soon as its chunk is cut, and the rest are seldom waited for,
-         * since a file is read far faster than it is transcribed. One at a
-         * time, each token read all of the decoder's weights for one
-         * chunk: AliceBench ch01 with nano on the iPhone 16e's Neural
-         * Engine took 10.8 s in the app, read while transcribed, against
-         * 2.2 s for pktito-c on two of the M4 Pro's cores (PKT-58,
-         * 2026-12-09). */
         pk_cohere_opts o;
         pk_cohere_defaults(&o);
         o.language = a->ask.language;
         o.clean = a->ask.style == PK_STYLE_CLEAN;
-        pk_seg group[16];
-        co_each_ctx ctx = { each, arg, 0 };
-        for (size_t want = 1;; want = want < 16 ? 2 * want : 16) {
-            size_t k = 0;
-            int got = 1;
-            while (k < want && (got = src->get(src->arg, ctx.base + k, a->pool, &group[k])) > 0)
-                k++;
-            if (got < 0)
-                return got;
-            if (k) {
-                const int rc = co_run_chunks(a->co, x, group, k, &o, co_each_cb, &ctx);
-                if (rc)
-                    return rc;
-                ctx.base += k;
-            }
-            if (got == 0)
-                return 0;
-        }
+        co_each_ctx ctx = { each, arg };
+        const co_seg_src csrc = { src->get, src->arg };
+        return co_run_source(a->co, x, &csrc, a->pool, longest, &o, co_each_cb, &ctx);
     }
     if (most > UINT32_MAX / 4 || reserve(a, most) || reserve_pcm(a, longest))
         return -1;

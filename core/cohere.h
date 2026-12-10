@@ -151,7 +151,8 @@ typedef struct {
     float  *ad;
     float  *sc;                /* an attention head's scores for a block of queries */
     size_t  sc_cap;
-    float  *gather;            /* 16 frames of a boundary head's convolution's input */
+    float  *gather;            /* a tile of a boundary head's convolution's input */
+    size_t  gather_cap;
 } co_thread;
 
 /* A word of a chunk's transcript (core/cohere_align.c): its tokens, its
@@ -169,6 +170,13 @@ typedef struct {
  * holds one chunk's saved features, alignment taps, self/cross KV caches, and
  * generated token state so up to CO_BATCH_MAX chunks share every decoder and
  * head matrix read in lockstep (bit-exact to T=1). */
+typedef struct {
+    float *ck, *cv;            /* FP32 fallback when HD % 32 != 0 or HD > 256 */
+    int8_t *ck_q, *cv_q;       /* int8 cross keys (PK_Q8 panels) & row-major values */
+    float *ck_s, *cv_s;        /* per-frame scales [L * QH * cap] */
+    size_t cap;                /* frames allocated (multiple of 16) */
+} co_cross_kv;
+
 #define CO_BATCH_MAX 16
 typedef struct {
     size_t chunk_idx;
@@ -176,8 +184,7 @@ typedef struct {
     uint32_t T0, A;
     float *feat, *hc, *hb;
     size_t feat_cap, tap_cap;
-    float *ck, *cv;
-    size_t cross_cap;
+    co_cross_kv cross;
     float *kc, *vc;
     size_t cache_cap;
     uint32_t *ids;
@@ -197,9 +204,11 @@ struct pk_cohere {
     int fast_nth;                  /* non-slowest core count (when hybrid and > 1) */
     int dec_wide;                  /* active worker count for batched decode (0 until raced) */
     int tune_hybrid;               /* 1 until first single-chunk encode races fast_nth vs nth */
-    double dec_took[2][CO_TOK_RACE];   /* batched decode race: all cores vs fast cores */
-    uint32_t dec_n[2];
-    uint32_t dec_race_nrun;        /* active batch size during dec_wide race */
+    double dec_ratio[CO_TOK_RACE]; /* paired all/fast step-time ratios during dec_wide race */
+    double dec_pair_dt;            /* first half of current matched-nrun race pair */
+    uint32_t dec_pairs;            /* completed matched-nrun race pairs */
+    uint32_t dec_race_nrun;        /* nrun of current half-completed race pair (0 = none) */
+    int dec_pair_side;             /* side (0=all, 1=fast) of current half-pair */
     int dec_warm;                  /* warmup steps completed for dec_wide race */
     pk_pool *lane_drive;           /* driver pool for parallel CPU encoder lanes */
     struct pk_cohere *lanes[CO_LANES_MAX]; /* lanes[1..L-1] helper transcribers */
@@ -259,8 +268,7 @@ struct pk_cohere {
     float *xb;                 /* [A][H]: the encoder's output at the decoder's width */
     float *xk, *xv;            /* [A][Q]: a layer's cross keys and values before the panels */
     size_t xb_cap;             /* frames xb/xk/xv hold */
-    float *ck, *cv;            /* every layer's, as panels */
-    size_t cross_cap;          /* frames they hold */
+    co_cross_kv cross;         /* every layer's cross keys and values */
     float *logits;
     size_t logits_cap;
 
@@ -290,6 +298,7 @@ struct pk_cohere {
     size_t toks_cap;
     pk_cohere_word *wout;
     size_t wout_cap;
+    void *bh_q8;               /* lazily quantized int8 boundary-head weights */
 
     /* persistent multi-chunk decoder slots (avoids per-call page faults) */
     co_slot *slots;
@@ -366,6 +375,7 @@ int co_cross(pk_cohere *c);
  * c->ids, stopping before the end token: how many, or -1 out of memory. */
 long co_generate(pk_cohere *c, const uint32_t *prompt, size_t P, size_t max_new);
 
+void co_cross_kv_free(co_cross_kv *kv);
 void co_slot_free(co_slot *s);
 int  co_slot_cross(pk_cohere *c, co_slot *s, const float *x, uint32_t A);
 int  co_slot_prefill(pk_cohere *c, co_slot *s, const uint32_t *prompt, size_t P);
@@ -391,12 +401,22 @@ int co_words(pk_cohere *c, const char *language, const uint32_t *ids, size_t n);
  * the language given or NULL: c->words, and c->toks, every token a 10 ms
  * frame of the chunk's T. 0, or -1 out of memory. */
 int co_align(pk_cohere *c, const char *language, const uint32_t *ids, size_t n, uint32_t T);
+void co_align_free(void *bh_q8);
 
-/* Run n chunks of audio x through features, encoder (pipelined on ANE when
- * c->ane is set and n > 1), decoder and alignment, calling fn in order. */
+/* Run n chunks of audio x through features, encoder (pipelined on ANE/QNN/GPU
+ * when active and n > 1), decoder and alignment, calling fn in order. */
 typedef int (*co_chunk_done_fn)(void *arg, size_t i, pk_seg seg, const uint32_t *ids, long n_ids,
                                 const pk_ftok *toks, const pk_cohere_word *words, long n_words);
 int co_run_chunks(pk_cohere *c, const pk_audio *x, const pk_seg *segs, size_t n,
                   const pk_cohere_opts *o, co_chunk_done_fn fn, void *arg);
+
+/* Streaming chunk source matching pk_chunk_src (core/asr.h): get returns 1
+ * with chunk i in *c, 0 at end of recording, or -1 on failure. */
+typedef struct {
+    int (*get)(void *arg, size_t i, pk_pool *pool, pk_seg *c);
+    void *arg;
+} co_seg_src;
+int co_run_source(pk_cohere *c, const pk_audio *x, const co_seg_src *src, pk_pool *vad_pool,
+                  size_t longest, const pk_cohere_opts *o, co_chunk_done_fn fn, void *arg);
 
 #endif /* PK_COHERE_H */

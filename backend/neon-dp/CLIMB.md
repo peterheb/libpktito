@@ -5762,3 +5762,44 @@ Verified with `make ANE=1 check-c`, `make check-sanitize`, `tests/kcheck` + `tes
 | GB10 (`neon-dp`, 10+10)    | nano CPU `ch01`     | 3.981 s (160.9x, 10t) | 3.128 s (204.8x, `L=4` 20t / 10t dec) | +27.3%  |
 | Pi 5 (`neon-dp-a76`, 4c)   | nano CPU `test.wav` | 3.217 s (18.7x)       | 3.199 s (18.8x; tokens -2.1%)         | +0.6%   |
 | Pi 5 (`neon-dp-a76`, 4c)   | nano CPU `ch01`     | 32.777 s (19.5x)      | 32.742 s (19.6x; cross -11.4%)        | +0.1%   |
+
+## 2026-12-10 - Cohere Transcribe 2: Phone NPU/CPU climb (Galaxy S24 Ultra QNN + iPhone 16e ANE/SME2)
+
+Profiled Cohere Transcribe 2 nano (`wonderland_ch_01.wav` / `.flac`, 640.5 s, 23 chunks, 2944 tokens) on Galaxy S24 Ultra (Snapdragon 8 Gen 3 `SM8650`, 1 X4 + 5 A720 + 2 A520, Hexagon V75 QNN, `neon-i8mm`) and iPhone 16e (A18, 2P + 4E, 16-core ANE, tested via `pktito-beta -bench` reading while transcribing). Before this climb (on `cohere-growing`, `ac2771c`), S24 Ultra QNN spent 4.050 s total (tokens 2.283 s at 0.78 ms/tok, word times 1.023 s, cross keys 0.209 s, encoder wait 0.483 s) and iPhone 16e ANE spent 4.48-4.60 s (tokens 2.565 s across 869 steps at avg B=3.37 due to growing-group drains, align 1.110 s, enc_wait 0.355 s, cross 0.186 s).
+
+### Hypotheses and results
+
+- **Int8 `boundary_head` (`core/cohere_align.c`) — KEPT**: Lazily quantizes FP32 boundary-head conv/pointwise weights (`mel`, `b[b].conv`, `b[b].pw`) into `PK_Q8` (`qb = 64` when `Ah % 64 == 0 && M % 64 == 0`, else `32`, FP32 fallback for non-multiple-of-32 tiny models) with adaptive tile width `step = T >= 1024 ? 64 : (T >= 384 ? 32 : 16)`. Using `qb = 64` hits the `qb == 64` fast paths on all SIMD backends (`neon-i8mm` SMMLA, `neon-sme` SMOPA, `neon-dp-a76`, `avx2`/`avx512-vnni`) and improved word-time exactness over `qb = 256` (97.91% vs 97.27% exact). Cut `word times` on S24 Ultra from 1.023 s to 0.395 s (2.59x), iPhone 16e (`neon-dp`) from 1.110 s to 0.397 s (2.80x) and (`neon-sme`) to 0.227 s (4.89x), and M4 Pro (`neon-sme`) to 0.087-0.090 s.
+- **Int8 cross-attention KV cache (`core/cohere_decoder.c`) — KEPT**: Stores per-frame int8 cross keys in `PK_Q8` panels (`qb = HD = 128`, quantized via vectorized `pk_k_quantize` inside `cross_item`) and row-major int8 cross values with sparse `cross_pv_q8` (`p >= 1e-5f`), falling back to FP32 when `HD % 32 != 0 || HD > 256`. Shrinks cross-KV cache 3.88x (~134 MB saved across 16 slots) and cuts cross-attention DRAM bandwidth ~7x; `tokens` dropped from 2.283 s to 1.483 s on S24 Ultra (-35%) and 1.898 s to 1.410 s on S24 CPU.
+- **GQA `batch_self_att_item` (`core/cohere_decoder.c`) — KEPT**: Evaluates all `G = QH / KH = 2` query heads per KV head in one `nq = G` FP32 GEMM, halving self-KV cache reads (100% bit-exact).
+- **Streaming continuous batching `co_run_source` (`core/cohere.c`, `core/asr.c`) — KEPT**: Generalizes `co_run_chunks_ane` and `co_run_chunks_qnn` to pull chunks on demand from `co_seg_src` (`pk_chunk_src`) with zero group drains (keeping the `1, 2, 4, 8, B` growing-group path for CPU/GPU). Preserves 0.7 s first-chunk latency and byte-exact output to file mode while cutting iPhone 16e `enc_wait` from 0.355 s to 0.064 s and decoder steps from 869 (avg B=3.37) to continuous full-depth batching; S24 Ultra QNN pipe (`-`) dropped from 4.78 s to 2.73 s (1.75x).
+- **Hybrid-core auto-tuning for NPU-offloaded phones (`core/cohere.c`, `core/cohere_decoder.c`) — KEPT**:
+  - `co_cross_into` runs a 4-layer BAAB race (`all` on `l = 0, 3` absorbing cold page faults, `fast` on `l = 1, 2`, 0.90 margin) to set `c->wide` when `co_encode` never ran on CPU — picks 6/6 on A18 (2P+4E) and 6/8 (off A520s) on S24 Ultra.
+  - `pk_cohere_align` uses `c->wide` instead of `c->dec_wide` (fixing a 2x align slowdown on iPhone 16e whenever `dec_wide` picked 2).
+  - `co_slot_prefill` uses `c->fast_nth` for tiny `P = 9` prompt prefill (halving A18 prefill from 0.157 s to 0.079 s).
+  - `co_slots_step` defers its matched-`nrun` ABBA `dec_wide` race (4 pairs, `< 0.95` margin) until `nrun >= 6` (running at `c->wide` before then), preventing continuous batching from prematurely locking `dec_wide = 2` on A18 at `nrun = 2..3`.
+- **iOS `neon-sme` discovery (`pktito-app` `src-tauri/build.rs`) — VERIFIED**: iPhone 16e (A18) reports `FEAT_SME2 = 1` with 64-byte SVL (`core/os.c` already detects it). Enabling `("neon-sme", ["-mcpu=apple-m1+sme2"])` alongside `("neon-dp", ["-march=armv8.2-a+dotprod"])` for `os == "ios"` lifts iPhone 16e Cohere nano ANE from 2.32 s (275.8x) to 2.02-2.20 s (290.7-317.8x; cross 0.190 -> 0.107 s, align 0.397 -> 0.227 s) and also speeds up Parakeet v2 ANE warm runs from 2.07 s (309.3x) to 1.92 s (332.9x, +7.6%).
+- **Int8 self-attention KV cache — REJECTED**: Tested on the 498-recording corpus and S24 Ultra. Degraded `WER_vs_CPU` from 0.000% to 0.075% (8/10,695 words, real word errors in French/Polish) while saving only 14 ms (<1%) on S24 `tokens` (1.528 -> 1.514 s). Reverted.
+- **QNN `min_batch` sweep (`1, 2, 4, 6, 8`) — REJECTED (`!= 2`)**: Swept on S24 Ultra `ch01.wav`; `min_batch = 2` remained fastest for fixed chunk lists (`4, 6, 8` stalled waiting on QNN), while `1` is best for streaming `src`.
+- **`PK_SME_SHORT = 6` / `8` vs `10` — REJECTED**: Timed on M4 Pro nano ANE `ch01` (`10` = 0.963 s, `8` = 0.962 s, `6` = 0.969 s) and Parakeet v2 `test.wav`: noise/slower. Left `backend/neon/kernels.c` untouched.
+
+### Accuracy (498 recordings: `ls200` + 5 FLEURS, 10,695 words vs FP32 baseline)
+
+- `changed = 6 / 498`, `WER_vs_CPU = 0.000%` (0 / 10,695 words; all 6 diffs are pure punctuation/casing/hyphen), `dlogp/tok = +0.00001`.
+- Word times (10,523 words): 97.91% exact, 99.86% <= 10 ms, 99.96% <= 50 ms, 0 > 90 ms (max 90 ms).
+- `tests/data/test.cohere-nano.json`: 100% identical text/tokens, 6 of 123 words shifted by 10 ms (updated).
+- All SIMD backends bit-exact to `ref` (`kcheck`, `q8check`, `make ANE=1 check-c`, `make check-sanitize` + Cohere ASan/UBSan clean; x86-64 GCC 13 `evo1` `ref == avx2 == avx2-vnni == avx512-vnni`).
+
+### Results (`wonderland_ch_01`, 640.5 s; nano unless noted)
+
+| Device (backend)               | Workload             | Before (`ac2771c`)   | After                                      | Speedup |
+| ------------------------------ | -------------------- | -------------------- | ------------------------------------------ | ------- |
+| Galaxy S24 Ultra (`neon-i8mm`) | nano QNN `ch01` file | 4.050 s (158.2x, 8t) | 2.634 s (243.2x, 6t; beats v2 QNN 3.092 s) | +53.8%  |
+| Galaxy S24 Ultra (`neon-i8mm`) | nano QNN `ch01` pipe | 4.78 s (133.9x)      | 2.73 s (234.8x, 6t)                        | +75.1%  |
+| Galaxy S24 Ultra (`neon-i8mm`) | nano QNN `test.wav`  | 0.481 s (124.7x, 8t) | 0.375 s (160.0x, 6t, cooled)               | +28.3%  |
+| Galaxy S24 Ultra (`neon-i8mm`) | nano CPU `ch01`      | 13.273 s (48.3x)     | 12.550 s (51.0x)                           | +5.8%   |
+| iPhone 16e (`neon-dp`, app)    | nano ANE `ch01`      | 4.48 s (143.0x)      | 2.32 s (275.8x, cooled; 2.59 s warm)       | +93.1%  |
+| iPhone 16e (`neon-sme`, app)   | nano ANE `ch01`      | 4.48 s (143.0x, dp)  | 2.02 s (317.8x; 2.09-2.20 s warm)          | +121.8% |
+| iPhone 16e (`neon-sme`, app)   | v2 ANE `ch01` (warm) | 2.07 s (309.3x, dp)  | 1.92 s (332.9x, sme)                       | +7.6%   |
+| M4 Pro (`neon-sme`, 8P+4E)     | nano ANE `ch01`      | 1.102 s (581.2x)     | 0.956 s (669.7x; pipe 1.23 s byte-exact)   | +15.3%  |
+| M4 Pro (`neon-sme`, 8P+4E)     | nano CPU `ch01`      | 2.253 s (284.3x)     | 1.939 s (330.3x)                           | +16.2%  |
