@@ -1,22 +1,47 @@
 # ed_best on models.json: the transcriber for a language, "-" for none.
-# English is Parakeet v2's, 1.92% on LibriSpeech test-clean against
-# Ultra's 2.04%, v3's 2.16% and Cohere nano's 1.96%: nano is a fill model
-# (PKT-59) and takes a language only where its row is lower. German is
-# nano's (FLEURS dev: 4.35% against Ultra's 4.71%, the best of the
-# defaults), and so are Greek (8.40% against 33.50%) and Polish (5.61%
-# against 5.71%), as are the other five both list. Ukrainian has
-# no row: Ultra and v3 list 25 languages each, and Ultra is the later
-# released. Japanese, Chinese, Korean, Arabic and Vietnamese: no default
-# model lists them, so nano, never Cohere's 2B, a manual model. A row here
-# goes stale when a model is added or measured again, and is then written
-# again from what ed_best says and why. Both test suites read this file.
+# English, Greek, Arabic and Vietnamese are models.json's picks, which
+# PickBench measured (phase 1, 2026-12-10; core/editions.h, ed_best).
+# English: Cohere nano on every device, its mean ratio to the best per
+# kind of recording 1.12 against the 2B's 1.01 (10% fewer errors, under
+# the 20% a larger model needs) and Parakeet Ultra's 1.24, v3's 1.32 and
+# v2's 1.37. Greek: the 2B on a computer, 30% fewer errors than nano
+# (1.00 against 1.43); Arabic: the 2B on a computer, by bad failures
+# (12.76% of recordings against nano's 16.04%, the 95% ranges apart); on
+# a phone both are nano, the 2B under 20x real time there. Vietnamese:
+# nano everywhere, the 2B's 17% fewer under the bar. Every other language
+# is the rule from the models' rows, which PickBench has not yet measured:
+# German is nano's (FLEURS dev: 4.35% against Ultra's 4.71%, the best of
+# the defaults), and so are Polish (5.61% against 5.71%) and the other
+# languages both list. Ukrainian and Russian have no row: Ultra and v3
+# list 25 languages each, and Ultra is the later released. Japanese,
+# Chinese and Korean: no default model lists them, so nano, never Cohere's
+# 2B, a manual model. A row here goes stale when a model is added,
+# measured again or picked again, and is then written again from what
+# ed_best says and why. Both test suites read this file.
 language	system	os	qnn	model
-en	linux	0.0	-	parakeet-tdt-0.6b-v2
-en	macos	15.0	-	parakeet-tdt-0.6b-v2
-en	android	36.0	69,79,8,1,0	parakeet-tdt-0.6b-v2
+en	linux	0.0	-	cohere-transcribe-2.0-nano
+en	macos	15.0	-	cohere-transcribe-2.0-nano
+en	windows	0.0	-	cohere-transcribe-2.0-nano
+en	android	36.0	69,79,8,1,0	cohere-transcribe-2.0-nano
+en	ios	18.0	-	cohere-transcribe-2.0-nano
+el	linux	0.0	-	cohere-transcribe-2.0
+el	macos	15.0	-	cohere-transcribe-2.0
+el	windows	0.0	-	cohere-transcribe-2.0
+el	android	36.0	69,79,8,1,0	cohere-transcribe-2.0-nano
+el	ios	18.0	-	cohere-transcribe-2.0-nano
+ar	linux	0.0	-	cohere-transcribe-2.0
+ar	macos	15.0	-	cohere-transcribe-2.0
+ar	windows	0.0	-	cohere-transcribe-2.0
+ar	android	36.0	69,79,8,1,0	cohere-transcribe-2.0-nano
+ar	ios	18.0	-	cohere-transcribe-2.0-nano
+vi	linux	0.0	-	cohere-transcribe-2.0-nano
+vi	macos	15.0	-	cohere-transcribe-2.0-nano
+vi	android	36.0	69,79,8,1,0	cohere-transcribe-2.0-nano
+vi	ios	18.0	-	cohere-transcribe-2.0-nano
 de	linux	0.0	-	cohere-transcribe-2.0-nano
+de	macos	15.0	-	cohere-transcribe-2.0-nano
 de	android	36.0	69,79,8,1,0	cohere-transcribe-2.0-nano
-el	windows	0.0	-	cohere-transcribe-2.0-nano
+de	ios	18.0	-	cohere-transcribe-2.0-nano
 es	macos	15.0	-	cohere-transcribe-2.0-nano
 fr	linux	0.0	-	cohere-transcribe-2.0-nano
 it	windows	0.0	-	cohere-transcribe-2.0-nano
@@ -27,7 +52,5 @@ uk	linux	0.0	-	parakeet-ultra
 ja	linux	0.0	-	cohere-transcribe-2.0-nano
 zh	macos	15.0	-	cohere-transcribe-2.0-nano
 ko	android	36.0	69,79,8,1,0	cohere-transcribe-2.0-nano
-ar	windows	0.0	-	cohere-transcribe-2.0-nano
-vi	linux	0.0	-	cohere-transcribe-2.0-nano
 ru	linux	0.0	-	parakeet-ultra
 hi	linux	0.0	-	-

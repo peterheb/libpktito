@@ -22,11 +22,15 @@ enum { ED_TRANSCRIBE, ED_DIARIZE, ED_EMBED };
 /* stable: offered and chosen by default. preview: listed by pktito-c
  * models --all, and run only when named */
 enum { ED_STABLE, ED_PREVIEW };
-/* how ed_best may pick a transcriber: default, as any; fill, for a
- * language no default model has, or one where it measures lower than the
- * default models' best; manual, never while another lists the language,
- * only as the person names it */
+/* how ed_best may pick a transcriber where models.json's picks name none
+ * for the language: default, as any; fill, for a language no default
+ * model has, or one where it measures lower than the default models' best;
+ * manual, never while another lists the language, only as the person
+ * names it */
 enum { ED_PICK_DEFAULT, ED_PICK_FILL, ED_PICK_MANUAL };
+/* the device classes of models.json's picks: a phone is Android or iOS,
+ * a computer anything else */
+enum { ED_COMPUTER, ED_PHONE };
 
 typedef struct {
     const char *id;                   /* "cpu", "coreml", "qnn-sm8650" */
@@ -70,6 +74,9 @@ typedef struct {
     const char *family;               /* its files' architecture, as pk_model_caps.family:
                                          what it can be asked, without loading it; NULL: not written */
     const char *const *languages;     /* a transcriber's, NULL-ended; NULL: not said */
+    const char *const *picked[2];     /* the languages models.json's picks start a computer
+                                         ([ED_COMPUTER]) and a phone ([ED_PHONE]) on it in,
+                                         NULL-ended; NULL: none */
     const ed_measured *measured;      /* a row a language it was measured in */
     int n_measured;
 } ed_model;
@@ -112,12 +119,37 @@ const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run
  * 0.06 (sqrt(p (1 - p) / n)). */
 #define ED_BEST_SPREAD 0.001
 
-/* The transcriber for a language on d, of catalog's n models. Among the
- * models of one pick (ED_PICK_*) that list the language and have an
- * edition ed_choose gives unnamed (so no preview, and none too new): the
- * lowest measured error rate; of those within ED_BEST_SPREAD of it, the
- * smallest download (the chosen edition's files), then the lower rate,
- * then the first. Where none has a row for the language: the one that
+/* The transcriber for a language on d, of catalog's n models.
+ *
+ * First the measured pick: where models.json's picks name a model for the
+ * language and d's class (ED_COMPUTER, ED_PHONE), and that model is one
+ * of the n and has an edition ed_choose gives unnamed, that model. The
+ * picks are PickBench's (~/pktito-share/pickbench, REPORT-phase1.md's
+ * revision; Peter, 2026-12-10): each model run on every kind of recording
+ * a language has (English nine: read, second-language, meetings, noise,
+ * long, phone, songs, numbers, podcasts), its errors the mean over them of
+ * its rate over the best one's, and a larger, slower model taken over a
+ * smaller only for 20% fewer errors by that mean, or clearly fewer bad
+ * failures (the 95% ranges apart).
+ *
+ * English, the means: Cohere 2B 1.01, nano 1.12, Parakeet Ultra 1.24, v3
+ * 1.32, v2 1.37; nano on every device, the 2B's 10% fewer under the bar.
+ * Greek: the 2B on a computer (1.00 against nano's 1.43, 30% fewer), nano
+ * on a phone, where the 2B runs under 20x real time. Parakeet v3 and Ultra
+ * are out, at ~35% errors and a bad failure in half the recordings, and
+ * that is the model's own: NeMo's v3 drops word-final ς as pktito's does,
+ * word for word (checked 2026-12-10). Arabic: the 2B on a computer by bad
+ * failures (12.76% of recordings against nano's 16.04%), nano on a phone.
+ * Vietnamese: nano, the 2B's 17% fewer under the bar.
+ *
+ * Every other language, and one whose pick cannot run here (not among the
+ * n, as pktito-c's models found; too new; no edition for d), keeps the
+ * rule PickBench replaces until it measures them. Among the models of
+ * one pick (ED_PICK_*) that list the language and have an edition
+ * ed_choose gives unnamed (so no preview, and none too new): the lowest
+ * measured error rate; of those within ED_BEST_SPREAD of it, the smallest
+ * download (the chosen edition's files), then the lower rate, then the
+ * first. Where none has a row for the language: the one that
  * lists the most languages, then the latest released (a model with no
  * date before any with one), then the smallest download, then the first.
  * The release comes before the size because Parakeet Ultra and v3 list
@@ -129,15 +161,16 @@ const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run
  * the fill models' best has a row lower than its; a manual model only
  * where neither lists it. NULL where no model lists it.
  *
- * Peter, 2026-12-09 (PKT-58, PKT-59): Parakeet is the default and Cohere's
- * nano the fill. On FLEURS dev (2026-12-08, docs/COHERE.md) nano is lower
- * than Parakeet Ultra in each of the eight other languages both list, from Polish
- * (5.61% against 5.71%) to Greek (8.40% against 33.50%); on LibriSpeech
- * test-clean v2 stays English's at 1.92% against 1.96%. The two run at
- * one speed on the M4 Pro and evo1 (AliceBench chapter 1, 2026-12-09:
- * nano 291x and 364x on the CPU, v2 260x and 378x), and a phone's NPU
- * gives v2 the lead: the S24, 207x against 158x. Equal rates leave the
- * default, so a language goes to the fill only on what it measures. */
+ * Peter, 2026-12-09 (PKT-58, PKT-59), for that rule: Parakeet is the
+ * default and Cohere's nano the fill. On FLEURS dev (2026-12-08,
+ * docs/COHERE.md) nano is lower than Parakeet Ultra in each of the eight
+ * other languages both list, from Polish (5.61% against 5.71%) to Greek
+ * (8.40% against 33.50%); on LibriSpeech test-clean v2 stays English's at
+ * 1.92% against 1.96%. The two run at one speed on the M4 Pro and evo1
+ * (AliceBench chapter 1, 2026-12-09: nano 291x and 364x on the CPU, v2
+ * 260x and 378x), and a phone's NPU gave v2 the lead: the S24, 207x
+ * against 158x. Equal rates leave the default, so a language goes to the
+ * fill only on what it measures. */
 const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
                         int (*can_run)(const ed_edition *));
 

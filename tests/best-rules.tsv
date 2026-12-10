@@ -13,6 +13,11 @@
 # default stays; de: its 2.50% is under their 5.00%, so the fill. ja: no default model lists it, so the fill, over the
 # manual model's lower 0.10%; ko the same, by the fill's word alone. ru:
 # the manual model lists it and no other does. uk: none does.
+# The picks: da's computer pick is rules-pick-measured, so a computer
+# takes it over rules-pick-other, which lists more languages, and a phone,
+# with no pick, takes rules-pick-other by the rule; hu's pick is a
+# phone's, so the reverse. pl's computer pick, rules-best-too-new, needs
+# a newer pktito, so the rule's answer stands.
 # Both test suites read this file.
 language	system	os	qnn	model
 en	linux	0.0	-	rules-best-small
@@ -27,3 +32,8 @@ ja	linux	0.0	-	rules-best-fill
 ko	linux	0.0	-	rules-best-fill
 ru	linux	0.0	-	rules-best-manual
 uk	linux	0.0	-	-
+da	linux	0.0	-	rules-pick-measured
+da	android	36.0	-	rules-pick-other
+hu	ios	18.0	-	rules-pick-measured
+hu	windows	0.0	-	rules-pick-other
+pl	macos	15.0	-	rules-best-norows-small

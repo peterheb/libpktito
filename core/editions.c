@@ -170,8 +170,25 @@ static const ed_model *best_of(const ed_model *catalog, int n, int pick, const c
     return best;
 }
 
+/* the model models.json's picks start d's class on in language, where it
+ * is one of catalog's n and may run on d: NULL where none is */
+static const ed_model *picked(const ed_model *catalog, int n, const char *language, const ed_device *d,
+                              int (*can_run)(const ed_edition *)) {
+    const int phone = !strcmp(d->system, "android") || !strcmp(d->system, "ios");
+    for (int i = 0; i < n; i++) {
+        const char *const *in = catalog[i].picked[phone ? ED_PHONE : ED_COMPUTER];
+        for (; in && *in; in++)
+            if (!strcmp(*in, language))
+                return ed_choose(&catalog[i], d, can_run, 0) ? &catalog[i] : NULL;
+    }
+    return NULL;
+}
+
 const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
                         int (*can_run)(const ed_edition *)) {
+    const ed_model *pick = picked(catalog, n, language, d, can_run);
+    if (pick)
+        return pick;
     const ed_model *def = best_of(catalog, n, ED_PICK_DEFAULT, language, d, can_run);
     const ed_model *fill = best_of(catalog, n, ED_PICK_FILL, language, d, can_run);
     if (!def)

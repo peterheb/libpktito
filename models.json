@@ -1,5 +1,31 @@
 {
   "base": "https://models.pktito.net/",
+  "picks": {
+    "ar": {
+      "computer": "cohere-transcribe-2.0",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phase 1"
+    },
+    "el": {
+      "computer": "cohere-transcribe-2.0",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phase 1"
+    },
+    "en": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phase 1"
+    },
+    "vi": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phase 1"
+    }
+  },
   "models": [
     {
       "name": "parakeet-tdt-0.6b-v2",

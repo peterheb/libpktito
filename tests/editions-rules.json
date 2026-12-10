@@ -1,5 +1,22 @@
 {
   "base": "https://example.invalid/",
+  "picks": {
+    "da": {
+      "computer": "rules-pick-measured",
+      "measured": "2026-12-10",
+      "by": "a made-up bench"
+    },
+    "hu": {
+      "phone": "rules-pick-measured",
+      "measured": "2026-12-10",
+      "by": "a made-up bench"
+    },
+    "pl": {
+      "computer": "rules-best-too-new",
+      "measured": "2026-12-10",
+      "by": "a made-up bench"
+    }
+  },
   "models": [
     {
       "name": "rules-preview-npu",
@@ -498,6 +515,58 @@
       ],
       "released": "2026-02",
       "pick": "manual"
+    },
+    {
+      "name": "rules-pick-measured",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's picks",
+      "languages": ["da", "hu"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-pick-measured",
+      "family": "parakeet-tdt",
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-pick-measured.pkf",
+            "bytes": 800,
+            "sha256": "07c50f02acd1005f72cfedc4bd33de5343ddaf172c73102ade741bd90a924da8"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rules-pick-other",
+      "task": "transcribe",
+      "status": "stable",
+      "about": "a made-up model for ed_best's picks",
+      "languages": ["da", "hu", "ro"],
+      "by": "nobody",
+      "license": "MIT",
+      "license_url": "https://example.invalid/license",
+      "source": "https://example.invalid/rules-pick-other",
+      "family": "parakeet-tdt",
+      "editions": [
+        {
+          "id": "cpu",
+          "about": "any CPU",
+          "runtime": {
+            "kind": "cpu"
+          },
+          "model": {
+            "file": "rules-pick-other.pkf",
+            "bytes": 200,
+            "sha256": "6541c5fdba98b9a95fe683e134f1b022d9f79f5c4c53b43d4ada13ab30afc3ba"
+          }
+        }
+      ]
     }
   ]
 }

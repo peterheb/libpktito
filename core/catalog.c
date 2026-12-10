@@ -409,6 +409,8 @@ static const ed_measured measured2[] = {
     { "pt", 0.0386, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages3[] = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", NULL };
+static const char *const computer3[] = { "en", "vi", NULL };
+static const char *const phone3[] = { "ar", "el", "en", "vi", NULL };
 static const ed_measured measured3[] = {
     { "ar", 0.1166, 0, "FLEURS dev, 295 recordings", "2026-12-08", "cpu" },
     { "de", 0.0435, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
@@ -426,6 +428,7 @@ static const ed_measured measured3[] = {
     { "zh", 0.0803, 1, "FLEURS dev, 409 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages4[] = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", NULL };
+static const char *const computer4[] = { "ar", "el", NULL };
 static const ed_measured measured4[] = {
     { "ar", 0.1059, 0, "FLEURS dev, 295 recordings", "2026-12-08", "cpu" },
     { "de", 0.0316, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
@@ -505,6 +508,7 @@ const ed_model ed_catalog[] = {
         .released = "2026-12-07",
         .family = "cohere-asr",
         .languages = languages3,
+        .picked = { computer3, phone3 },
         .measured = measured3,
         .n_measured = 14,
     },
@@ -521,6 +525,7 @@ const ed_model ed_catalog[] = {
         .released = "2026-12-07",
         .family = "cohere-asr",
         .languages = languages4,
+        .picked = { computer4, NULL },
         .measured = measured4,
         .n_measured = 14,
     },

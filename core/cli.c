@@ -578,8 +578,9 @@ static int named_only(const ed_model *m, char *why, size_t cap) {
  * pktito-c takes unasked in its edition for this machine where that
  * edition is all there (a slim file and its encoder), else its whole .pkf,
  * the CPU's; one model, or -m says which, or --language does: of two or
- * more there, the catalog's best for that language (ed_best: the lowest
- * measured error rate, as pktito-c models --all prints them) */
+ * more there, the catalog's best for that language (ed_best: models.json's
+ * pick, PickBench's, where that model is there, else the lowest measured
+ * error rate, as pktito-c models --all prints them) */
 static int want_dev;    /* the command line's --cpu, --gpu or --npu, for find_model */
 static const char *want_language;   /* its --language, or NULL */
 /* --language chose the model, and the model is not told one (Parakeet

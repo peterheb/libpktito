@@ -22,7 +22,7 @@ A model has:
 - its status: stable, offered by default, or preview, which pktito-c
   models --all lists and pktito-c runs only when it is named;
 - a transcriber's pick, how a first run may choose it for a language
-  (core/editions.h, ed_best): default (absent), fill, where no default model
+  picks (below) name no model for (core/editions.h, ed_best): default (absent), fill, where no default model
   lists the language or the fill measures lower than it, or manual, only when named
   (Manage models, -m);
 - what it needs: the lowest pktito that loads its files (absent: any);
@@ -47,6 +47,14 @@ A model has:
 - its editions. An edition may carry a status and needs of its own: less
   stable than its model's, or needing more, never the reverse.
 
+Beside the models, picks: for each language PickBench has measured
+(~/pktito-share/pickbench, phase 1 of 2026-12-10), the transcriber a
+computer and a phone start on, the day it was measured and what measured
+it. PickBench's tools/export_picks.py writes the block from its
+best.proposed.tsv, never a hand. core/editions.c's ed_best takes a
+language's pick for the device's class where that model can run, and its
+rule from the models' rows otherwise.
+
 The rules:
 - A transcriber has one CPU edition, its whole .pkf named after it. Every
   other edition is the model's slim file and an encoder: a Core ML archive
@@ -60,6 +68,8 @@ The rules:
 - A measured row is of a language the model lists and an edition it has,
   and every model's row for a language is of the same set, so that
   core/editions.c's ed_best compares like with like.
+- A pick names, for a computer, a phone or both, a stable transcriber that
+  lists the language, with the day it was measured and what measured it.
 - Where models/ holds one of a model's .pkf files, its metadata must agree:
   its licence and card with license and source, its languages with
   languages, and its header's architecture with family.
@@ -89,6 +99,7 @@ TASKS = ("transcribe", "diarize", "embed")
 VOICES = {"diarize": "a diarizer", "embed": "an embedder"}  # the tasks that hear voices
 STATUSES = ("stable", "preview")
 PICKS = ("default", "fill", "manual")  # core/editions.h's ED_PICK_*
+CLASSES = ("computer", "phone")  # core/editions.h's ED_COMPUTER, ED_PHONE
 CHANGES = ("int8",)
 PKF_MAGIC = b"PKF\x01"
 
@@ -290,6 +301,27 @@ def check(d, src, langs):
                 part(e["encoder"], where, ".qnn")
             else:
                 fail(f"{where}: runtime {rt['kind']!r}")
+    by_name = {m["name"]: m for m in d["models"]}
+    for lang, p in d.get("picks", {}).items():
+        where = f"picks {lang}"
+        if lang not in langs:
+            fail(f"{where}: not a language core/langwords.h knows")
+        if set(p) - {*CLASSES, "measured", "by"} or not set(p) & set(CLASSES):
+            fail(f"{where}: a pick is computer, phone or both, measured and by")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(p.get("measured"))):
+            fail(f"{where}: measured {p.get('measured')!r}, the day it was measured")
+        if not isinstance(p.get("by"), str) or not p["by"]:
+            fail(f"{where}: no by, what measured it")
+        for cls in CLASSES:
+            if cls not in p:
+                continue
+            m = by_name.get(p[cls])
+            if m is None:
+                fail(f"{where}: {cls} {p[cls]!r} isn't a model here")
+            if m["task"] != "transcribe" or m["status"] != "stable":
+                fail(f"{where}: {cls} {m['name']} isn't a stable transcriber")
+            if lang not in m.get("languages", []):
+                fail(f"{where}: {cls} {m['name']} doesn't list {lang}")
 
 
 def check_files(d, src):
@@ -333,6 +365,13 @@ def c_str(s):
 
 def c_part(p):
     return f"{{ {c_str(p['file'])}, {p['bytes']}u, {c_str(p['sha256'])} }}"
+
+
+def picked(d, m, cls):
+    """the languages picks gives m for a device class, in order"""
+    return sorted(
+        lang for lang, p in d.get("picks", {}).items() if p.get(cls) == m["name"]
+    )
 
 
 def write(d, src, prefix):
@@ -402,6 +441,12 @@ def write(d, src, prefix):
             out.append(
                 f"static const char *const languages{i}[] = {{ {', '.join(c_str(x) for x in m['languages'])}, NULL }};"
             )
+        for cls in CLASSES:
+            mine = picked(d, m, cls)
+            if mine:
+                out.append(
+                    f"static const char *const {cls}{i}[] = {{ {', '.join(c_str(x) for x in mine)}, NULL }};"
+                )
         if m.get("measured"):
             out.append(f"static const ed_measured measured{i}[] = {{")
             for lang, row in sorted(m["measured"].items()):
@@ -430,6 +475,9 @@ def write(d, src, prefix):
         ]
         if "languages" in m:
             out.append(f"        .languages = languages{i},")
+        mine = [f"{cls}{i}" if picked(d, m, cls) else "NULL" for cls in CLASSES]
+        if mine != ["NULL", "NULL"]:
+            out.append(f"        .picked = {{ {', '.join(mine)} }},")
         if m.get("measured"):
             out += [
                 f"        .measured = measured{i},",
