@@ -24,7 +24,7 @@ float32 run it reports, over all the WAVs:
   DER      against the true speakers, where NAME.rttm is beside NAME.wav:
            no collar, overlapped speech scored (float32's own on its line),
            and the mean of each WAV's difference from float32's, with its t
-  words    where NAME.json beside the WAV is pktito-c --json's (pktito/1 or pktito/2):
+  words    where NAME.json beside the WAV is pktito-c --json's (pktito/1 or piquito/1):
            words whose speaker (NeMo's rule on 80 ms means, speakers.py) is
            not float32's, and words not the true speaker's (float32's on
            its line)
@@ -483,7 +483,7 @@ def load_words(path):
         return None
     with open(path, encoding="utf-8") as f:
         j = json.load(f)
-    # pktito/1 and pktito/2: the sentences' words, in order (README, "JSON"); "chunks" is
+    # pktito/1 and piquito/1: the sentences' words, in order (README, "JSON"); "chunks" is
     # the layout before it, which the study's word files of 2026-11-08 have
     return [
         (w["start"], w["end"], w["word"])

@@ -1,5 +1,5 @@
 {
-  "format": "pktito/2",
+  "format": "piquito/1",
   "models": {"recognizer": {"name": "pktito-tiny-cohere", "id": "53ed4fb82f7cf4066c0659ec9eb8e07688a8e7cca9cc0477ecbfdb53a0b274bd", "family": "cohere-asr"}},
   "file": "test.wav",
   "duration": 60,

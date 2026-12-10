@@ -1,7 +1,7 @@
 /* pktito-c: speech in a WAV or AIFF file to text, from the command line.
  *
  *   pktito-c talk.wav                   the transcript, a sentence a line
- *   pktito-c --json talk.wav            the transcript as JSON (pktito/2), tokens and all
+ *   pktito-c --json talk.wav            the transcript as JSON (piquito/1), tokens and all
  *   pktito-c --srt talk.wav             subtitles, or --vtt as WebVTT: pk_captions' cues
  *   pktito-c bench talk.wav             how fast this machine transcribes it
  *   pktito-c info                       the model file: where it came from
@@ -193,7 +193,7 @@ static const char *usage_options =
     "      --diarizer FILE the diarizer's model by name (and says --speakers)\n"
     "      --no-hold       give every voice a speaker's number as it is heard, a\n"
     "                      few seconds of an ad's too (the model as NeMo runs it)\n"
-    "      --json          the transcript as JSON (pktito/2): sentences, words,\n"
+    "      --json          the transcript as JSON (piquito/1): sentences, words,\n"
     "                      captions, and chunks with their tokens\n"
     "      --srt, --vtt    subtitles\n"
     "      --stream        transcribe FILE as it arrives, a line per pause\n"
@@ -2015,7 +2015,7 @@ static const char *base_name(const char *path) {
     return b;
 }
 
-/* A file's transcript as one document, pktito/2 (docs/API-1.0.md; the
+/* A file's transcript as one document, piquito/1 (docs/API-1.0.md; the
  * apps' format.rs writes pktito/1 until they move), with what pktito-c
  * adds: each chunk's tokens, and "run" with -v. In it: the engine and the
  * models that made it, each with its file's digest; the file's name and
@@ -2033,7 +2033,7 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
     const char *lang = o->language ? o->language : file_language(p->m, c);
     pk_model_caps mc;
     pk_model_caps_get(p->m, &mc);
-    sb_printf(&b, "{\n  \"format\": \"pktito/2\",\n  ");
+    sb_printf(&b, "{\n  \"format\": \"piquito/1\",\n  ");
     json_made(&b, p->m, p->dm, ",\n  ");
     sb_printf(&b, ",\n  \"file\": ");
     sb_name(&b, base_name(path));
@@ -2345,7 +2345,7 @@ static int stream(const opts *o, pk_model *m) {
 
     if (o->json) {                  /* what made the lines that follow, before the first */
         sbuf b = { 0 };
-        sb_printf(&b, "{\"format\": \"pktito-stream/2\", ");
+        sb_printf(&b, "{\"format\": \"piquito-stream/1\", ");
         json_made(&b, m, NULL, ", ");
         sb_printf(&b, ", ");
         json_asked(&b, o, m, 0);
@@ -2667,7 +2667,7 @@ static int diar_probs(const opts *o, const pk_model *dm) {
 /* pktito-c speakers: who speaks when, from the diarizer alone. Each
  * speaker's stretches of speech (pk_speaker_segments), a line each, start
  * and end in seconds and the speaker, numbered from 1 in the order they
- * first speak. --json: a pktito-speakers/2 document, no transcript in it, the
+ * first speak. --json: a piquito-speakers/1 document, no transcript in it, the
  * file, its length, the diarizer and its speakers as --speakers --json
  * writes them, and the stretches as "speech" ("segments" are a
  * transcript's sentences); with -v, "run". */
@@ -2704,7 +2704,7 @@ static int speakers(const opts *o, const pk_model *dm) {
     }
     if (o->json) {
         sbuf b = { 0 };
-        sb_printf(&b, "{\n  \"format\": \"pktito-speakers/2\",\n  ");
+        sb_printf(&b, "{\n  \"format\": \"piquito-speakers/1\",\n  ");
         json_made(&b, NULL, dm, ",\n  ");
         sb_printf(&b, ",\n  \"file\": ");
         sb_name(&b, base_name(o->in));

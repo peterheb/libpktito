@@ -1,5 +1,5 @@
 {
-  "format": "pktito/2",
+  "format": "piquito/1",
   "models": {"recognizer": {"name": "parakeet-tdt-0.6b-v2", "id": "c5c98afb3510492a98ca8b9f5a311b65bfecb40857b6fd834df2eb0d872146ba", "family": "parakeet-tdt"}},
   "file": "test.wav",
   "duration": 60,

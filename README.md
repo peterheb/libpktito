@@ -1360,7 +1360,7 @@ With `--json`, the document names the `diarizer` and lists the
 (below, "JSON"): a turn is a run of sentences with one speaker.
 `pktito-c speakers` prints the diarizer's answer alone, with no
 transcript: each speaker's stretches of speech, a line each, the start and
-end in seconds and the speaker; with `--json`, a `pktito-speakers/2`
+end in seconds and the speaker; with `--json`, a `piquito-speakers/1`
 document, the stretches under `speech` (below, "JSON"). `pktito-c probs` with the diarizer's `-m`
 prints the probabilities themselves, a line each 10 ms.
 
@@ -1428,15 +1428,16 @@ that fetches it.
 
 ## JSON
 
-`--json` writes a file's transcript as one document, `pktito/2`
-(docs/API-1.0.md has why it is shaped so; pktito-cli's `-f json` and the
+`--json` writes a file's transcript as one document, `piquito/1`
+(docs/API-1.0.md has why it is shaped so; it follows `pktito/1`, the
+name's change starting the count again; pktito-cli's `-f json` and the
 desktop and Android apps write `pktito/1`, the document before it, until
 they move). Here is tests/data/conv2.wav's, with v2 and the diarizer, cut
 short:
 
 ```json
 {
-  "format": "pktito/2",
+  "format": "piquito/1",
   "engine": {"version": "0.9.9"},
   "models": {"recognizer": {"name": "parakeet-tdt-0.6b-v2", "id": "c5c98afb…", "family": "parakeet-tdt"}, "diarizer": {"name": "Nemotron-3-Diarization", "id": "7c8bf…", "family": "sortformer"}},
   "file": "conv2.wav",
@@ -1516,7 +1517,7 @@ is the same on every machine and every run of one release, so that check-c
 compares test.wav's byte for byte, but for the `engine` line. Several files give
 `{"files": [...]}`, a document each, and with `-v` the whole run's `run`
 after the list. `--stream --json` is not this document but lines: first
-`{"format": "pktito-stream/2", "engine", "models", "asked"}`, then one a
+`{"format": "piquito-stream/1", "engine", "models", "asked"}`, then one a
 pause, as it comes: `{"start", "end", "text"}`.
 
 A file's name is written as UTF-8, with U+FFFD for the bytes of one that

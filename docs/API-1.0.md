@@ -162,11 +162,15 @@ size that happens to differ.
   so a new family is a converter and a binder, not an edit to every `if
 (arch ==`.
 
-## The JSON document, "pktito/2"
+## The JSON document, "piquito/1"
+
+It follows pktito/1. The product is Piquito from 1.0, and the name's
+change starts the count again: piquito/1 is the second shape, and
+piquito-stream/1 and piquito-speakers/1 go with it.
 
 ```json
 {
-  "format": "pktito/2",
+  "format": "piquito/1",
   "engine": {"version": "1.0.0"},
   "file": "talk.wav", "duration": 60.0,
   "models": {
@@ -196,9 +200,9 @@ and segment's where a model tells it; `times`, how fine the times are and
 where they came from, with `"from": null` and no `start`/`end` where a
 model has none; a chunk's `tokens` under -v alone, each `{"id", "start",
 "end"}` with `"bytes"` in hex where a piece is not UTF-8 alone. `--stream
---json` begins with a line `{"format": "pktito-stream/2", "models": ...,
+--json` begins with a line `{"format": "piquito-stream/1", "models": ...,
 "asked": ...}` before its stretches. `pktito-c speakers --json` is
-"pktito-speakers/2", its own name for its own shape.
+"piquito-speakers/1", its own name for its own shape.
 
 ## Text that is not European
 
@@ -346,7 +350,7 @@ ask, &heard)`, `pk_asr_run_chunks`, `pk_steps_put` and each
   engine (`pk_ftok`).
 - `pk_sentences`, `pk_captions` and `pk_language_guess` on words;
   `pk_speakers` without a frame.
-- "pktito/2", "pktito-stream/2" and "pktito-speakers/2" from pktito-c.
+- "piquito/1", "piquito-stream/1" and "piquito-speakers/1" from pktito-c.
 
 Against the sketch above, as built:
 
@@ -400,7 +404,7 @@ Against the sketch above, as built:
 ## Order of work
 
 1. `pk_model_caps`, `pk_ask`, `pk_heard`; Cohere inside `pk_asr`;
-   `pk_transcribe_defaults` per model; the CLI one path; pktito/2.
+   `pk_transcribe_defaults` per model; the CLI one path; piquito/1.
 2. Sentences, captions and the language guess on text and words; CJK
    sentence ends and caption lines.
 3. The file: metadata required, tensor and piece types as above, caps as
