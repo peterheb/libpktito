@@ -281,11 +281,26 @@ static int allowed_cores(long *cpu, int max) {
     return n;
 }
 
-/* A core's speed as the system gives it: cpu_capacity, else the cpufreq
- * maximum. -1 where it does not say. */
-static long core_speed(long cpu) {
-    const long s = sysfs_long(cpu, "cpu_capacity");
-    return s >= 0 ? s : sysfs_long(cpu, "cpufreq/cpuinfo_max_freq");
+/* The n cores' speeds as the system gives them: cpu_capacity, and the
+ * cpufreq maximum where there is none or it is every core's the same. An
+ * i9-12900HK under Linux 7.0 says 1024 for each of its twenty CPUs, P and
+ * E alike, and 5.0, 4.9 and 3.8 GHz for their maxima (2026-12-08); under
+ * the kernels before it had no cpu_capacity at all. 0, or -1 where a core
+ * says neither. */
+static int core_speeds(const long *cpu, int n, long *speed) {
+    int said = 1, differ = 0;
+    for (int i = 0; i < n; i++) {
+        said &= (speed[i] = sysfs_long(cpu[i], "cpu_capacity")) >= 0;
+        differ |= speed[i] != speed[0];
+    }
+    if (said && differ)
+        return 0;
+    long freq[1024];
+    for (int i = 0; i < n && i < 1024; i++)
+        if ((freq[i] = sysfs_long(cpu[i], "cpufreq/cpuinfo_max_freq")) < 0)
+            return said ? 0 : -1;           /* one kind, by the capacity it says, or nothing said */
+    memcpy(speed, freq, (size_t)(n < 1024 ? n : 1024) * sizeof *speed);
+    return 0;
 }
 
 /* Of allowed_cores's, the fastest kind's (pk_os_fast_cores says which):
@@ -294,13 +309,10 @@ static long core_speed(long cpu) {
 static int fast_cpus(cpu_set_t *fast, int *cores) {
     long cpu[1024], speed[1024], top = 0;
     int n = *cores = allowed_cores(cpu, 1024);
-    for (int i = 0; i < n; i++) {
-        const long s = core_speed(cpu[i]);
-        if (s < 0)
-            return 0;
-        speed[i] = s;
-        top = s > top ? s : top;
-    }
+    if (core_speeds(cpu, n, speed))
+        return 0;
+    for (int i = 0; i < n; i++)
+        top = speed[i] > top ? speed[i] : top;
     int k = 0;
     CPU_ZERO(fast);
     for (int i = 0; i < n; i++)
@@ -427,11 +439,10 @@ int pk_os_cores_but_slowest(void) {
 #ifdef __linux__
     long cpu[1024], speed[1024], low = 0;
     int n = allowed_cores(cpu, 1024), k = 0;
-    for (int i = 0; i < n; i++) {
-        if ((speed[i] = core_speed(cpu[i])) < 0)
-            return pk_os_cores();
+    if (core_speeds(cpu, n, speed))
+        return pk_os_cores();
+    for (int i = 0; i < n; i++)
         low = i == 0 || speed[i] < low ? speed[i] : low;
-    }
     for (int i = 0; i < n; i++)
         k += speed[i] * 10 > low * 11;
     if (k > 0)

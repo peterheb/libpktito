@@ -10,6 +10,9 @@
  * margin, is the transcript's; too few words, or no clear winner, is no
  * answer, and the English rules stay off as they were.
  *
+ * Five more are told by their writing alone (by_script, below), which the
+ * 25 are not: all of those are Latin, Greek or Cyrillic.
+ *
  * Integers throughout, so a transcript has the same language on every
  * machine. tests/langcheck.c has the measurements that set LANG_MIN_WORDS
  * and the margin.
@@ -146,7 +149,7 @@ static long entry(const char *w) {
 
 /* Each language's score for words [0, n), into score[LANG_N], weighted or
  * every common word 100; the number of words, punctuation alone not one. */
-static size_t scores(const pk_capword *w, size_t n, int weighted, int64_t *score) {
+static size_t scores(const pk_tword *w, size_t n, int weighted, int64_t *score) {
     memset(score, 0, LANG_N * sizeof *score);
     size_t words = 0;
     char buf[WORD_MAX];
@@ -177,7 +180,63 @@ static int winner(const int64_t *score, size_t words, int64_t margin) {
     return (int)best;
 }
 
-const char *pk_language(const pk_capword *w, size_t n) {
+/* A language told by its writing alone, of those Cohere Transcribe writes
+ * and the 25 do not: Japanese by its kana, Chinese by Chinese characters
+ * with none, Korean by Hangul, Arabic by its letters, and Vietnamese by
+ * the vowels no other of them writes (ơ ư and the ones with a tone mark,
+ * U+1EA0 to U+1EF9), in a fifth of its words at the least. NULL for any
+ * other text, or fewer than LANG_MIN_WORDS of the letters that tell.
+ *
+ * Of the 707 transcripts of FLEURS's dev sets in the five, 703 are told
+ * and none wrongly (a Chinese one and three Vietnamese of a few words are
+ * no answer), and of the 1278 in nine of the 25 none is told
+ * (tests/langcheck --scripts, 2026-12-08). In Cohere nano's transcripts
+ * of 60 recordings a language, the Vietnamese vowels are in 29% of a
+ * recording's words at the least (52% at the median), and kana are 43% to
+ * 82% of a Japanese recording's kana and Chinese characters. */
+static const char *by_script(const pk_tword *w, size_t n) {
+    size_t kana = 0, han = 0, hangul = 0, arabic = 0, other = 0, viet = 0, words = 0;
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char *s = (const unsigned char *)(w[i].text ? w[i].text : "");
+        size_t len, left = strlen((const char *)s);
+        int tone = 0, letters = 0;
+        for (; left; s += len, left -= len) {
+            const uint32_t c = utf8(s, left, &len);
+            if ((c >= 0x3041 && c <= 0x30FF && c != 0x30FB) || (c >= 0x31F0 && c <= 0x31FF))
+                kana++;
+            else if ((c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)
+                     || (c >= 0x20000 && c <= 0x3FFFD))
+                han++;
+            else if ((c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x1100 && c <= 0x11FF))
+                hangul++;
+            else if ((c >= 0x620 && c <= 0x64A) || (c >= 0x671 && c <= 0x6D3))
+                arabic++;
+            else if (c >= 0x80 || ((c | 32) >= 'a' && (c | 32) <= 'z')) {
+                if (!punct(c))
+                    other++, letters++;
+                tone |= (c >= 0x1EA0 && c <= 0x1EF9) || c == 0x1A0 || c == 0x1A1 || c == 0x1AF || c == 0x1B0;
+            }
+        }
+        words += letters > 0;
+        viet += tone;
+    }
+    const size_t cjk = kana + han;
+    if (cjk + hangul + arabic > other) {
+        if (cjk + hangul + arabic < LANG_MIN_WORDS)
+            return NULL;
+        if (hangul >= cjk && hangul >= arabic)
+            return "ko";
+        if (arabic >= cjk)
+            return "ar";
+        return 10 * kana >= cjk ? "ja" : "zh";      /* a tenth kana at the least */
+    }
+    return words >= LANG_MIN_WORDS && 5 * viet >= words ? "vi" : NULL;
+}
+
+const char *pk_language_guess(const pk_tword *w, size_t n) {
+    const char *told = by_script(w, n);
+    if (told)
+        return told;
     int64_t score[LANG_N];
     int l = winner(score, scores(w, n, 1, score), LANG_MARGIN);
     return l < 0 ? NULL : PK_LANG_CODES[l];

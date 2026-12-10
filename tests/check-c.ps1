@@ -31,6 +31,7 @@ Set-Location (Split-Path $PSScriptRoot)
 $tiny = 'tests\data\tiny.pkf'
 $tinydiar = 'tests\data\tiny-diar.pkf'
 $tinyembed = 'tests\data\tiny-embed.pkf'
+$tinycohere = 'tests\data\tiny-cohere.pkf'
 
 function run([string]$cmd) {
     $cmd
@@ -46,6 +47,7 @@ run 'tests\q8check.exe'
 run "tests\pkfcheck.exe $tiny tests\pkfcheck.wav"
 run "tests\pkfcheck.exe $tinydiar"
 run "tests\pkfcheck.exe $tinyembed"
+run "tests\pkfcheck.exe $tinycohere"
 run 'tests\wavcheck.exe tests\wavcheck.tmp'
 run "tests\pathcheck.exe $tiny"
 run 'tests\capcheck.exe'
@@ -134,6 +136,17 @@ if (-not $Embed -or -not (Test-Path $Embed)) { "test.wav: no $Embed - skipped" }
     "test.wav: B4's embedding of 4 s is ref's"
 }
 Remove-Item tests\e.out
+
+# a Cohere Transcribe 2 model's words and their times, in the JSON document: the tiny
+# model's, ref's bytes on one thread and on every core
+foreach ($t in '', '-t 1 ') {
+    cmd /c "pktito-c.exe $t-m $tinycohere --json tests\data\test.wav > tests\c.out"
+    if (-not (same tests\c.out tests\data\test.tiny-cohere.json)) {
+        "pktito-c: FAIL - the tiny Cohere model's differ from tests\data\test.tiny-cohere.json"; exit 1
+    }
+}
+"pktito-c: the tiny Cohere model's words and times are ref's"
+Remove-Item tests\c.out
 
 cmd /c "pktito-c.exe probs -m `"$Model`" tests\data\test.wav > tests\probs.out"
 if (-not (same tests\probs.out tests\data\test.probs.txt)) {

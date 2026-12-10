@@ -1,7 +1,11 @@
 /* Probabilities to speech segments: Silero's two state machines, ported.
  *
  * pk_segments is get_speech_timestamps_from_probs and pk_vad_iter_step is
- * VADIterator.__call__, both from silero_vad/utils_vad.py at v6.2.3, line
+ * VADIterator.__call__, both from silero_vad/utils_vad.py as it is on
+ * Silero's master at 446da2a (2026-11-26), which is past its v6.2.3 tag by
+ * the iterator's neg_threshold and by two fixes: speech that goes on
+ * across a cut forced at max_speech stays in the next segment (#813), and
+ * a start's pad stops at the end before it. Line
  * for line: vadito's port (core/segment.c there), renamed. The port is
  * literal on purpose. These are what a Silero user's timestamps come out
  * of, so an answer that differs by one frame is a different answer, and
@@ -132,8 +136,15 @@ int pk_segs_step(pk_segs *s, float p, pk_seg out[2]) {
         } else {
             put(out, &count, s->cur_start, cur_sample);
             s->cur = 0;
+            /* a cut inside a pause waits for speech to return; where speech
+             * goes on, the next chunk starts at the cut */
+            if (s->temp_end || prob < s->neg) {
+                s->triggered = 0;
+            } else {
+                s->cur = 1;
+                s->cur_start = cur_sample;
+            }
             s->prev_end = s->next_start = s->temp_end = 0;
-            s->triggered = 0;
             s->n_possible = 0;
             return count;
         }
@@ -287,6 +298,7 @@ void pk_vad_iter_init(pk_vad_iter *it, int rate, const pk_seg_params *p) {
     it->triggered = 0;
     it->temp_end = 0;
     it->current_sample = 0;
+    it->last_speech_end = 0;
 }
 
 int pk_vad_iter_step(pk_vad_iter *it, float prob, int64_t *at) {
@@ -298,8 +310,9 @@ int pk_vad_iter_step(pk_vad_iter *it, float prob, int64_t *at) {
 
     if (pr >= it->threshold && !it->triggered) {
         it->triggered = 1;
+        /* the pad before a start never reaches back past the last end */
         double start = it->current_sample - it->speech_pad_samples - it->frame;
-        *at = start > 0 ? (int64_t)start : 0;
+        *at = (int64_t)(start > it->last_speech_end ? start : it->last_speech_end);
         return PK_VAD_START;
     }
 
@@ -308,7 +321,8 @@ int pk_vad_iter_step(pk_vad_iter *it, float prob, int64_t *at) {
             it->temp_end = it->current_sample;
         if (it->current_sample - it->temp_end < it->min_silence_samples)
             return PK_VAD_NONE;
-        *at = (int64_t)(it->temp_end + it->speech_pad_samples - it->frame);
+        it->last_speech_end = it->temp_end + it->speech_pad_samples - it->frame;
+        *at = (int64_t)it->last_speech_end;
         it->temp_end = 0;
         it->triggered = 0;
         return PK_VAD_END;

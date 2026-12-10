@@ -151,7 +151,8 @@ endif
 INC := -Icore -Ibackend -Inpu -Igpu
 LIB_SRC := core/model.c core/env.c core/os.c core/pool.c core/passes.c core/mel.c core/encoder.c core/diar.c core/speakers.c core/hold.c core/decoder.c \
            core/tokens.c core/asr.c core/transcribe.c core/vad.c core/segment.c core/wav.c core/resample.c core/captions.c core/sentences.c \
-           core/language.c core/embed.c core/voices.c gpu/gpu.c
+           core/language.c core/embed.c core/voices.c gpu/gpu.c \
+           core/cohere.c core/cohere_encoder.c core/cohere_decoder.c core/cohere_align.c
 BACK_OBJ := $(foreach b,$(BACKENDS) ref,backend/$(b)/kernels.o) backend/kernels.o
 LIB_OBJ := $(LIB_SRC:.c=.o) $(BACK_OBJ)
 HAVE := $(foreach b,$(BACKENDS),-DPK_HAVE_$(subst -,_,$(b)))
@@ -205,7 +206,7 @@ npu/qnn.pic.o: npu/qnn.c
 IS_ANDROID := $(findstring android,$(shell $(CC) -dumpmachine 2>/dev/null))
 VULKAN ?= $(if $(or $(filter Darwin,$(UNAME_S)),$(IS_ANDROID)),0,1)
 ifeq ($(VULKAN),1)
-  LIB_OBJ += gpu/vk_device.o gpu/vk_parakeet.o gpu/vk_diar.o
+  LIB_OBJ += gpu/vk_device.o gpu/vk_parakeet.o gpu/vk_diar.o gpu/vk_cohere.o
   CFLAGS  += -DPK_VULKAN
   ifeq ($(filter MINGW% MSYS% UCRT% CLANG% Darwin,$(UNAME_S)),)
     LDLIBS += -ldl
@@ -291,7 +292,8 @@ MODEL ?= models/parakeet-tdt-0.6b-v2.pkf
 TINY  := tests/data/tiny.pkf
 TINY_DIAR := tests/data/tiny-diar.pkf
 TINY_EMBED := tests/data/tiny-embed.pkf
-TESTS := tests/kcheck tests/vkcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
+TINY_COHERE := tests/data/tiny-cohere.pkf
+TESTS := tests/cocheck tests/kcheck tests/vkcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
          tests/chunkcheck tests/pathcheck tests/transcheck tests/growcheck tests/holdcheck tests/gpucheck tests/sentcheck tests/streamcheck \
          tests/editioncheck tests/voicecheck
 BENCHES := tests/q8bench tests/gemmbench tests/spinbench
@@ -309,6 +311,8 @@ tests/mathcheck: tests/mathcheck.c core/vmath.h
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/mathcheck.c $(LDLIBS)
 tests/pkfcheck: tests/pkfcheck.c $(LIB_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/pkfcheck.c $(LIB_OBJ) $(LDLIBS)
+tests/cocheck: tests/cocheck.c $(LIB_OBJ)
+	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/cocheck.c $(LIB_OBJ) $(LDLIBS)
 tests/chunkcheck: tests/chunkcheck.c $(LIB_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/chunkcheck.c $(LIB_OBJ) $(LDLIBS)
 tests/growcheck: tests/growcheck.c $(LIB_OBJ)
@@ -399,7 +403,10 @@ tests/segcheck: tests/segcheck.c core/segment.o
 	$(CC) $(CFLAGS) $(INC) -o $@ tests/segcheck.c core/segment.o $(LDLIBS)
 tests/rscheck: tests/rscheck.c core/resample.o core/os.o $(BACK_OBJ)
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/rscheck.c core/resample.o core/os.o $(BACK_OBJ) $(LDLIBS)
-check-python: pktito-c $(PYTESTS)
+# transformers' float32 tokens for the nano checkpoint, no dither
+# (tools/cohere_golden.py --dither 0), over ls200 and five FLEURS sets
+COHERE_GOLDEN ?= models/corpus/cohere-nano-nodither.jsonl
+check-python: pktito-c $(PYTESTS) tests/cocheck
 	@$(PYTHON) tools/catalog.py --check || exit 1
 	@if [ -n "$(SILERO)" ]; then SILERO=$(SILERO) $(PYNEMO) -W ignore tests/segcheck.py tests/segcheck || exit 1; \
 	else echo "segcheck: no silero-vad checkout in $(SRC) - skipped"; fi
@@ -416,6 +423,10 @@ check-python: pktito-c $(PYTESTS)
 	  $(PYTHON) tests/wercheck.py ./pktito-c models/parakeet-tdt-0.6b-v3.pkf models/corpus/fleurs-*_* \
 	    --against models/corpus/qc-v3-fleurs.json || exit 1; \
 	else echo "wercheck: no models/corpus/fleurs-* - skipped"; fi
+	@if [ -f $(COHERE_GOLDEN) ] && [ -f models/cohere-transcribe-2.0-nano.pkf ]; then \
+	  $(PYTHON) tools/cohere_quantcheck.py $(COHERE_GOLDEN) models/cohere-transcribe-2.0-nano.pkf \
+	    --changed-at-most 14 || exit 1; \
+	else echo "cohere_quantcheck: no $(COHERE_GOLDEN) or models/cohere-transcribe-2.0-nano.pkf - skipped"; fi
 
 check: check-c check-python
 
@@ -441,6 +452,7 @@ check-sanitize: $(if $(filter 1,$(ANE)),tests/ane-san.o)
 	ASAN_OPTIONS=detect_leaks=0 ./tests/pkfcheck-san $(TINY)
 	ASAN_OPTIONS=detect_leaks=0 ./tests/pkfcheck-san $(TINY_DIAR)
 	ASAN_OPTIONS=detect_leaks=0 ./tests/pkfcheck-san $(TINY_EMBED)
+	ASAN_OPTIONS=detect_leaks=0 ./tests/pkfcheck-san $(TINY_COHERE)
 	ASAN_OPTIONS=detect_leaks=0 ./tests/wavcheck-san tests/wavcheck.tmp
 
 # The thread pool and every pass split over it, under ThreadSanitizer: a
@@ -543,6 +555,7 @@ fuzz-corpus: $(FUZZ_DIR)/seeds
 	mkdir -p $(foreach f,$(FUZZ_NAMES),$(FUZZ_CORPUS)/$(f))
 	cp $(TINY) $(FUZZ_CORPUS)/pkf_bytes/tiny.pkf
 	cp $(TINY_DIAR) $(FUZZ_CORPUS)/pkf_bytes/tiny-diar.pkf
+	cp $(TINY_COHERE) $(FUZZ_CORPUS)/pkf_bytes/tiny-cohere.pkf
 	$(FUZZ_DIR)/seeds $(FUZZ_CORPUS)
 
 fuzz: $(FUZZ_BINS) fuzz-corpus

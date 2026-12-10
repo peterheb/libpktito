@@ -10,6 +10,10 @@ MODEL=${MODEL:-models/parakeet-tdt-0.6b-v2.pkf}
 TINY=tests/data/tiny.pkf
 TINY_DIAR=tests/data/tiny-diar.pkf
 TINY_EMBED=tests/data/tiny-embed.pkf
+TINY_COHERE=tests/data/tiny-cohere.pkf
+# A --json document without the one line a release changes, the engine's
+# version: what tests/data's documents are kept as
+doc() { grep -v '^  "engine": '; }
 
 run() {
     echo "$*"
@@ -22,12 +26,15 @@ run ./tests/q8check
 run ./tests/pkfcheck $TINY tests/pkfcheck.wav
 run ./tests/pkfcheck $TINY_DIAR
 run ./tests/pkfcheck $TINY_EMBED
+run ./tests/pkfcheck $TINY_COHERE
 run ./tests/wavcheck tests/wavcheck.tmp
 run ./tests/pathcheck $TINY
 run ./tests/capcheck
 run ./tests/langcheck
 run ./tests/editioncheck tests/editions.tsv
 run ./tests/editioncheck tests/editions-rules.tsv
+run ./tests/editioncheck --best tests/best.tsv
+run ./tests/editioncheck --best-rules tests/best-rules.tsv
 run ./tests/chunkcheck
 run env PKTITO_GPU=0 ./tests/transcheck "$MODEL" tests/data/test.wav
 run env PKTITO_GPU=0 ./tests/growcheck "$MODEL" tests/data/test.wav
@@ -90,12 +97,38 @@ else
     && echo "test.wav: B4's embedding of 4 s is ref's" \
     || { echo "test.wav: FAIL - B4's embedding differs from tests/data/test.b4.txt"; exit 1; }
 fi
+# A Cohere Transcribe 2 model's words and their times, in the JSON document: the
+# tiny model's (its odd shapes), and nano's, each the bytes ref wrote, on
+# every thread and on one
+./pktito-c -m $TINY_COHERE --json tests/data/test.wav | doc | cmp -s - tests/data/test.tiny-cohere.json \
+  && ./pktito-c -t 1 -m $TINY_COHERE --json tests/data/test.wav | doc | cmp -s - tests/data/test.tiny-cohere.json \
+  && ./pktito-c -m $TINY_COHERE tests/data/test.wav tests/data/test.wav > /dev/null \
+  && echo "pktito-c: the tiny Cohere model's words and times are ref's" \
+  || { echo "pktito-c: FAIL - the tiny Cohere model's differ from tests/data/test.tiny-cohere.json"; exit 1; }
+f=models/cohere-transcribe-2.0-nano.pkf
+if [ ! -f $f ]; then echo "test.wav: no $f - skipped"
+else
+  ./pktito-c --cpu -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
+    && ./pktito-c --cpu -t 1 -m $f --json tests/data/test.wav | doc | cmp -s - tests/data/test.cohere-nano.json \
+    && echo "test.wav: Cohere nano's document is ref's, every word and time" \
+    || { echo "test.wav: FAIL - Cohere nano's subtitles differ from tests/data/test.cohere-nano.json"; exit 1; }
+  # Words of text without spaces, from nano's own tokens for two of FLEURS's
+  # recordings: a Chinese one with characters in byte pieces (采 阻 宗 增), a
+  # Japanese one with marks inside a name (・); "+" joins two with no space
+  zh="13764 15625 14996 15510 14996 16068 13784 10075 14052 14304 14774 15984 14365 14251 14188 15883 15846 15997 488 390 390 14493 13977 15036 14345 14220 15028 14304 15487 488 407 442 14981 484 429 406 15647 15739 15458 13895 14097 15162 484 417 413 14977 13977 15937 14465 15237 14818 14681 15769 15895 13859"
+  ja="13764 14379 14247 2125 14923 13909 1992 14160 14652 13904 15088 14246 8157 13916 13895 14227 14508 9056 14580 14227 14402 14391 13867 14951 14820 13906 14357 14298 14402 13998 14580 487 384 405 14984 13944 485 396 422 14463 2443 13859"
+  want="报+告+总+告+称,+没有+人+能+保+证+目+前+在+伊+拉+克+采+取+的+任+何+行+动+能+够+阻+止+宗+派+战+争、+不+断+增+长+的+暴+力+或+走+向+混+乱。
+全+国+から+集+ま+った+有+名+な+歌+手+たち+が、+シ+ュ+リー・+シ+ャ+ム+の+足+元+に+バ+ジ+ャ+ン・+聖+火+を+捧+げ+ました。"
+  [ "$(printf '%s\n%s\n' "$zh" "$ja" | ./tests/cocheck $f --words)" = "$want" ] \
+    && echo "cocheck: Chinese and Japanese tokens make whole words, their marks with them" \
+    || { echo "cocheck: FAIL - nano's Chinese and Japanese words differ"; exit 1; }
+fi
 for v in v2 v3; do f=models/parakeet-tdt-0.6b-$v.pkf
   if [ ! -f $f ]; then echo "test.wav: no $f - skipped"; continue; fi
-  ./pktito-c --cpu --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.json \
+  ./pktito-c --cpu --json -m $f tests/data/test.wav | doc | cmp -s - tests/data/test.$v.json \
     && echo "test.wav: $v transcript is ref's, every token and time" \
     || { echo "test.wav: FAIL - $v transcript differs from tests/data/test.$v.json"; exit 1; }
-  ./pktito-c --cpu --fast --json -m $f tests/data/test.wav | cmp -s - tests/data/test.$v.fast.json \
+  ./pktito-c --cpu --fast --json -m $f tests/data/test.wav | doc | cmp -s - tests/data/test.$v.fast.json \
     && echo "test.wav: $v transcript in the fast mode is ref's" \
     || { echo "test.wav: FAIL - $v --fast transcript differs from tests/data/test.$v.fast.json"; exit 1; }
 done
@@ -145,6 +178,25 @@ rc 1 env PKTITO_GPU=0 ./pktito-c --gpu -m "$MODEL" tests/data/test.wav
 [ "$has_gpu" = 0 ] || PKTITO_GPU=0 ./pktito-c --gpu -m "$MODEL" tests/data/test.wav 2>&1 | grep -q 'PKTITO_GPU=0' \
   || { echo "pktito-c: FAIL - PKTITO_GPU=0 --gpu did not name the variable"; exit 1; }
 echo "pktito-c: ends 2 for a command line it cannot act on and 1 for a run that failed; PKTITO_GPU=0 keeps --gpu off the GPU"
+
+# With both of NVIDIA's recognizers in models/ and no -m, --language picks
+# the catalog's best for it of the files found (ed_best: tests/best.tsv
+# says v2 for English and Ultra for German, v3 where models/ has no Ultra;
+# Cohere nano, a fill model, for Japanese and German where models/ has it,
+# no model for Japanese where it has not), and nothing else does.
+if [ -f models/parakeet-tdt-0.6b-v2.pkf ] && [ -f models/parakeet-tdt-0.6b-v3.pkf ] && [ -z "${PKTITO_MODEL:-}" ]; then
+  german=parakeet-tdt-0.6b-v3
+  [ ! -f models/parakeet-ultra.pkf ] || german=parakeet-ultra
+  japanese=
+  [ ! -f models/cohere-transcribe-2.0-nano.pkf ] || japanese=cohere-transcribe-2.0-nano german=cohere-transcribe-2.0-nano
+  picked() { ./pktito-c info $1 2>/dev/null | sed -n 's/^model  *\([^,]*\),.*/\1/p'; }
+  [ "$(picked "--language en")" = parakeet-tdt-0.6b-v2 ] && [ "$(picked "--language de")" = "$german" ] \
+    && [ -z "$(picked "")" ] && [ "$(picked "--language ja")" = "$japanese" ] \
+    || { echo "pktito-c: --language does not pick the model tests/best.tsv says"; exit 1; }
+  ./pktito-c --language en tests/data/test.wav > /dev/null 2>&1 \
+    || { echo "pktito-c: --language en, with two models: the run failed"; exit 1; }
+  echo "pktito-c: with two models and no -m, --language picks the one measured best for it"
+fi
 # the speaker embedder has the CPU's path alone: embed, and bench with its model, take --cpu
 # and refuse --gpu and --npu, and every option that is a transcript's; --at and --seconds are
 # its own, refused of a transcript and of bench with a recognizer's model; a model of the
@@ -197,6 +249,18 @@ if [ "$gpu_runs" = 1 ]; then
     && [ "$gdiff" -le 8 ] \
     && echo "test.wav: --gpu stable 3/3 and within CPU ref ($gdiff word lines)" \
     || { rm -f $g-*; echo "test.wav: FAIL - --gpu transcript unstable or diverged from CPU"; exit 1; }
+  cf=models/cohere-transcribe-2.0-nano.pkf
+  if [ -f "$cf" ]; then
+    ./pktito-c --cpu -m "$cf" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-ccpu.w \
+      && ./pktito-c --gpu --json -m "$cf" tests/data/test.wav > $g-cg1.json \
+      && ./pktito-c --gpu --json -m "$cf" tests/data/test.wav > $g-cg2.json && cmp -s $g-cg1.json $g-cg2.json \
+      && ./pktito-c --gpu --json -m "$cf" tests/data/test.wav > $g-cg3.json && cmp -s $g-cg1.json $g-cg3.json \
+      && ./pktito-c --gpu -m "$cf" tests/data/test.wav | tr -s ' \t\r\n' '\n' > $g-cgpu.w \
+      && cgdiff=$(diff -u $g-ccpu.w $g-cgpu.w | grep -c '^[+-][^+-]' || true) \
+      && [ "$cgdiff" -le 8 ] \
+      && echo "test.wav: Cohere nano --gpu stable 3/3 and within CPU ref ($cgdiff word lines)" \
+      || { rm -f $g-*; echo "test.wav: FAIL - Cohere nano --gpu transcript unstable or diverged from CPU"; exit 1; }
+  fi
 fi
 rm -f $g-*
 # a minute of two LibriSpeech readers in conversation: the diarizer's
@@ -241,7 +305,7 @@ else
   f=models/parakeet-tdt-0.6b-v2.pkf
   if [ ! -f $f ]; then echo "conv2.wav: no $f - skipped"
   else
-    ./pktito-c --cpu --speakers --json -m $f --diarizer $d tests/data/conv2.wav | cmp -s - tests/data/conv2.v2.json \
+    ./pktito-c --cpu --speakers --json -m $f --diarizer $d tests/data/conv2.wav | doc | cmp -s - tests/data/conv2.v2.json \
       && echo "conv2.wav: v2 transcript's words and speakers are ref's" \
       || { echo "conv2.wav: FAIL - v2 --speakers transcript differs from tests/data/conv2.v2.json"; exit 1; }
     for x in txt srt vtt; do o=; [ $x = txt ] || o=--$x

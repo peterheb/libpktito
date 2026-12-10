@@ -11,8 +11,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct pk_gpu_asr  pk_gpu_asr;
-typedef struct pk_gpu_diar pk_gpu_diar;
+typedef struct pk_gpu_asr    pk_gpu_asr;
+typedef struct pk_gpu_diar   pk_gpu_diar;
+typedef struct pk_gpu_cohere pk_gpu_cohere;
 
 /* Machine-level probe (lazy, cached once per process). */
 void pk_gpu_probe(pk_gpu_info *out);
@@ -53,5 +54,22 @@ int          pk_gpu_diar_info(const pk_gpu_diar *g, pk_gpu_info *out);
 /* in[T][D] (stacked cache + FIFO + chunk) -> prob_out[U*T][S].
  * Returns 0 on success, -1 on fallback (caller runs CPU diarizer). */
 int          pk_gpu_diar_step(pk_gpu_diar *g, const float *in, uint32_t T, float *prob_out);
+
+/* Cohere Transcribe 2 FastConformer encoder on GPU (subsampling + all layers +
+ * optional alignment taps hc/hb + final RMSNorm). */
+pk_gpu_cohere *pk_gpu_cohere_open(const pk_model *m, int mode, pk_gpu_info *info_out);
+void           pk_gpu_cohere_free(pk_gpu_cohere *g);
+int            pk_gpu_cohere_info(const pk_gpu_cohere *g, pk_gpu_info *out);
+/* feat[T0][n_mels] -> x_out[T3][d_model], optional hc_out/hb_out[T3][d_model].
+ * Returns T3 on success, 0 on fallback. */
+uint32_t       pk_gpu_cohere_encode(pk_gpu_cohere *g, const float *feat, uint32_t T0,
+                                    float *x_out, float *hc_out, float *hb_out);
+/* Batched Cohere encoder over B (1..4) chunks. hc_outs/hb_outs may be NULL
+ * (or individual entries NULL) when alignment taps are not needed.
+ * Returns 0 on success (filling T3_outs[0..B-1]), -1 on fallback. */
+int            pk_gpu_cohere_encode_batch(pk_gpu_cohere *g, uint32_t B, const float *const *feats,
+                                          const uint32_t *T0s, float *const *x_outs,
+                                          float *const *hc_outs, float *const *hb_outs,
+                                          uint32_t *T3_outs);
 
 #endif /* PK_GPU_H */

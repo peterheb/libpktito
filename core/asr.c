@@ -5,6 +5,7 @@
  * MB of it at Parakeet 0.6B's widths, most of it the encoder's activations.
  */
 #include "asr.h"
+#include "cohere.h"
 #include "env.h"
 #include "gpu.h"
 #include "kernels.h"
@@ -143,6 +144,18 @@ static pk_asr *transcriber(const pk_model *m, int threads) {
 pk_asr *pk_asr_new(const pk_model *m, int threads) {
     if (!m || m->diar || m->embedder)       /* a diarizer's model or an embedder's */
         return NULL;
+    if (m->co) {                            /* its own engine, on its own pool */
+        pk_asr *c = calloc(1, sizeof *c);
+        if (!c || !(c->co = pk_cohere_new(m, threads))) {
+            free(c);
+            return NULL;
+        }
+        c->m = m;
+        c->pool = c->co->pool;
+        c->nth = c->wide = c->fast = pk_cohere_threads(c->co);
+        c->gpu_mode = PK_GPU_MODE_AUTO;
+        return c;
+    }
     pk_asr *a = transcriber(m, threads);
 #ifndef PK_PROFILE                       /* whose stage times are one thread's */
     if (a && a->nth / PK_LANE_THREADS > 1) {
@@ -156,13 +169,16 @@ pk_asr *pk_asr_new(const pk_model *m, int threads) {
     return a;
 }
 
-int pk_asr_threads(const pk_asr *a) { return a->wide; }
+int pk_asr_threads(const pk_asr *a) { return a->co ? pk_cohere_threads(a->co) : a->wide; }
+const pk_model *pk_asr_model(const pk_asr *a) { return a->m; }
 
 void pk_asr_set_fast_mode(pk_asr *a, int on) { a->qb64 = on != 0; }
 
 int pk_asr_ensure_gpu(pk_asr *a) {
     if (!a || a->ane || a->qnn || a->gpu_mode == PK_GPU_MODE_OFF)
         return 0;
+    if (a->co)
+        return pk_cohere_ensure_gpu(a->co);
     if (!a->gpu_tried) {
         a->gpu_tried = 1;
         a->gpu = pk_gpu_asr_open(a->m, a->gpu_mode, &a->gpu_info);
@@ -172,6 +188,10 @@ int pk_asr_ensure_gpu(pk_asr *a) {
 
 void pk_asr_drop_gpu(pk_asr *a, const char *reason) {
     if (!a) return;
+    if (a->co) {
+        pk_cohere_drop_gpu(a->co, reason);
+        return;
+    }
     if (a->gpu) {
         pk_gpu_asr_info(a->gpu, &a->gpu_info);
         pk_gpu_asr_free(a->gpu);
@@ -186,6 +206,10 @@ void pk_asr_drop_gpu(pk_asr *a, const char *reason) {
 int pk_asr_set_gpu(pk_asr *a, int mode) {
     if (!a) return -1;
     if (mode < 0 || mode > 2) return -1;
+    if (a->co) {
+        a->gpu_mode = mode;
+        return pk_cohere_set_gpu(a->co, mode);
+    }
     if (a->gpu_mode != mode) {
         pk_gpu_asr_free(a->gpu);
         a->gpu = NULL;
@@ -209,6 +233,8 @@ int pk_asr_gpu(const pk_asr *a, pk_gpu_info *out) {
         }
         return 0;
     }
+    if (a->co)
+        return pk_cohere_gpu(a->co, out);
     if (a->gpu_mode == PK_GPU_MODE_OFF) {
         if (out) {
             memset(out, 0, sizeof *out);
@@ -241,6 +267,8 @@ int pk_asr_use_ane(pk_asr *a, const char *path, char *err, size_t errlen) {
         return -1;
     pk_ane_free(a->ane);
     a->ane = e;
+    if (a->co)
+        pk_cohere_set_ane(a->co, e);
     return 0;
 #else
     (void)a;
@@ -274,6 +302,8 @@ int pk_asr_use_qnn(pk_asr *a, int on, const char *cache, char *err, size_t errle
         return -1;
     pk_qnn_free(a->qnn);
     a->qnn = e;
+    if (a->co)
+        pk_cohere_set_qnn(a->co, e);
     return 0;
 #else
     (void)a;
@@ -336,6 +366,11 @@ int pk_qnn_chip(char *chip, size_t cap, char *err, size_t errlen) {
 void pk_asr_free(pk_asr *a) {
     if (!a)
         return;
+    pk_hbuf_free(&a->heard);
+    if (a->co) {                            /* the pool is the engine's */
+        pk_cohere_free(a->co);
+        a->pool = NULL;
+    }
     pk_pool_free(a->drive);
     for (int j = 1; a->lane && j < a->lanes; j++)
         pk_asr_free(a->lane[j]);
@@ -416,7 +451,51 @@ static long encode_at(pk_asr *a, const pk_audio *x, const pk_seg *c, float *f) {
     return encode(a, a->pcm, n, f);
 }
 
-long pk_asr_run(pk_asr *a, const float *x, size_t n, const pk_tok **toks) {
+/* What the caller may say of a recording, for the runs after this: 0, or
+ * -1 where the model cannot take it (pk_asr_check says why) */
+int pk_asr_set_ask(pk_asr *a, const pk_ask *ask) {
+    const pk_ask none = { 0 };
+    if (!ask)
+        ask = &none;
+    if (pk_asr_check(a->m, ask, NULL, 0))
+        return -1;
+    a->ask = *ask;
+    a->ask.context = NULL;                  /* no model here takes one yet */
+    if (ask->language) {
+        snprintf(a->ask_language, sizeof a->ask_language, "%s", ask->language);
+        a->ask.language = a->ask_language;
+    }
+    return 0;
+}
+
+/* A Cohere Transcribe model's chunk: its tokens, each with the 10 ms
+ * frame the alignment gives it (core/cohere_align.c), a word's tokens
+ * sharing its span, so that pk_words has the word's own times back */
+static long co_run(pk_asr *a, const float *x, size_t n, const pk_ftok **toks) {
+    pk_cohere_opts o;
+    pk_cohere_defaults(&o);
+    o.language = a->ask.language;
+    o.clean = a->ask.style == PK_STYLE_CLEAN;
+    const uint32_t *ids;
+    const long nt = pk_cohere_run(a->co, x, n, &o, &ids);
+    if (nt < 0 || pk_cohere_align(a->co, &o, ids, (size_t)nt, toks, NULL) < 0)
+        return -1;
+    return nt;
+}
+
+long pk_asr_run(pk_asr *a, const float *x, size_t n, const pk_ask *ask, pk_heard *out) {
+    const pk_ftok *t;
+    if (n > INT32_MAX || pk_asr_set_ask(a, ask))
+        return -1;
+    const long nt = pk_asr_run_f(a, x, n, &t);
+    if (nt < 0 || pk_heard_of(a->m, a->ask.language, t, nt, &a->heard, out))
+        return -1;
+    return nt;
+}
+
+long pk_asr_run_f(pk_asr *a, const float *x, size_t n, const pk_ftok **toks) {
+    if (a->co)
+        return co_run(a, x, n, toks);
     const size_t T0 = pk_mel_frames(a->m, n);
     *toks = a->toks;
     a->ntoks = 0;
@@ -502,7 +581,7 @@ static int chunk_get(const chunk_list *l, size_t i, pk_pool *pool, pk_seg *c) {
 }
 
 typedef struct {
-    pk_tok *t;
+    pk_ftok *t;
     long n;
     int done;
 } lane_out;
@@ -544,7 +623,7 @@ static void give(lanes_run *r) {
 }
 
 /* Chunk i's tokens kept for give: 0, or -1 if memory runs out */
-static int keep(lanes_run *r, size_t i, pk_tok *t, long n) {
+static int keep(lanes_run *r, size_t i, pk_ftok *t, long n) {
     int rc = 0;
     pk_lock_take(r->lock);
     if (i >= r->cap) {
@@ -583,7 +662,7 @@ static void lane_job(void *arg, int item, int thread) {
             break;
         const long Te = has < 0 ? -1 : encode_at(l, r->x, &c, l->fproj[0]);
         const long nt = Te < 0 ? -1 : pk_decode(l, (uint32_t)Te, l->fproj[0], 1);
-        pk_tok *t = nt > 0 ? malloc((size_t)nt * sizeof *t) : NULL;
+        pk_ftok *t = nt > 0 ? malloc((size_t)nt * sizeof *t) : NULL;
         if (nt > 0 && t)
             memcpy(t, l->toks, (size_t)nt * sizeof *t);
         if (nt < 0 || (nt > 0 && !t) || keep(r, i, t, nt)) {
@@ -999,6 +1078,18 @@ static int gpu_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, s
     return rc;
 }
 
+typedef struct {
+    pk_each_fn each;
+    void *arg;
+} co_each_ctx;
+
+static int co_each_cb(void *arg, size_t i, pk_seg seg, const uint32_t *ids, long n_ids,
+                      const pk_ftok *toks, const pk_cohere_word *words, long n_words) {
+    (void)seg, (void)ids, (void)words, (void)n_words;
+    co_each_ctx *e = arg;
+    return e->each(e->arg, i, toks, n_ids, NULL);
+}
+
 int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
                        pk_each_fn each, void *arg) {
     size_t most = 0, longest = 0;   /* feature frames, and samples */
@@ -1006,6 +1097,14 @@ int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
         const size_t len = (size_t)(c[i].end - c[i].start), T0 = pk_mel_frames(a->m, len);
         most = T0 > most ? T0 : most;
         longest = len > longest ? len : longest;
+    }
+    if (a->co) {
+        pk_cohere_opts o;
+        pk_cohere_defaults(&o);
+        o.language = a->ask.language;
+        o.clean = a->ask.style == PK_STYLE_CLEAN;
+        co_each_ctx ctx = { each, arg };
+        return co_run_chunks(a->co, x, c, n, &o, co_each_cb, &ctx);
     }
     if (most > UINT32_MAX / 4 || reserve(a, most) || reserve_pcm(a, longest))
         return -1;
@@ -1036,6 +1135,24 @@ int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
 int pk_run_source_with(pk_asr *a, const pk_audio *x, const pk_chunk_src *src, size_t longest,
                        pk_each_fn each, void *arg) {
     const size_t most = pk_mel_frames(a->m, longest);
+    if (a->co) {
+        if (reserve_pcm(a, longest))
+            return -1;
+        for (size_t i = 0;; i++) {
+            pk_seg c;
+            const int got = src->get(src->arg, i, a->pool, &c);
+            if (got <= 0)
+                return got;
+            const pk_ftok *t;
+            const size_t len = (size_t)(c.end - c.start);
+            const long nt = len > a->pcm_cap || pk_audio_read(x, c.start, a->pcm, len) ? -1 : co_run(a, a->pcm, len, &t);
+            if (nt < 0)
+                return -1;
+            const int rc = each(arg, i, t, nt, NULL);
+            if (rc)
+                return rc;
+        }
+    }
     if (most > UINT32_MAX / 4 || reserve(a, most) || reserve_pcm(a, longest))
         return -1;
     const chunk_list l = { NULL, 0, src };
@@ -1200,20 +1317,24 @@ typedef struct {
     const pk_seg *c;
     size_t n;
     int64_t done, total;
+    pk_asr *a;
 } plain_each;
 
-static int plain(void *arg, size_t i, const pk_tok *t, long nt, float *spare) {
+static int plain(void *arg, size_t i, const pk_ftok *t, long nt, float *spare) {
     (void)spare;
     plain_each *p = arg;
     p->done += p->c[i].end - p->c[i].start;
-    const pk_chunk_out out = { i, p->n, p->c[i], t, nt, 0, p->done, p->total,
-                               pk_frame_of(p->m, p->c[i].start), 0 };
+    pk_chunk_out out = { i, p->n, p->c[i], { 0 }, 0, p->done, p->total, 0 };
+    if (pk_heard_of(p->m, p->a->ask.language, t, nt, &p->a->heard, &out.heard))
+        return -1;
     return p->fn(p->arg, &out) ? 1 : 0;
 }
 
-int pk_asr_run_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, pk_chunk_fn fn,
-                      void *arg) {
-    plain_each p = { fn, arg, a->m, c, n, 0, 0 };
+int pk_asr_run_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, const pk_ask *ask,
+                      pk_chunk_fn fn, void *arg) {
+    if (pk_asr_set_ask(a, ask))
+        return -1;
+    plain_each p = { fn, arg, a->m, c, n, 0, 0, a };
     for (size_t i = 0; i < n; i++)
         p.total += c[i].end - c[i].start;
     pk_turns t;
@@ -1223,11 +1344,6 @@ int pk_asr_run_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, p
     const int rc = pk_run_chunks_with(a, &y, c, n, plain, &p);
     pk_audio_turns_free(&t);
     return rc;
-}
-
-int32_t pk_frame_of(const pk_model *m, int64_t sample) {
-    const int64_t spf = llround(pk_model_frame_seconds(m) * pk_model_rate(m));
-    return (int32_t)((sample + spf / 2) / spf);
 }
 
 long pk_retry_run(pk_asr *a, const float *x, size_t n, float *spare) {

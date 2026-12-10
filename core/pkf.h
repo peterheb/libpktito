@@ -1,15 +1,18 @@
 /* pktito's model file (.pkf): a Parakeet TDT model, its vocabulary, and the
  * Silero VAD that cuts long recordings into its input, in one file, with a
  * table saying where every number in it came from; or a diarizer's, the
- * "sortformer" architecture, or a speaker embedder's, "redimnet2", at the
- * end. Plain C11;
+ * "sortformer" architecture, or a speaker embedder's, "redimnet2", or a
+ * Cohere Transcribe 2 model's, "cohere-asr", each at the end. Plain C11;
  * tools/pktito_tools/pkf.py mirrors these structs and writes the file.
  *
  *   [pk_header]                      256 bytes
  *   [pk_param * n_params]            40 bytes each: the architecture's numbers
  *   [pk_tensor * n_tensors]          96 bytes each
  *   [vocabulary]                     the pieces, see below
- *   [metadata]                       key\0value\0 pairs, UTF-8; may be empty
+ *   [metadata]                       key\0value\0 pairs, UTF-8; may be empty.
+ *                                    `pktito_min`, where a file has it, is
+ *                                    the first release that reads it,
+ *                                    "a.b.c": an older one refuses the file
  *   ... zero pad to 64 ...
  *   [tensor data]                    each tensor 64-byte aligned
  *
@@ -41,6 +44,9 @@
  *          multiply in one instruction, and the shape the A53's SMULL/SADALP
  *          and AVX2's VPMADDUBSW reach in two. rows is a multiple of 16 and
  *          cols of 32.
+ *
+ * PK_I32   int32, little-endian, row-major: a "cohere-asr" file's tables
+ *          (below), each checked value by value when it is bound.
  *
  * ----------------------------------------------------------- vocabulary --
  *
@@ -179,6 +185,99 @@
  *   head.bn.* [2 CF]; head.w [E][2 CF], .b
  *
  * and each q8 tensor's .scale beside it.
+ *
+ * ----------------------------------------------------------- cohere-asr --
+ *
+ * Cohere Transcribe 2 and Transcribe 2 Nano (core/cohere.h, docs/COHERE.md;
+ * tools/pktito_tools/cohere.py writes it): a Conformer encoder with rotary
+ * positions, and a Transformer decoder that reads it through
+ * cross-attention and writes the transcript a token at a time. The same
+ * header, types and tables. Its vocabulary is the tokenizer's pieces by
+ * id, with no punctuation: a prompt's token is a control piece, and a byte
+ * of a character no piece spells (the tokenizer's "<0xNN>") is
+ * PK_PIECE_BYTE, its text that one byte, which alone may be no UTF-8. Its
+ * metadata says its `languages` (the codes a caller may tell it, with
+ * commas), its `license`, its `source_sha256` (the checkpoint's, 64 hex
+ * digits) and `pktito_min`, and a file without one of them is refused.
+ * Its params:
+ *
+ *   sample_rate n_fft win_length hop_length n_mels         the features,
+ *   preemph log_guard norm_eps                              Parakeet's
+ *   n_layers d_model n_heads ff_dim conv_kernel sub_channels   the encoder
+ *   rms_eps rope_theta                                      (f32)
+ *   vocab dec_layers dec_hidden dec_mlp                     the decoder
+ *   dec_heads dec_kv_heads dec_head_dim
+ *   dec_rms_eps dec_rope_theta                              (f32)
+ *   max_tokens                                              a chunk's, its prompt's included
+ *   tok_start tok_eos tok_context tok_transcript tok_pnc    the prompt's tokens
+ *   tok_verbatim tok_clean tok_unklang
+ *
+ * A matrix ("mat" below) is PK_Q8, or PK_F32 in pk_k_gemm_f32's panels,
+ * W(k, r) at ((r / 16) cols + k) 16 + r % 16, or PK_Q8 with a second
+ * PK_Q8 "<name>.lo" beside it, the first's rounding error: the matrix is
+ * their sum. D = d_model, F = ff_dim, C = sub_channels, M = n_mels, K =
+ * conv_kernel, dk = D / n_heads; H = dec_hidden, P = dec_mlp, HD =
+ * dec_head_dim, Q = dec_heads HD, KV = dec_kv_heads HD, V = vocab:
+ *
+ *   mel.fb, mel.window, mel.fft.cos, mel.fft.sin    as Parakeet's
+ *   sub.conv0.w [C][9], .b; sub.dw1.w, .b; sub.dw2.w, .b   f32, as Parakeet's
+ *   sub.pw1.w, sub.pw2.w [C][C] mat, .b [C]
+ *   sub.out.w [D][C*M/8] mat, .b [D]          frequency-major, as Parakeet's
+ *   enc.rope [dk/2] f32                       the rotary frequencies
+ *   l<i>.ff1.norm [D]                         an RMS norm's weight; and ff2's
+ *   l<i>.ff1.gate, .up [F][D] mat, .b [F]     SwiGLU: down (silu(gate x) * up x)
+ *   l<i>.ff1.down [D][F] mat, .b [D]          holding 0.5 x the checkpoint's
+ *   l<i>.att.norm [D]; .q, .k, .v [D][D] mat; .qn, .kn [dk]   the heads' RMS norms
+ *   l<i>.att.o [D][D] mat, .b [D]
+ *   l<i>.conv.norm [D]; .pw1 [2D][D] mat, .b; .pw2 [D][D] mat, .b
+ *   l<i>.conv.dw [D][K], .dw.b [D]            the BatchNorm folded in
+ *   enc.norm [D]                              after the last block
+ *   bridge [H][D] mat                         the encoder's output at the decoder's width
+ *   dec.embed [V][H] q8, or f32 row-major     the tokens' rows, and the head
+ *   dec.head [V][H] mat                       the head where it is not dec.embed's int8
+ *   dec.rope [HD/2] f32
+ *   dec.l<i>.self.norm [H]; .q [Q][H], .k, .v [KV][H], .o [H][Q] mat; .qn, .kn [HD]
+ *   dec.l<i>.cross.norm [H]; .q, .k, .v [Q][H], .o [H][Q] mat; .qn, .kn [HD]
+ *   dec.l<i>.mlp.norm [H]; .gate, .up [P][H], .down [H][P] mat
+ *   dec.norm [H]
+ *   vad.*                                     as above
+ *
+ * With word times (docs/COHERE.md, "Word times"; core/cohere_align.c), the
+ * alignment heads and the alignment tokenizer, all there or none. Params:
+ *
+ *   align_labels                      the CTC head's classes, the blank last
+ *   align_ctc_layer align_boundary_layer   the blocks whose output each head reads
+ *   align_hidden align_kernel align_blocks the boundary head's width, taps, blocks
+ *   align_gn_eps (f32)                its group norms'
+ *   align_window align_min_frames     the placement's reach and shortest word, in
+ *   align_penalty (f32)               10 ms frames, and its cost a frame of reach
+ *
+ * and tensors, A = align_hidden, R = align_labels rounded up to 16:
+ *
+ *   align.ctc [R][D] mat, .b [R]      rows past the labels are 0
+ *   align.enc [A][D] f32 panels, .b   the block's output at the head's width
+ *   align.sub [8][A]                  what each of a frame's eight 10 ms adds
+ *   align.mel [A][5 M] f32 panels, .b a convolution over the features, input [tap][band]
+ *   align.b<i>.norm.w, .b [A]         a group norm over every channel and frame
+ *   align.b<i>.conv [A][K A] f32 panels, .b   a dilated convolution, input [tap][channel]
+ *   align.b<i>.pw [A][A] f32 panels, .b
+ *   align.out.w [2][A], .b [2]        a word starts here, a word ends here
+ *   align.dil [align_blocks] i32      each block's dilation
+ *   align.piece [V] i32               a piece's label, or -1: the alignment tokenizer
+ *                                     is the transcript's with fewer pieces
+ *   align.merge [n][4] i32            its merges: left, right and joined piece, and
+ *                                     rank; sorted by left then right
+ *   align.char [n][4] i32             a character's: code point, its own piece or
+ *                                     -1, and where in align.fold its NFKC
+ *                                     case-folded form is and how long (0: itself);
+ *                                     sorted by code point. One not here is itself.
+ *   align.fold [n] i32                code points
+ *   align.class [n][3] i32            code points first to last, and their class: 1
+ *                                     dropped (control, punctuation, symbol), 2 digit,
+ *                                     3 '.', 4 U+066B, 5 space; +8 a letter. Sorted,
+ *                                     apart; one in none is 0, kept
+ *   align.compose [n][3] i32          a character and the mark after it, and the one
+ *                                     character NFC makes of them; sorted; ends 0 0 0
  */
 #ifndef PK_PKF_H
 #define PK_PKF_H
@@ -193,14 +292,15 @@
 #define PK_QR       16            /* rows in a q8 panel */
 #define PK_QG       4             /* inputs in a q8 group */
 
-enum { PK_F32 = 0, PK_Q8 = 1, PK_NTYPES };
+enum { PK_F32 = 0, PK_Q8 = 1, PK_I32 = 2, PK_NTYPES };
 enum { PK_PARAM_U32 = 0, PK_PARAM_I32 = 1, PK_PARAM_F32 = 2 };
 enum { PK_PIECE_NORMAL = 1, PK_PIECE_UNKNOWN = 2, PK_PIECE_CONTROL = 3,
-       PK_PIECE_USER = 4, PK_PIECE_UNUSED = 5 };
+       PK_PIECE_USER = 4, PK_PIECE_UNUSED = 5,
+       PK_PIECE_BYTE = 6 };       /* one byte, a part of a character: a "cohere-asr" file's alone */
 
 typedef struct {
     uint32_t magic, version;
-    char     arch[32];            /* NUL-terminated: "parakeet-tdt", "sortformer" or "redimnet2" */
+    char     arch[32];            /* NUL-terminated: "parakeet-tdt", "sortformer", "redimnet2" or "cohere-asr" */
     char     name[64];            /* NUL-terminated: "parakeet-tdt-0.6b-v2" */
     uint32_t n_params, n_tensors;
     uint64_t params_off, tensors_off;
@@ -220,7 +320,7 @@ typedef struct {
 
 typedef struct {
     char     name[PK_NAME];       /* NUL-terminated, NUL-padded */
-    uint32_t type;                /* PK_F32 or PK_Q8 */
+    uint32_t type;                /* PK_F32, PK_Q8, or in a "cohere-asr" file PK_I32 */
     uint32_t ndim;                /* 1 or 2 */
     uint32_t dims[2];             /* rows, cols; cols is 1 when ndim is 1 */
     uint64_t offset;              /* from the start of the file, PK_ALIGN-aligned */

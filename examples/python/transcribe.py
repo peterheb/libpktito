@@ -72,8 +72,18 @@ class pk_seg(Structure):
     _fields_ = [("start", c_int64), ("end", c_int64)]
 
 
-class pk_tok(Structure):
-    _fields_ = [("id", c_int32), ("frame", c_int32), ("dur", c_int32)]
+class pk_heard(Structure):
+    # what was heard in a stretch: its text, and its words and tokens,
+    # which this example leaves as the pointers they are
+    _fields_ = [
+        ("text", c_char_p),
+        ("text_len", c_size_t),
+        ("language", c_char_p),
+        ("words", c_void_p),
+        ("n_words", c_long),
+        ("toks", c_void_p),
+        ("n_toks", c_long),
+    ]
 
 
 class pk_gpu_info(Structure):
@@ -137,18 +147,17 @@ def load():
         ("pk_chunks", c_long, [POINTER(pk_audio), segs, c_size_t, c_int64, segs]),
         ("pk_asr_new", c_void_p, [c_void_p, c_int]),
         ("pk_asr_use_encoder", c_int, [c_void_p, c_char_p, c_char_p, c_size_t]),
-        ("pk_asr_run", c_long, [c_void_p, floats, c_size_t, POINTER(POINTER(pk_tok))]),
+        (
+            "pk_asr_run",
+            c_long,
+            [c_void_p, floats, c_size_t, c_void_p, POINTER(pk_heard)],
+        ),
         ("pk_asr_free", None, [c_void_p]),
         ("pk_gpu_describe", None, [POINTER(pk_gpu_info)]),
         ("pk_asr_set_gpu", c_int, [c_void_p, c_int]),
         ("pk_asr_gpu", c_int, [c_void_p, POINTER(pk_gpu_info)]),
         ("pk_diar_set_gpu", c_int, [c_void_p, c_int]),
         ("pk_diar_gpu", c_int, [c_void_p, POINTER(pk_gpu_info)]),
-        (
-            "pk_text",
-            c_size_t,
-            [c_void_p, POINTER(pk_tok), c_size_t, c_char_p, c_size_t],
-        ),
     ]:
         f = getattr(lib, fn)
         f.restype, f.argtypes = restype, argtypes
@@ -218,21 +227,21 @@ def main(argv):
     if len(argv) == 4 and pk.pk_asr_use_encoder(a, os.fsencode(argv[3]), err, len(err)):
         print(f"{argv[3]}: {err.value.decode()}", file=sys.stderr)
         return 1
-    t = POINTER(pk_tok)()
-    text = ctypes.create_string_buffer(65536)
+    heard = pk_heard()
     sys.stdout.reconfigure(
         encoding="utf-8"
     )  # the text's bytes, as C prints them, whatever the code page
     for c in chunk[:nc]:
-        nt = pk.pk_asr_run(a, view(x, c.start, c.end), c.end - c.start, byref(t))
+        nt = pk.pk_asr_run(
+            a, view(x, c.start, c.end), c.end - c.start, None, byref(heard)
+        )
         if nt < 0:
             print(
                 "no transcript: out of memory, or the encoder could not run (a slim model has none of its own)",
                 file=sys.stderr,
             )
             return 1
-        pk.pk_text(m, t, nt, text, len(text))
-        print(f"{c.start / rate:.2f} {c.end / rate:.2f} {text.value.decode()}")
+        print(f"{c.start / rate:.2f} {c.end / rate:.2f} {heard.text.decode()}")
     pk.pk_asr_free(a)
     pk.pk_vad_free(v)
     pk.pk_model_free(m)

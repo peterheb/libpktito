@@ -1201,8 +1201,23 @@ of a second cuts in mid-sentence ends in an ellipsis, "So I…", as the
 Netflix and DCMP style guides mark a pause: right whether the speaker
 trailed off, hesitated or broke off, which the times cannot tell apart.
 
+Japanese, Chinese and Korean have their own line and reading rate, from
+Netflix's style guides for subtitles in the language spoken: 16 full-width
+characters a line (18 in Chinese at need), and at most 9, 11 and 14 of
+them a second, a Latin letter, a digit or a space counting half. Japanese
+and Chinese are written without spaces, a word there a character or a few
+(`pk_tword`'s `glued` says no space goes before it), and a line of
+Japanese breaks where the writing shows a phrase starting, after hiragana
+and before a Chinese character or katakana, and not inside a katakana
+word, a number, or before a small kana or a long vowel mark. Of the 208
+line and cue ends in Cohere nano's subtitles of FLEURS's 60 Japanese
+recordings, 194 fall after a mark or before a phrase. Chinese shows no
+such thing: 48 of its 125 fall between two characters, some of them
+inside a word ("目 / 前"), which only a dictionary would know
+(docs/COHERE.md, "Text that is not European").
+
 v3 writes 25 languages and does not say which it heard, so for its
-transcripts the English rules follow the words: `pk_language`
+transcripts the English rules follow the words: `pk_language_guess`
 (core/language.c) scores each language by how many of its commonest
 words the transcript uses, a word weighing more the fewer languages share
 it, and answers when one leads by half again. Its table, each language's
@@ -1211,12 +1226,19 @@ it, and answers when one leads by half again. Its table, each language's
 which the table never saw, English is called English by mistake in none
 of the texts of 20 words or more, and English texts are found 99.6% of the
 time at 20 words, all of them from 50; on v3's own transcripts of FLEURS
-and LibriSpeech, all of them from 20 (`tests/langcheck --eval`). `--json`
-names the language too (below, "JSON").
+and LibriSpeech, all of them from 20 (`tests/langcheck --eval`). Five
+languages more are told by their writing alone, which Cohere Transcribe
+writes: Japanese by its kana, Chinese by Chinese characters without any,
+Korean by Hangul, Arabic by its letters, and Vietnamese by its vowels with
+tone marks. Of FLEURS's 707 dev transcripts in the five, 703 are told and
+none wrongly, and none of 1278 in nine other languages is
+(`tests/langcheck --scripts`). `--json` names the language too (below,
+"JSON").
 
 The track is the library's `pk_captions`, which the desktop app's subtitles
-come from too. It takes the words' language: pktito-c gives it "en" for
-v2's words and `pk_language`'s answer for v3's.
+come from too. It takes the words' language: pktito-c gives it the one
+`--language` told the model, else "en" for v2's words and
+`pk_language_guess`'s answer for another model's.
 
 `make check-c` holds it to the spec's own cases (tests/capcheck.c),
 including the nine words that greedy packing cuts 8 + 1 and this cuts 4 + 5,
@@ -1260,6 +1282,12 @@ each alphabet the models write - Latin, Greek and Cyrillic, whose letters
 have a case and whose words have vowels. German's ordinals, and the small m
 of "mister" and "misses" that the models write at an English sentence's
 start, are the only rules of one language, and `lang` NULL leaves them off.
+Writing with no capitals has neither exception: a sentence ends at 。 ？ ！
+in Japanese and Chinese, at . ? ! in Korean and at . ؟ in Arabic, wherever
+the model wrote one; and Vietnamese's vowels with tone marks are vowels and
+have a case, so "thế." is no abbreviation. In Cohere nano's transcripts of
+FLEURS's 60 recordings in each of those five, every such mark ends a
+sentence (64, 68, 68, 61 and 65 of them).
 A sentence longer than 30 s is broken after the last comma, semicolon,
 colon or dash that leaves a first part of 10 to 20 s, else at the longest
 pause there, as pktito-app breaks them, and is flagged `PK_SENTENCE_LONG`.
@@ -1274,6 +1302,7 @@ way - pktito-app's lines until now - the ends `pk_sentences` takes out are
 | AliceBench, v3                  | 1893 → 1822 | 65                        | 5            | 1                       |
 | long40, v2                      | 1310 → 1288 | 12                        | 5            | 5                       |
 | long40, v3                      | 1332 → 1316 | 9                         | 0            | 7                       |
+| long40, Cohere nano             | 1444 → 1391 | 12                        | 14           | 33                      |
 | FLEURS's six sets, v3           | 420 → 415   | 0                         | 1            | 4                       |
 | LibriVox in seven languages, v3 | 4848 → 4720 | 61                        | 14           | 55                      |
 
@@ -1289,17 +1318,18 @@ Two more could be either. Sentences that joined ran past 30 s and were
 broken three more times, once on AliceBench and twice on LibriVox, and one
 break moved.
 
-The tokens' frames count from one start: each chunk's tokens' frames plus
-its `at_frame`, its `at.start` in frames (at.start / 1280, rounded, at 16
-kHz and 80 ms a frame). A sentence's end depends on its own words and the
-word after it alone, so a caller hearing a recording chunk by chunk gets the
-same sentences as from the whole: it passes each chunk's tokens with `done`
-0, which leaves the words after the last end for the next call, passes those
-words again with the next chunk's tokens, and passes `done` 1 with the last.
-`tests/sentcheck` holds it to that at every split of test.wav's tokens.
-`pktito-c FILE` writes its transcript so, a sentence a line as the chunks
-come (core/cli.c), with `lang` NULL for v3 until `pk_language` names the
-words heard so far.
+The words' times count from one start, in milliseconds of the recording:
+`pk_twords` makes them of what a chunk heard and where the chunk starts.
+Each has the end of its letters too (`said`), so what its closing marks
+were given is its end less that. A sentence's end depends on its own words
+and the word after it alone, so a caller hearing a recording chunk by chunk
+gets the same sentences as from the whole: it passes each chunk's words
+with `done` 0, which leaves the words after the last end for the next call,
+passes those words again with the next chunk's, and passes `done` 1 with
+the last. `tests/sentcheck` holds it to that at every split of test.wav's
+words. `pktito-c FILE` writes its transcript so, a sentence a line as the
+chunks come (core/cli.c), with `lang` NULL for v3 until `pk_language_guess`
+names the words heard so far.
 
 ## Who said what
 
@@ -1330,9 +1360,8 @@ With `--json`, the document names the `diarizer` and lists the
 (below, "JSON"): a turn is a run of sentences with one speaker.
 `pktito-c speakers` prints the diarizer's answer alone, with no
 transcript: each speaker's stretches of speech, a line each, the start and
-end in seconds and the speaker; with `--json`, a `pktito/1` document
-without the transcript's parts, the stretches under `speech` (below,
-"JSON"). `pktito-c probs` with the diarizer's `-m`
+end in seconds and the speaker; with `--json`, a `pktito-speakers/2`
+document, the stretches under `speech` (below, "JSON"). `pktito-c probs` with the diarizer's `-m`
 prints the probabilities themselves, a line each 10 ms.
 
 The diarizer is NVIDIA's Nemotron 3 Diarization (99.2M parameters, up to
@@ -1399,18 +1428,22 @@ that fetches it.
 
 ## JSON
 
-`--json` writes a file's transcript as one document, `pktito/1`, which
-pktito-cli's `-f json` and the desktop and Android apps' JSON write too.
-Here is tests/data/conv2.wav's, with v2 and the diarizer, cut short:
+`--json` writes a file's transcript as one document, `pktito/2`
+(docs/API-1.0.md has why it is shaped so; pktito-cli's `-f json` and the
+desktop and Android apps write `pktito/1`, the document before it, until
+they move). Here is tests/data/conv2.wav's, with v2 and the diarizer, cut
+short:
 
 ```json
 {
-  "format": "pktito/1",
+  "format": "pktito/2",
+  "engine": {"version": "0.9.9"},
+  "models": {"recognizer": {"name": "parakeet-tdt-0.6b-v2", "id": "c5c98afb…", "family": "parakeet-tdt"}, "diarizer": {"name": "Nemotron-3-Diarization", "id": "7c8bf…", "family": "sortformer"}},
   "file": "conv2.wav",
   "duration": 60,
-  "model": "parakeet-tdt-0.6b-v2",
+  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30.72, "retry": true, "context_cut": true, "fast": false},
   "language": "en",
-  "diarizer": "Nemotron-3-Diarization",
+  "times": {"step": 0.08, "from": "recognizer"},
   "speakers": [
     {"id": 1, "name": "Speaker 1"},
     {"id": 2, "name": "Speaker 2"}
@@ -1436,10 +1469,21 @@ Here is tests/data/conv2.wav's, with v2 and the diarizer, cut short:
 }
 ```
 
+A document says what made it: `engine` is pktito's version, and `models`
+each model that ran, by its name and by `id`, the SHA-256 of its file,
+which tells two files of one name apart, with its `family`. `asked` is
+every option that shaped the transcript as it was in force, null where the
+model was left to itself: the language and style a model was told
+(`--language`, `--clean`), the words to expect (no model here takes any
+yet), the longest chunk in seconds, whether a doubted stretch was heard
+again and whether a cut kept its context, and the fast mode. `times` says
+what every time of a word is a multiple of, in seconds, and whose the times
+are: the recognizer's own.
+
 Times are seconds, to the millisecond. `segments` are the sentences
 (above, "Sentences"), each with its words; with `--speakers` each is one
 speaker's, and `speaker` is an id in `speakers`, numbered from 1 in the
-order they first say a word. Where a diarizer ran, `diarizer` names it and
+order they first say a word. Where a diarizer ran, `models` names it and
 `speakers` is there, `[]` when no one said a word. The words of held voices
 that took no number (above, "Who said what") have `"speaker": 0`, and
 `speakers` then ends with `{"id": 0, "name": "Other", "other": true}`: a
@@ -1451,8 +1495,8 @@ ends at its last token's end, but never past the end of the chunk it was
 heard in, nor past the next word's start: a token's length is the model's
 guess, and a chunk's last word often ran past the chunk with it. The tokens
 under `chunks` keep their own times. `captions` are `--srt`'s cues, line
-for line, each with its speaker. `language` is v2's "en", or what
-`pk_language` says of all of v3's words (above, "Captions"), null when they
+for line, each with its speaker. `language` is the one asked for, v2's
+"en", or what `pk_language_guess` says of all of v3's words (above, "Captions"), null when they
 say too little; v3's sentences are split as its words come, by the
 language the first of them name, which in a recording that changes
 language early is not always the one the document names.
@@ -1460,20 +1504,20 @@ language early is not always the one the document names.
 a recording"): where each starts and ends, the silence to the next, its
 words as the index of its first in the file and how many, `retried` where
 some of it was heard again, and its tokens, each the model's id, its piece
-and its frames as times.
+and its frames as times (`"bytes"`, in hex, for `"piece"` where a Cohere
+model wrote a character as its bytes, each a token and no text alone).
 
-pktito-cli's `-f json` of the same recording is the same bytes without the
-tokens: so it is for test.wav with v2 and v3, conv2.wav with speakers, an
-Italian FLEURS recording with v3, and two podcast episodes of 10 and 43
-minutes, one voice and four. `--fast` adds `"fast": true` after the model.
-With `-v`, `run` adds what the `-v` line on stderr says: the seconds the
-transcription took with its VAD (and the diarizer's), the speed, pktito's
-version, the backend, the compiler and the threads. Without it the
-document is the same on every machine and every run, so that check-c
-compares test.wav's byte for byte. Several files give
+The sentences, cues and chunks are what `pktito/1` had, byte for byte:
+pktito-cli's `-f json` of the same recording has the same `segments` and
+`captions`. With `-v`, `run` adds what the `-v` line on stderr says: the
+seconds the transcription took with its VAD (and the diarizer's), the
+speed, the backend, the compiler and the threads. Without it the document
+is the same on every machine and every run of one release, so that check-c
+compares test.wav's byte for byte, but for the `engine` line. Several files give
 `{"files": [...]}`, a document each, and with `-v` the whole run's `run`
-after the list. `--stream --json` is not this document but a line a pause,
-as it comes: `{"start", "end", "text"}`.
+after the list. `--stream --json` is not this document but lines: first
+`{"format": "pktito-stream/2", "engine", "models", "asked"}`, then one a
+pause, as it comes: `{"start", "end", "text"}`.
 
 A file's name is written as UTF-8, with U+FFFD for the bytes of one that
 is not. A recording with no samples is refused, with a line on stderr and
@@ -1520,25 +1564,25 @@ pk_audio x = pk_audio_floats(samples, n_samples); /* 16 kHz mono float in memory
 
 /* the high level: a recording of any length, VAD, chunks and retries done */
 int show(void *arg, const pk_chunk_out *c) {      /* each chunk as it is done */
-    pk_text(m, c->toks, (size_t)c->count, text, sizeof text);
+    puts(c->heard.text);                          /* and c->heard.words, c->heard.toks */
     return stop_wanted;                           /* nonzero stops the run here */
 }
 pk_asr_transcribe(a, &x, NULL, show, arg);       /* NULL: the defaults, 30.72 s chunks */
-/* c->at.start / 16000. + c->toks[i].frame * pk_model_frame_seconds(m): when token i was heard */
+/* (c->at.start + c->heard.words[i].start) / 16000.: when word i was said, in seconds */
 
 /* the low level: NeMo's transcript of exactly these samples */
-const pk_tok *t;
-long n = pk_asr_run(a, samples, n_samples, &t);   /* 16 kHz mono float */
-pk_text(m, t, (size_t)n, text, sizeof text);      /* NeMo's transcript */
-/* t[i].frame * pk_model_frame_seconds(m) is when token i was heard */
+pk_heard h;                                       /* the transcriber's, until its next call */
+long n = pk_asr_run(a, samples, n_samples, NULL, &h);   /* 16 kHz mono float; NULL: nothing asked */
+/* h.text is NeMo's transcript; h.words[i] is bytes [text, text + len) of it, said from
+   sample start to end; h.toks[i].start / 1280 is NeMo's frame for token i */
 
 /* the high level in steps, for a caller who hears the chunks itself */
 pk_steps *s = pk_steps_new(a, &x, NULL);         /* the VAD and the chunks */
 pk_job j;
 pk_chunk_out c;
 while (pk_steps_job(s, &j) == 1) {                /* any transcriber, any thread, any order */
-    n = pk_asr_run(b, samples + j.at.start, (size_t)(j.at.end - j.at.start), &t);
-    if (pk_steps_put(s, &j, t, n) < 0)            /* -1: memory ran out, and the run is over */
+    n = pk_asr_run(b, samples + j.at.start, (size_t)(j.at.end - j.at.start), NULL, &h);
+    if (pk_steps_put(s, &j, &h) < 0)            /* -1: memory ran out, and the run is over */
         break;
     while (pk_steps_take(s, &c) == 1)             /* the chunks in order, as show has them */
         ;
@@ -1551,16 +1595,16 @@ pk_vad_probs(v, frames, n_frames, probs);
 size_t ns = pk_segments(probs, n_frames, 16000, n_samples, &sp, seg, cap);
 long nc = pk_chunks(&x, seg, ns, 30 * 16000, chunk);  /* -1: a read failed, or memory ran out */
 if (nc >= 0)
-    pk_asr_run_chunks(a, &x, chunk, (size_t)nc, show, arg);
+    pk_asr_run_chunks(a, &x, chunk, (size_t)nc, NULL, show, arg);
 /* show has each chunk as above, its decoder run beside the next one's encoder */
 
-pk_capword w[] = { { "Hello", 1000, 1300 }, { "world.", 1400, 1800 } };   /* ms */
+pk_tword w[] = { { "Hello", 1000, 1300, 1300 }, { "world.", 1400, 1800, 1700 } };   /* ms: start, end, its letters' end */
 long nq = pk_captions(w, 2, NULL, "en", 0, cue);   /* NULL: no speakers; "en": English's rules too; 0: the end unknown */
 /* cue[0]: words 0-1, one line, 1000-2000 ms */
 
-/* the chunks' tokens in one array, each frame plus its chunk's at_frame */
-long nsen = pk_sentences(m, toks, ntoks, NULL, "en", 1, sen);   /* NULL: no speakers; "en": the language, or NULL; 1: the last */
-/* sen[0]: toks[sen[0].first] up to toks[sen[0].first + sen[0].n] */
+/* the chunks' words in one array: pk_twords(&c->heard, c->at.start, 16000, buf, cap, w + nw) for each */
+long nsen = pk_sentences(w, nw, NULL, "en", 1, sen);   /* NULL: no speakers; "en": the language, or NULL; 1: the last */
+/* sen[0]: w[sen[0].first] up to w[sen[0].first + sen[0].n] */
 
 /* who speaks when: a diarizer's model, beside the recognizer's */
 pk_model *dm = pk_model_load("models/nemotron-3-diarization.pkf", err, sizeof err);
@@ -1570,8 +1614,8 @@ int keep(void *arg, int64_t row, size_t n, const float *p) {   /* rows [row, row
     return 0;
 }
 pk_diar_run(d, samples, n_samples, keep, arg);    /* or pk_diar_feed piece by piece, then pk_diar_finish */
-pk_speakers(dm, p, rows, 1280, spans, nw, spk);   /* spans: words' samples; 1280, the recognizer's frame */
-/* spk to pk_captions, and a word's to each of its tokens for pk_sentences: a change of speaker ends a cue and a sentence */
+pk_speakers(dm, p, rows, spans, nw, spk);         /* spans: words' samples */
+/* spk to pk_captions and pk_sentences: a change of speaker ends a cue and a sentence */
 size_t nst = pk_speaker_segments(dm, p, rows, st);   /* each speaker's stretches of speech */
 ```
 

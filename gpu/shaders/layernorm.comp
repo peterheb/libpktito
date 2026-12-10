@@ -1,9 +1,10 @@
 #version 450
 
-/* LayerNorm with fused output conversion (register-cached, 1 KB LDS only!):
- *   mode 0: FP32 output (safe for in-place OutF == X)
- *   mode 1: fused LayerNorm + PK_Q8 qb=32 quantize (OutU packed int8x4, OutD float scales)
- *   mode 2: fused LayerNorm + FP16 cast (OutU packed half2 via packHalf2x16)
+/* LayerNorm / RMSNorm with fused output conversion (register-cached, 1 KB LDS only!):
+ *   mode 0/4: FP32 output (safe for in-place OutF == X)
+ *   mode 1/5: fused norm + PK_Q8 qb=32 quantize (OutU packed int8x4, OutD float scales)
+ *   mode 2/6: fused norm + FP16 cast (OutU packed half2 via packHalf2x16)
+ *   bit 2 (4): RMSNorm (no mean subtraction, no bias; b_off unused)
  *
  * Each thread owns 4 contiguous floats (e = tid*4..tid*4+3) in registers for D <= 1024
  * (1 KB total LDS -> max GPU occupancy; loops cleanly for D > 1024).
@@ -55,13 +56,15 @@ float exact_div127(float amax) {
 }
 
 void main() {
-    uint t   = gl_WorkGroupID.x;
-    uint tid = gl_LocalInvocationID.x;
+    uint t     = gl_WorkGroupID.x;
+    uint tid   = gl_LocalInvocationID.x;
     if (t >= T) return;
 
-    uint base = t * D;
+    bool rms   = (mode & 4u) != 0u;
+    uint omode = mode & 3u;
+    uint base  = t * D;
 
-    /* Fast register-only path for D <= 1024 (Parakeet D=1024, Diar D=512, tiny D=64) */
+    /* Fast register-only path for D <= 1024 (Parakeet D=1024, Cohere nano D=768, Diar D=512, tiny D=64) */
     if (D <= 1024u) {
         uint e = tid * 4u;
         float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
@@ -71,20 +74,23 @@ void main() {
             v2 = X[base + e + 2u];
             v3 = X[base + e + 3u];
         }
-        s_red[tid] = (v0 + v1) + (v2 + v3);
-        barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u) {
-            if (tid < s) s_red[tid] += s_red[tid + s];
+        if (!rms) {
+            s_red[tid] = (v0 + v1) + (v2 + v3);
             barrier();
+            for (uint s = 128u; s > 0u; s >>= 1u) {
+                if (tid < s) s_red[tid] += s_red[tid + s];
+                barrier();
+            }
+            float mean = s_red[0] / float(D);
+            barrier();
+            if (e < D) {
+                v0 -= mean; v1 -= mean; v2 -= mean; v3 -= mean;
+            }
         }
-        float mean = s_red[0] / float(D);
-        barrier();
 
         float vsum = 0.0;
-        if (e < D) {
-            v0 -= mean; v1 -= mean; v2 -= mean; v3 -= mean;
+        if (e < D)
             vsum = (v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3);
-        }
         s_red[tid] = vsum;
         barrier();
         for (uint s = 128u; s > 0u; s >>= 1u) {
@@ -95,13 +101,19 @@ void main() {
         barrier();
 
         if (e < D) {
-            v0 = v0 * inv_std * Params[w_off + e + 0u] + Params[b_off + e + 0u];
-            v1 = v1 * inv_std * Params[w_off + e + 1u] + Params[b_off + e + 1u];
-            v2 = v2 * inv_std * Params[w_off + e + 2u] + Params[b_off + e + 2u];
-            v3 = v3 * inv_std * Params[w_off + e + 3u] + Params[b_off + e + 3u];
+            v0 = v0 * inv_std * Params[w_off + e + 0u];
+            v1 = v1 * inv_std * Params[w_off + e + 1u];
+            v2 = v2 * inv_std * Params[w_off + e + 2u];
+            v3 = v3 * inv_std * Params[w_off + e + 3u];
+            if (!rms) {
+                v0 += Params[b_off + e + 0u];
+                v1 += Params[b_off + e + 1u];
+                v2 += Params[b_off + e + 2u];
+                v3 += Params[b_off + e + 3u];
+            }
         }
 
-        if (mode == 0u) {
+        if (omode == 0u) {
             if (e < D) {
                 OutF[base + e + 0u] = v0;
                 OutF[base + e + 1u] = v1;
@@ -110,7 +122,7 @@ void main() {
             }
             return;
         }
-        if (mode == 2u) {
+        if (omode == 2u) {
             if (e < D) {
                 uint ob = t * (D >> 1u) + tid * 2u;
                 OutU[ob + 0u] = packHalf2x16(vec2(v0, v1));
@@ -119,7 +131,7 @@ void main() {
             return;
         }
 
-        /* mode == 1u: PK_Q8 qb=32 — 8 consecutive threads already hold 1 exact 32-elem block! */
+        /* omode == 1u: PK_Q8 qb=32 — 8 consecutive threads already hold 1 exact 32-elem block! */
         float m4 = 0.0;
         if (e < D) {
             if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
@@ -164,17 +176,20 @@ void main() {
         return;
     }
 
-    /* General fallback for D > 1024 */
-    float sum = 0.0;
-    for (uint i = tid; i < D; i += 256u) sum += X[base + i];
-    s_red[tid] = sum;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) s_red[tid] += s_red[tid + s];
+    /* General fallback for D > 1024 (Cohere 2B D=1280) */
+    float mean = 0.0;
+    if (!rms) {
+        float sum = 0.0;
+        for (uint i = tid; i < D; i += 256u) sum += X[base + i];
+        s_red[tid] = sum;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        mean = s_red[0] / float(D);
         barrier();
     }
-    float mean = s_red[0] / float(D);
-    barrier();
 
     float vsum = 0.0;
     for (uint i = tid; i < D; i += 256u) {
@@ -194,18 +209,24 @@ void main() {
         uint e = off + tid * 4u;
         float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
         if (e < D) {
-            v0 = (X[base + e + 0u] - mean) * inv_std * Params[w_off + e + 0u] + Params[b_off + e + 0u];
-            v1 = (X[base + e + 1u] - mean) * inv_std * Params[w_off + e + 1u] + Params[b_off + e + 1u];
-            v2 = (X[base + e + 2u] - mean) * inv_std * Params[w_off + e + 2u] + Params[b_off + e + 2u];
-            v3 = (X[base + e + 3u] - mean) * inv_std * Params[w_off + e + 3u] + Params[b_off + e + 3u];
+            v0 = (X[base + e + 0u] - mean) * inv_std * Params[w_off + e + 0u];
+            v1 = (X[base + e + 1u] - mean) * inv_std * Params[w_off + e + 1u];
+            v2 = (X[base + e + 2u] - mean) * inv_std * Params[w_off + e + 2u];
+            v3 = (X[base + e + 3u] - mean) * inv_std * Params[w_off + e + 3u];
+            if (!rms) {
+                v0 += Params[b_off + e + 0u];
+                v1 += Params[b_off + e + 1u];
+                v2 += Params[b_off + e + 2u];
+                v3 += Params[b_off + e + 3u];
+            }
         }
-        if (mode == 0u) {
+        if (omode == 0u) {
             barrier();
             if (e < D) {
                 OutF[base + e + 0u] = v0; OutF[base + e + 1u] = v1;
                 OutF[base + e + 2u] = v2; OutF[base + e + 3u] = v3;
             }
-        } else if (mode == 2u) {
+        } else if (omode == 2u) {
             if (e < D) {
                 uint ob = t * (D >> 1u) + (e >> 1u);
                 OutU[ob + 0u] = packHalf2x16(vec2(v0, v1));

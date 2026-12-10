@@ -39,10 +39,61 @@ typedef struct {
     float  *row;                     /* a frame of a layer norm's output, or of the hidden's */
 } pk_thread_ws;
 
+/* The engine's own tokens and words, in the model's time steps (Parakeet's
+ * encoder frames; 10 ms for Cohere): what the search writes, and what the
+ * transcriber's seams and retries were measured in. The public ones
+ * (pktito.h) are these in samples, made by pk_heard_of. */
+/* pk_ftok and pk_fword are core/model.h's, which every engine includes. */
+
+/* SentencePiece's decoding of n tokens with NeMo's one change, or a Cohere
+ * vocabulary's: UTF-8, NUL-terminated in out[cap]; the length, and with
+ * cap or more of it, what fits, cut at a character */
+size_t pk_ftext(const pk_model *m, const pk_ftok *t, size_t n, char *out, size_t cap);
+/* The words of n tokens as NeMo groups them, or a Cohere model's: out has
+ * room for n */
+size_t pk_fwords(const pk_model *m, const pk_ftok *t, size_t n, pk_fword *out);
+
+/* Samples in a model's time step */
+int32_t pk_model_step(const pk_model *m);
+
+/* What a pk_heard points at, grown as it needs and kept */
+typedef struct {
+    char *text, *word;
+    size_t text_cap;
+    pk_tok *t;
+    pk_word *w;
+    pk_fword *fw;
+    pk_ftok *ft;
+    size_t cap;
+} pk_hbuf;
+
+/* n tokens as what was heard, in b: 0, or -1 if memory runs out */
+int  pk_heard_of(const pk_model *m, const char *language, const pk_ftok *t, long n, pk_hbuf *b, pk_heard *out);
+/* A heard's tokens back in steps, in b->ft: 0, or -1 */
+int  pk_heard_ftoks(const pk_model *m, const pk_heard *h, pk_hbuf *b);
+void pk_hbuf_free(pk_hbuf *b);
+
+/* A piece with no letter or digit in it, past its space (core/sentences.c) */
+int pk_punct_piece(const char *s, size_t len);
+
+/* What the caller says of the stretches after this call (pk_ask): 0, or -1
+ * where the model cannot take it, which leaves what was said before */
+int pk_asr_set_ask(pk_asr *a, const pk_ask *ask);
+/* pk_asr_run to the engine's tokens: a->toks */
+long pk_asr_run_f(pk_asr *a, const float *x, size_t n, const pk_ftok **toks);
+
 struct pk_asr {
     const pk_model *m;
     pk_pool *pool;
     int nth;
+    /* A Cohere Transcribe model's engine (core/cohere.h), where m is one:
+     * then pool is its pool, and nothing below but ask, vad and pcm is
+     * used */
+    struct pk_cohere *co;
+    /* What the caller said of the recording (pk_asr_set_ask); language is a
+     * copy */
+    pk_ask ask;
+    char ask_language[16];
     /* Every core, or the fast kind alone (pk_os_fast_cores, `fast` of them)
      * where the cores are of two kinds and the threads are pktito's choice:
      * `tune` the long recordings until the one that times the encoder's
@@ -115,8 +166,9 @@ struct pk_asr {
     int dsplit;                      /* the search's widest products split over the pool */
     float *dx, *gates, *dh, *dc, *gp, *z, *logit;
     pk_act dact;
-    pk_tok *toks;
+    pk_ftok *toks;
     size_t ntoks, toks_cap;
+    pk_hbuf heard;                   /* pk_asr_run's, and pk_asr_run_chunks' */
 };
 
 /* Lazy-open GPU encoder for this transcriber (returns 1 if GPU is active). */
@@ -146,7 +198,7 @@ long pk_decode(pk_asr *a, uint32_t Te, const float *f, int split);
  * pk_retry_run may use it then, and only it (core/transcribe.c). x's reads
  * may come from several threads at once where the run takes lanes: the
  * caller gives one whose read takes turns (pk_audio_turns). */
-typedef int (*pk_each_fn)(void *arg, size_t i, const pk_tok *toks, long count, float *spare);
+typedef int (*pk_each_fn)(void *arg, size_t i, const pk_ftok *toks, long count, float *spare);
 int pk_run_chunks_with(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n,
                        pk_each_fn each, void *arg);
 
@@ -181,10 +233,6 @@ void pk_audio_turns_free(pk_turns *t);
 /* pk_asr_run on n samples no longer than the longest chunk of the run in
  * progress, its joint half in spare: a->toks, the count, or -1. */
 long pk_retry_run(pk_asr *a, const float *x, size_t n, float *spare);
-
-/* A sample of a recording in encoder frames, rounded: pk_chunk_out's
- * at_frame. */
-int32_t pk_frame_of(const pk_model *m, int64_t sample);
 
 /* pk_vad_probs with Silero's encoder over the pool's active threads, a run
  * of blocks at a time, and the LSTM on the calling thread after each run:

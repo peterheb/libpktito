@@ -61,9 +61,14 @@
 #include "os.h"
 #include "pkf.h"
 #include "qnn.h"
+#include "vmath.h"
 
 #define PK_QNN_SCALE 8.0f        /* tools/ane/encoder.py's --scale: a power of two, exact */
 #define PK_QNN_FRAMES 3072       /* 30.72 s */
+#define PK_QNN_CO_FF_SCALE 16.0f /* SwiGLU up / 16, down * 16: prevents fp16 overflow */
+#define PK_QNN_CO_QK_SCALE 32.0f /* att.q/k * 32 before QK-RMSNorm: avoids fp16 subnormals */
+#define PK_QNN_MAX_OUT 3         /* x, plus hc and hb alignment taps for Cohere */
+#define PK_QNN_MAX_IO  (5 + PK_QNN_MAX_OUT)
 
 typedef Qnn_ErrorHandle_t (*get_providers_fn)(const QnnInterface_t ***, uint32_t *);
 
@@ -77,23 +82,26 @@ struct pk_qnn {
     Qnn_GraphHandle_t graph;
     uint32_t n_mels, d, T0, T1, T2, T3;
     uint32_t layers;             /* the encoder's layers it runs: all, but for checking */
+    uint32_t n_out;              /* 1 (Parakeet / no align) or 3 (Cohere with align taps) */
+    int is_cohere;               /* 1 for Cohere Transcribe 2, 0 for Parakeet */
     int other;                   /* compiled for another chip (PKTITO_QNN_TARGET): kept, not run */
     char chip[32];               /* the NPU its graph is for, in PKTITO_QNN_TARGET's words; "" where QNN names none */
-    Qnn_Tensor_t in[5], out;     /* mel, the three stages' masks, the keys' bias; x */
-    float *buf[5], *x;           /* their data */
+    Qnn_Tensor_t in[5], out[PK_QNN_MAX_OUT]; /* mel, masks, keys' bias; x[, hc, hb] */
+    float *buf[5], *x[PK_QNN_MAX_OUT];       /* their data */
     QnnHtpDevice_PerfInfrastructure_t *perf; /* the HTP's clocks, voted for (vote) */
     uint32_t power;              /* the vote's power config, 0 for none */
-    char names[6][16];           /* in's and out's names and shapes, their own */
-    uint32_t dims[6][4];
+    char names[PK_QNN_MAX_IO][16];           /* in's and out's names and shapes, their own */
+    uint32_t dims[PK_QNN_MAX_IO][4];
 };
 
-/* in[0..4] then out: the graph's inputs and output */
-static Qnn_Tensor_t *io(pk_qnn *e, int k) { return k < 5 ? &e->in[k] : &e->out; }
+/* in[0..4] then out[0..n_out-1]: the graph's inputs and outputs */
+static Qnn_Tensor_t *io(pk_qnn *e, int k) { return k < 5 ? &e->in[k] : &e->out[k - 5]; }
+static uint32_t io_count(const pk_qnn *e) { return 5u + e->n_out; }
 
 /* io(e, k)'s rank, and its shape into d, the dims past the rank zero: the
  * features [1][T0][n_mels][1], padded with zeros; the subsampling's two
  * masks, [1][T1][1][1] and [1][T2][1][1]; the convolution module's
- * [T3][1]; the keys' bias [1][1][T3]; and out, the stream [T3][d_model].
+ * [T3][1]; the keys' bias [1][1][T3]; and out[0..n_out-1], [T3][d_model].
  * make_graph makes the inputs so, pk_qnn_open's buffers are these sizes,
  * and a compiled graph's file is held to them (check_head) */
 static uint32_t io_shape(const pk_qnn *e, int k, uint32_t d[4]) {
@@ -102,8 +110,9 @@ static uint32_t io_shape(const pk_qnn *e, int k, uint32_t d[4]) {
         { e->T3, 1, 0, 0 },         { 1, 1, e->T3, 0 }, { e->T3, e->d, 0, 0 },
     };
     static const uint32_t rank[6] = { 4, 4, 4, 2, 3, 2 };
-    memcpy(d, s[k], sizeof s[k]);
-    return rank[k];
+    const int idx = k < 5 ? k : 5;
+    memcpy(d, s[idx], sizeof s[idx]);
+    return rank[idx];
 }
 
 /* e's lengths for model m, taking frames feature frames (0, PK_QNN_FRAMES),
@@ -114,12 +123,15 @@ static void lengths(pk_qnn *e, const pk_model *m, uint32_t frames) {
     e->T0 = frames ? frames : PK_QNN_FRAMES;
     e->T1 = (e->T0 + 1) / 2, e->T2 = (e->T1 + 1) / 2, e->T3 = (e->T2 + 1) / 2;
     e->layers = m->n_layers;
+    e->is_cohere = m->co != NULL;
+    e->n_out = (e->is_cohere && m->co->has_align) ? 3u : 1u;
 }
 
-/* the inputs' and output's names and shapes copied into e, from the
+/* the inputs' and outputs' names and shapes copied into e, from the
  * builder's memory, which goes when the graph is compiled */
 static void own_io(pk_qnn *e) {
-    for (int k = 0; k < 6; k++) {
+    const int n = (int)io_count(e);
+    for (int k = 0; k < n; k++) {
         Qnn_Tensor_t *t = io(e, k);
         snprintf(e->names[k], sizeof e->names[k], "%s", t->v1.name ? t->v1.name : "");
         memcpy(e->dims[k], t->v1.dimensions, t->v1.rank * sizeof(uint32_t));
@@ -576,12 +588,25 @@ static val softmax(build *b, val x) {
  * a tensor of type (the graph's output, for the last) */
 static val norm(build *b, val x, const float *w, const float *bb, float k, float eps, Qnn_TensorType_t type) {
     const uint32_t D = x.d[x.rank - 1], axis = x.rank - 1, one = 1;
-    val gamma = scaled(b, w, D, k), beta = scaled(b, bb, D, k);
+    val gamma = scaled(b, w, D, k);
+    val beta = scaled(b, bb, D, k);
     val in[3] = { x, gamma, beta };
     val y = tensor(b, type, QNN_DATATYPE_FLOAT_32, x.rank, x.d, NULL, 0);
     Qnn_Param_t p[2] = { scalar_f32(QNN_OP_LAYER_NORM_PARAM_EPSILON, eps),
                          ints(b, QNN_OP_LAYER_NORM_PARAM_AXES, 1, &one, &axis) };
     node(b, QNN_OP_LAYER_NORM, in, 3, &y, p, 2);
+    return y;
+}
+
+/* RMSNorm over the last axis of x using native QNN_OP_RMS_NORM; gamma is w * k. */
+static val rms_norm(build *b, val x, const float *w, float k, float eps, Qnn_TensorType_t type) {
+    const uint32_t D = x.d[x.rank - 1], axis = x.rank - 1, one = 1;
+    val gamma = scaled(b, w, D, k);
+    val in[2] = { x, gamma };
+    val y = tensor(b, type, QNN_DATATYPE_FLOAT_32, x.rank, x.d, NULL, 0);
+    Qnn_Param_t p[2] = { scalar_f32(QNN_OP_RMS_NORM_PARAM_EPSILON, eps),
+                         ints(b, QNN_OP_RMS_NORM_PARAM_AXES, 1, &one, &axis) };
+    node(b, QNN_OP_RMS_NORM, in, 2, &y, p, 2);
     return y;
 }
 
@@ -793,7 +818,7 @@ static int make_graph(pk_qnn *e, const pk_model *m, char *err, size_t errlen) {
         node(&b, QNN_OP_ELEMENT_WISE_MULTIPLY, in, 2, &y, NULL, 0);
         x = y;
     }
-    e->out = x.t;
+    e->out[0] = x.t;
 
     int rc = 0;
     if (b.status)
@@ -809,6 +834,253 @@ static int make_graph(pk_qnn *e, const pk_model *m, char *err, size_t errlen) {
     }
     build_free(&b);
     return rc;
+}
+
+/* ----------------------------------------------------- Cohere the graph --- */
+
+typedef struct {
+    val rc, rs;                  /* tiled full-width RoPE tables: [H][T3][dk] */
+    val m3, kbias;               /* [T3][1], [1][1][T3] */
+    float scale, s, eps, qk_eps; /* residual stream scale, 1/scale, rms epsilons */
+} co_common;
+
+static int co_mat_ok(const pk_mat *mat) {
+    return mat && !mat->f && !mat->lo.q && mat->q.q && mat->q.s;
+}
+
+static val co_fc(build *b, val x, const pk_mat *mat, uint32_t r0, uint32_t rows, float k,
+                 const float *bias_ptr, float bk) {
+    val bv;
+    const val *bp = NULL;
+    if (bias_ptr) {
+        bv = scaled(b, bias_ptr, rows, bk);
+        bp = &bv;
+    }
+    return fc(b, x, &mat->q, r0, rows, k, bp);
+}
+
+/* Subsampling pointwise 1x1 conv as FP16 Conv2d so subsampling stays in 4D
+ * NHWC crouton layout and fuses Conv2d + SiLU on HTP (tools/qnn/CLIMB.md). */
+static val co_conv1x1(build *b, val x, const pk_mat *mat, const float *bias_ptr) {
+    const uint32_t Co = mat->q.rows, Ci = mat->q.cols;
+    const uint32_t fd[4] = { 1, 1, Ci, Co };
+    float *f = keep(b, (size_t)Ci * Co * sizeof *f);
+    if (f)
+        for (uint32_t r = 0; r < Co; r++)
+            for (uint32_t c = 0; c < Ci; c++)
+                f[(size_t)c * Co + r] = q8_at(&mat->q, r, c) * mat->q.s[r];
+    val filt = constant(b, 4, fd, f);
+    val bias = constant(b, 1, &Co, bias_ptr);
+    return conv(b, x, filt, bias, 1, 0, 0, 0);
+}
+
+static val co_unscale_out(build *b, val x, float scale) {
+    float *k = keep(b, sizeof *k);
+    if (k)
+        *k = scale;
+    const uint32_t one = 1;
+    val sc = constant(b, 1, &one, k);
+    val y = tensor(b, QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_FLOAT_32, x.rank, x.d, NULL, 0);
+    val in[2] = { x, sc };
+    node(b, QNN_OP_ELEMENT_WISE_MULTIPLY, in, 2, &y, NULL, 0);
+    return y;
+}
+
+/* Full-width RoPE on [H][T][dk]: x * [cos|cos] + [x1|x0] * [-sin|+sin] with
+ * [H][T][dk] pre-tiled tables. Halves multiplies, removes ElementWiseSubtract,
+ * avoids head broadcasts, and keeps all mul/add on 32-aligned dk. */
+static val co_rope_full(build *b, val x, val rc, val rs) {
+    const uint32_t H = x.d[0], T = x.d[1], dk = x.d[2], half = dk / 2;
+    const uint32_t lo0[3] = { 0, 0, 0 }, hi0[3] = { H, T, half };
+    const uint32_t lo1[3] = { 0, 0, half }, hi1[3] = { H, T, dk };
+    val x0 = slice(b, x, lo0, hi0);
+    val x1 = slice(b, x, lo1, hi1);
+    val swap_in[2] = { x1, x0 };
+    val xswap = concat(b, swap_in, 2, 2);
+    val a = mul(b, x, rc);
+    val s = mul(b, xswap, rs);
+    return add(b, a, s);
+}
+
+static val co_ff(build *b, const co_common *c, val x, const pk_co_ff *f, uint32_t D, uint32_t F) {
+    val n = rms_norm(b, x, f->norm, 1.0f, c->eps, QNN_TENSOR_TYPE_NATIVE);
+    val g0 = co_fc(b, n, &f->gate, 0, F, 1.0f, f->gate_b, 1.0f);
+    val g = silu(b, g0);
+    val u = co_fc(b, n, &f->up, 0, F, 1.0f / PK_QNN_CO_FF_SCALE, f->up_b, 1.0f / PK_QNN_CO_FF_SCALE);
+    val gu = mul(b, g, u);
+    val d = co_fc(b, gu, &f->down, 0, D, PK_QNN_CO_FF_SCALE * c->s, f->down_b, c->s);
+    return add(b, x, d);
+}
+
+static val co_layer(build *b, const pk_model *m, const co_common *c, const pk_co_enc *L, val x) {
+    const uint32_t D = m->d_model, F = m->ff_dim, H = m->n_heads, dk = D / H;
+    const uint32_t T = x.d[0], K = m->conv_kernel;
+    const float sk = 1.0f / sqrtf((float)dk);
+
+    b->block = "ff1";
+    x = co_ff(b, c, x, &L->ff1, D, F);
+
+    b->block = "att";
+    val n = rms_norm(b, x, L->att_n, 1.0f, c->eps, QNN_TENSOR_TYPE_NATIVE);
+    val Q0 = co_fc(b, n, &L->q, 0, D, PK_QNN_CO_QK_SCALE, NULL, 1.0f);
+    val K0 = co_fc(b, n, &L->k, 0, D, PK_QNN_CO_QK_SCALE, NULL, 1.0f);
+    val V0 = co_fc(b, n, &L->v, 0, D, 1.0f, NULL, 1.0f);
+    val Vh = heads(b, V0, H);
+    val Qh = heads(b, Q0, H);
+    val Kh = heads(b, K0, H);
+    Qh = rms_norm(b, Qh, L->qn, 1.0f, c->qk_eps, QNN_TENSOR_TYPE_NATIVE);
+    Qh = co_rope_full(b, Qh, c->rc, c->rs);
+    Kh = rms_norm(b, Kh, L->kn, sk, c->qk_eps, QNN_TENSOR_TYPE_NATIVE);
+    Kh = co_rope_full(b, Kh, c->rc, c->rs);
+    val sc = matmul(b, Qh, Kh, 1);
+    val scb = add(b, sc, c->kbias);
+    val p = softmax(b, scb);
+    val pv = matmul(b, p, Vh, 0);
+    val o = unheads(b, pv);
+    val op = co_fc(b, o, &L->o, 0, D, c->s, L->o_b, c->s);
+    x = add(b, x, op);
+
+    b->block = "conv";
+    n = rms_norm(b, x, L->conv_n, 1.0f, c->eps, QNN_TENSOR_TYPE_NATIVE);
+    val lin = co_fc(b, n, &L->pw1, 0, D, 1.0f, L->pw1_b, 1.0f);
+    val g0 = co_fc(b, n, &L->pw1, D, D, 1.0f, L->pw1_b ? L->pw1_b + D : NULL, 1.0f);
+    val gate = sigmoid(b, g0);
+    val lg = mul(b, lin, gate);
+    val g = mul(b, lg, c->m3);
+    const uint32_t d4[4] = { 1, 1, T, D }, d2[2] = { T, D }, fd[4] = { 1, K, 1, D };
+    float *f = keep(b, (size_t)K * D * sizeof *f);
+    if (f)
+        for (uint32_t ch = 0; ch < D; ch++)
+            for (uint32_t j = 0; j < K; j++)
+                f[(size_t)j * D + ch] = L->dw[(size_t)ch * K + j];
+    val g4 = reshape(b, g, 4, d4);
+    val filt = constant(b, 4, fd, f);
+    val bias = constant(b, 1, &D, L->dw_b);
+    g = conv(b, g4, filt, bias, 1, 0, K / 2, 1);
+    g = silu(b, g);
+    g = reshape(b, g, 2, d2);
+    val cp = co_fc(b, g, &L->pw2, 0, D, c->s, L->pw2_b, c->s);
+    x = add(b, x, cp);
+
+    b->block = "ff2";
+    return co_ff(b, c, x, &L->ff2, D, F);
+}
+
+static int make_cohere_graph(pk_qnn *e, const pk_model *m, char *err, size_t errlen) {
+    const pk_coherew *w = m->co;
+    if (!co_mat_ok(&w->sub_pw1) || !co_mat_ok(&w->sub_pw2) || !co_mat_ok(&w->sub_out)) {
+        snprintf(err, errlen, "Cohere QNN expects int8 encoder matrices");
+        return -1;
+    }
+    for (uint32_t i = 0; i < e->layers; i++) {
+        const pk_co_enc *L = &w->el[i];
+        if (!co_mat_ok(&L->ff1.gate) || !co_mat_ok(&L->ff1.up) || !co_mat_ok(&L->ff1.down)
+            || !co_mat_ok(&L->q) || !co_mat_ok(&L->k) || !co_mat_ok(&L->v) || !co_mat_ok(&L->o)
+            || !co_mat_ok(&L->pw1) || !co_mat_ok(&L->pw2)
+            || !co_mat_ok(&L->ff2.gate) || !co_mat_ok(&L->ff2.up) || !co_mat_ok(&L->ff2.down)) {
+            snprintf(err, errlen, "Cohere QNN expects int8 encoder matrices (layer %u)", i);
+            return -1;
+        }
+    }
+
+    build b = { e, NULL, 0, 0, 0, "sub", 0, NULL };
+    const uint32_t F0 = m->n_mels, C = m->sub_channels, D = m->d_model;
+    const uint32_t H = m->n_heads, dk = D / H, half = dk / 2;
+    const uint32_t F1 = (F0 + 1) / 2, F2 = (F1 + 1) / 2, F3 = (F2 + 1) / 2;
+    const uint32_t T3 = e->T3;
+
+    co_common c;
+    c.scale = m->n_layers > 24 ? 8.0f : 4.0f;
+    c.s = 1.0f / c.scale;
+    c.eps = w->rms_eps * c.s * c.s;
+    c.qk_eps = w->rms_eps * PK_QNN_CO_QK_SCALE * PK_QNN_CO_QK_SCALE;
+
+    val inputs[5];
+    for (int k = 0; k < 5; k++) {
+        uint32_t d[4];
+        const uint32_t r = io_shape(e, k, d);
+        inputs[k] = tensor(&b, QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32, r, d, NULL, 0);
+        e->in[k] = inputs[k].t;
+    }
+    val mel = inputs[0], m1 = inputs[1], m2 = inputs[2];
+    c.m3 = inputs[3], c.kbias = inputs[4];
+
+    /* subsampling: conv0 + SiLU -> *m1 -> dw1 -> 1x1 conv pw1 + SiLU -> *m2 ->
+     * dw2 -> 1x1 conv pw2 + SiLU -> sub_out */
+    val x = conv3(&b, mel, w->conv0_w, w->conv0_b, C, 0);
+    x = silu(&b, x);
+    x = mul(&b, x, m1);
+    x = conv3(&b, x, w->dw1_w, w->dw1_b, C, 1);
+    x = co_conv1x1(&b, x, &w->sub_pw1, w->pw1_b);
+    x = silu(&b, x);
+    x = mul(&b, x, m2);
+    x = conv3(&b, x, w->dw2_w, w->dw2_b, C, 1);
+    x = co_conv1x1(&b, x, &w->sub_pw2, w->pw2_b);
+    x = silu(&b, x);
+    const uint32_t flat[2] = { T3, F3 * C };
+    x = reshape(&b, x, 2, flat);
+    x = co_fc(&b, x, &w->sub_out, 0, D, c.s, w->out_b, c.s);
+
+    /* Full-width pre-tiled [H][T3][dk] RoPE tables via vmath pk_sincosf */
+    const uint32_t dr[3] = { H, T3, dk };
+    float *rc = keep(&b, (size_t)H * T3 * dk * sizeof *rc);
+    float *rs = keep(&b, (size_t)H * T3 * dk * sizeof *rs);
+    if (rc && rs) {
+        for (uint32_t t = 0; t < T3; t++) {
+            for (uint32_t i = 0; i < half; i++) {
+                float sv, cv;
+                pk_sincosf((float)t * w->rope[i], &sv, &cv);
+                for (uint32_t h = 0; h < H; h++) {
+                    const size_t base = ((size_t)h * T3 + t) * dk;
+                    rc[base + i] = cv;
+                    rc[base + half + i] = cv;
+                    rs[base + i] = -sv;
+                    rs[base + half + i] = sv;
+                }
+            }
+        }
+    }
+    c.rc = constant(&b, 3, dr, rc);
+    c.rs = constant(&b, 3, dr, rs);
+
+    val hc_out = { QNN_TENSOR_INIT, 0, { 0 } };
+    val hb_out = { QNN_TENSOR_INIT, 0, { 0 } };
+    for (uint32_t i = 0; i < e->layers && !b.status; i++) {
+        x = co_layer(&b, m, &c, &w->el[i], x);
+        if (e->n_out == 3 && i == w->al.ctc_layer) {
+            b.block = "tap_hc";
+            hc_out = co_unscale_out(&b, x, c.scale);
+        }
+        if (e->n_out == 3 && i == w->al.boundary_layer) {
+            b.block = "tap_hb";
+            hb_out = co_unscale_out(&b, x, c.scale);
+        }
+    }
+    b.block = "out";
+    if (e->layers == m->n_layers)
+        x = rms_norm(&b, x, w->enc_norm, 1.0f, c.eps, QNN_TENSOR_TYPE_APP_READ);
+    else
+        x = co_unscale_out(&b, x, c.scale);
+    e->out[0] = x.t;
+    if (e->n_out == 3) {
+        e->out[1] = hc_out.t;
+        e->out[2] = hb_out.t;
+    }
+
+    int rc_code = 0;
+    if (b.status)
+        rc_code = fail(err, errlen, b.failed, b.status);
+    else {
+        Qnn_ProfileHandle_t prof = profile(e, 1);
+        Qnn_ErrorHandle_t s = e->q.graphFinalize(e->graph, prof, NULL);
+        profile_done(e, prof);
+        if (s)
+            rc_code = fail(err, errlen, "graphFinalize", s);
+        else
+            own_io(e);
+    }
+    build_free(&b);
+    return rc_code;
 }
 
 /* ---------------------------------------------------------- the cache --- */
@@ -833,7 +1105,8 @@ static int make_graph(pk_qnn *e, const pk_model *m, char *err, size_t errlen) {
  * (tools/qnn/CLIMB.md, 2026-11-03), 1 was the first the app downloaded,
  * the development's having been "pktito-qnn 1" to "pktito-qnn 6".
  * Little-endian, 616 bytes, as tools read it. */
-#define PK_QNN_GRAPH "pktito-qnn-graph 2"
+#define PK_QNN_GRAPH        "pktito-qnn-graph 2"
+#define PK_QNN_COHERE_GRAPH "pktito-qnn-cohere 1"
 
 /* the commit the Makefile built qnn.o from, for the header's made */
 #ifndef PK_COMMIT
@@ -851,6 +1124,29 @@ typedef struct {
     uint64_t bytes;              /* the binary's, which follows */
 } cache_head;
 static_assert(sizeof(cache_head) == 616, "the graph file's header, as tools read it");
+
+/* Cohere's graph file header: up to 3 outputs (x, hc, hb) -> 8 I/O tensors.
+ * Little-endian, 704 bytes. */
+typedef struct {
+    char magic[32];              /* PK_QNN_COHERE_GRAPH */
+    char key[176];
+    char chip[32];
+    char made[64];
+    char built[64];
+    uint32_t n_out, pad;         /* 1 or 3 outputs; pad = 0 */
+    char names[PK_QNN_MAX_IO][16];
+    uint32_t id[PK_QNN_MAX_IO], rank[PK_QNN_MAX_IO], dims[PK_QNN_MAX_IO][4];
+    uint64_t bytes;
+} cohere_cache_head;
+static_assert(sizeof(cohere_cache_head) == 704, "Cohere graph file header");
+
+static const char *graph_magic(const pk_qnn *e) {
+    return e->is_cohere ? PK_QNN_COHERE_GRAPH : PK_QNN_GRAPH;
+}
+
+static size_t head_size(const pk_qnn *e) {
+    return e->is_cohere ? sizeof(cohere_cache_head) : sizeof(cache_head);
+}
 
 static void cache_key(const pk_qnn *e, const pk_model *m, char *key, size_t n) {
     const char *src = pk_model_meta(m, "source_sha256"), *conv = pk_model_meta(m, "converter");
@@ -893,25 +1189,77 @@ static int padded(const char *s, size_t n) {
     return 1;
 }
 
+/* Normalized header fields extracted from either cache_head or cohere_cache_head */
+typedef struct {
+    char magic[32], key[176], chip[32], made[64], built[64];
+    uint32_t n_io;
+    char names[PK_QNN_MAX_IO][16];
+    uint32_t id[PK_QNN_MAX_IO], rank[PK_QNN_MAX_IO], dims[PK_QNN_MAX_IO][4];
+    uint64_t bytes;
+    size_t hdr_bytes;
+} parsed_head;
+
+static int parse_head(const pk_qnn *e, const void *raw, size_t n, parsed_head *p,
+                      const char *path, char *err, size_t errlen) {
+    const size_t need = head_size(e);
+    if (n < need) {
+        snprintf(err, errlen, "%s is not a graph this pktito reads (%s)", path, graph_magic(e));
+        return -1;
+    }
+    memset(p, 0, sizeof *p);
+    p->hdr_bytes = need;
+    if (e->is_cohere) {
+        cohere_cache_head h;
+        memcpy(&h, raw, sizeof h);
+        if (h.pad != 0 || h.n_out != e->n_out) {
+            snprintf(err, errlen, "%s: unexpected Cohere output count (%u, expected %u)", path, h.n_out, e->n_out);
+            return -1;
+        }
+        memcpy(p->magic, h.magic, sizeof h.magic);
+        memcpy(p->key, h.key, sizeof h.key);
+        memcpy(p->chip, h.chip, sizeof h.chip);
+        memcpy(p->made, h.made, sizeof h.made);
+        memcpy(p->built, h.built, sizeof h.built);
+        p->n_io = 5u + h.n_out;
+        memcpy(p->names, h.names, sizeof h.names);
+        memcpy(p->id, h.id, sizeof h.id);
+        memcpy(p->rank, h.rank, sizeof h.rank);
+        memcpy(p->dims, h.dims, sizeof h.dims);
+        p->bytes = h.bytes;
+    } else {
+        cache_head h;
+        memcpy(&h, raw, sizeof h);
+        memcpy(p->magic, h.magic, sizeof h.magic);
+        memcpy(p->key, h.key, sizeof h.key);
+        memcpy(p->chip, h.chip, sizeof h.chip);
+        memcpy(p->made, h.made, sizeof h.made);
+        memcpy(p->built, h.built, sizeof h.built);
+        p->n_io = 6u;
+        memcpy(p->names, h.names, sizeof h.names);
+        memcpy(p->id, h.id, sizeof h.id);
+        memcpy(p->rank, h.rank, sizeof h.rank);
+        memcpy(p->dims, h.dims, sizeof h.dims);
+        p->bytes = h.bytes;
+    }
+    return 0;
+}
+
 /* A compiled graph's file held to what e reads for m, before QNN sees a
  * byte of its binary (docs/MEMORY_SAFETY.md): head the first n bytes of a
  * file of size bytes, path its name for err. 0, or -1 and why in err */
 static int check_head(const pk_qnn *e, const pk_model *m, const void *head, size_t n, uint64_t size,
                       const char *path, char *err, size_t errlen) {
-    cache_head h, want;
-    memset(&want, 0, sizeof want);
-    snprintf(want.magic, sizeof want.magic, "%s", PK_QNN_GRAPH);
-    cache_key(e, m, want.key, sizeof want.key);
-    if (n < sizeof h) {
-        snprintf(err, errlen, "%s is not a graph this pktito reads (" PK_QNN_GRAPH ")", path);
+    parsed_head h;
+    if (parse_head(e, head, n, &h, path, err, errlen))
+        return -1;
+    char want_magic[32] = { 0 }, want_key[176] = { 0 };
+    snprintf(want_magic, sizeof want_magic, "%s", graph_magic(e));
+    cache_key(e, m, want_key, sizeof want_key);
+    if (memcmp(h.magic, want_magic, sizeof h.magic)) {
+        snprintf(err, errlen, "%s is not a graph this pktito reads (%s)", path, graph_magic(e));
         return -1;
     }
-    memcpy(&h, head, sizeof h);
-    if (memcmp(h.magic, want.magic, sizeof h.magic)) {
-        snprintf(err, errlen, "%s is not a graph this pktito reads (" PK_QNN_GRAPH ")", path);
-        return -1;
-    }
-    if (memcmp(h.key, want.key, sizeof h.key)) {
+    if (memcmp(h.key, want_key, sizeof h.key)) {
         snprintf(err, errlen, "%s is the graph of another model, length or layers", path);
         return -1;
     }
@@ -919,19 +1267,11 @@ static int check_head(const pk_qnn *e, const pk_model *m, const void *head, size
         snprintf(err, errlen, "%s: its header's chip, made or built is not a string padded with zeros", path);
         return -1;
     }
-    /* another Hexagon's graph, which no QNN runs; one compiled for another
-     * SoC of this one's is QNN's to run or refuse - untried, each SoC here
-     * having a graph of its own (v73 the X1E80100, v75 the SM8650, v79 the
-     * SM8750, v81 the SM8850 and the SC8480XP, 2026-11-05) */
     if (h.chip[0] && e->chip[0] && hexagon(h.chip, sizeof h.chip) != hexagon(e->chip, sizeof e->chip)) {
         snprintf(err, errlen, "%s is the graph of the NPU %s, and this one is %s", path, h.chip, e->chip);
         return -1;
     }
-    /* the inputs and output, each of a name and id of its own and of the
-     * shape of pktito's buffer for it. The ids are the binary's word, given
-     * by QNN when it compiled the graph and kept here for the read, so
-     * nothing but their being six is checked */
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < (int)h.n_io; k++) {
         uint32_t d[4];
         const uint32_t r = io_shape(e, k, d);
         int twice = 0;
@@ -946,9 +1286,7 @@ static int check_head(const pk_qnn *e, const pk_model *m, const void *head, size
             return -1;
         }
     }
-    /* the binary the rest of the file, known before anything is allocated:
-     * under 4 GiB, which keeps the sum from wrapping */
-    if (h.bytes == 0 || h.bytes >= (uint64_t)1 << 32 || h.bytes + sizeof h != size) {
+    if (h.bytes == 0 || h.bytes >= (uint64_t)1 << 32 || h.bytes + h.hdr_bytes != size) {
         snprintf(err, errlen, "%s: its header says %llu bytes of graph, in a file of %llu", path,
                  (unsigned long long)h.bytes, (unsigned long long)size);
         return -1;
@@ -1000,9 +1338,12 @@ static int read_cache(pk_qnn *e, const pk_model *m, const char *path, char *err,
     long size = -1;
     if (fseek(f, 0, SEEK_END) == 0)
         size = ftell(f);
-    cache_head h;
-    const size_t n = size >= 0 && fseek(f, 0, SEEK_SET) == 0 ? fread(&h, 1, sizeof h, f) : 0;
-    if (check_head(e, m, &h, n, size > 0 ? (uint64_t)size : 0, path, err, errlen)) {
+    unsigned char raw[sizeof(cohere_cache_head)];
+    const size_t need = head_size(e);
+    const size_t n = size >= 0 && fseek(f, 0, SEEK_SET) == 0 ? fread(raw, 1, need, f) : 0;
+    parsed_head h;
+    if (check_head(e, m, raw, n, size > 0 ? (uint64_t)size : 0, path, err, errlen)
+        || parse_head(e, raw, n, &h, path, err, errlen)) {
         fclose(f);
         return -1;
     }
@@ -1022,7 +1363,7 @@ static int read_cache(pk_qnn *e, const pk_model *m, const char *path, char *err,
     else {
         /* the header's names and ids, checked; the shapes pktito's own,
          * which the header's are */
-        for (int k = 0; k < 6; k++) {
+        for (int k = 0; k < (int)h.n_io; k++) {
             Qnn_Tensor_t *t = io(e, k);
             *t = (Qnn_Tensor_t)QNN_TENSOR_INIT;
             memcpy(e->names[k], h.names[k], sizeof e->names[k]);
@@ -1054,16 +1395,19 @@ static int replaceable(const pk_qnn *e, const pk_model *m, const char *path) {
     FILE *f = pk_os_fopen(path, "rb");
     if (!f)
         return 1;
-    cache_head h;
-    const size_t n = fread(&h, 1, sizeof h, f);
+    unsigned char raw[sizeof(cohere_cache_head)];
+    const size_t need = head_size(e);
+    const size_t n = fread(raw, 1, need, f);
     fclose(f);
-    if (n < sizeof h.magic || strncmp(h.magic, "pktito-qnn", 10))
+    const char *magic = (const char *)raw;
+    if (n < 32 || strncmp(magic, "pktito-qnn", 10))
         return 0;
-    if (strncmp(h.magic, PK_QNN_GRAPH, sizeof h.magic))
+    if (strncmp(magic, graph_magic(e), 32))
         return 1;
-    char key[sizeof h.key];
+    char key[176];
     cache_key(e, m, key, sizeof key);
-    return n == sizeof h && !strncmp(h.key, key, sizeof h.key) && !strncmp(h.chip, e->chip, sizeof h.chip);
+    return n == need && !strncmp((const char *)raw + 32, key, 176)
+           && !strncmp((const char *)raw + 208, e->chip, 32);
 }
 
 /* the compiled graph written to path, for the next time: into path.tmp,
@@ -1081,20 +1425,6 @@ static void write_cache(pk_qnn *e, const pk_model *m, const char *path) {
     const size_t len = strlen(path);
     char *tmp = malloc(len + sizeof ".tmp");
     void *bin = malloc(n);
-    cache_head h;
-    memset(&h, 0, sizeof h);
-    snprintf(h.magic, sizeof h.magic, "%s", PK_QNN_GRAPH);
-    cache_key(e, m, h.key, sizeof h.key);
-    snprintf(h.chip, sizeof h.chip, "%s", e->chip);
-    snprintf(h.made, sizeof h.made, "pktito %s%s%s", PKTITO_VERSION, *PK_COMMIT ? " " : "", PK_COMMIT);
-    snprintf(h.built, sizeof h.built, "%s", build_id(e));
-    for (int k = 0; k < 6; k++) {
-        const Qnn_Tensor_t *t = io(e, k);
-        memcpy(h.names[k], e->names[k], sizeof h.names[k]);
-        h.id[k] = t->v1.id;
-        h.rank[k] = t->v1.rank;
-        memcpy(h.dims[k], e->dims[k], sizeof h.dims[k]);
-    }
     FILE *f = NULL;
     if (tmp && bin) {
         memcpy(tmp, path, len);
@@ -1102,8 +1432,46 @@ static void write_cache(pk_qnn *e, const pk_model *m, const char *path) {
         f = pk_os_fopen(tmp, "wb");
     }
     if (f) {
-        int ok = !e->q.contextGetBinary(e->context, bin, n, &got) && (h.bytes = got) > 0 &&
-                 fwrite(&h, sizeof h, 1, f) == 1 && fwrite(bin, 1, got, f) == got;
+        int ok = !e->q.contextGetBinary(e->context, bin, n, &got) && got > 0;
+        if (ok) {
+            if (e->is_cohere) {
+                cohere_cache_head h;
+                memset(&h, 0, sizeof h);
+                snprintf(h.magic, sizeof h.magic, "%s", PK_QNN_COHERE_GRAPH);
+                cache_key(e, m, h.key, sizeof h.key);
+                snprintf(h.chip, sizeof h.chip, "%s", e->chip);
+                snprintf(h.made, sizeof h.made, "pktito %s%s%s", PKTITO_VERSION, *PK_COMMIT ? " " : "", PK_COMMIT);
+                snprintf(h.built, sizeof h.built, "%s", build_id(e));
+                h.n_out = e->n_out;
+                const int nio = (int)io_count(e);
+                for (int k = 0; k < nio; k++) {
+                    const Qnn_Tensor_t *t = io(e, k);
+                    memcpy(h.names[k], e->names[k], sizeof h.names[k]);
+                    h.id[k] = t->v1.id;
+                    h.rank[k] = t->v1.rank;
+                    memcpy(h.dims[k], e->dims[k], sizeof h.dims[k]);
+                }
+                h.bytes = got;
+                ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(bin, 1, got, f) == got;
+            } else {
+                cache_head h;
+                memset(&h, 0, sizeof h);
+                snprintf(h.magic, sizeof h.magic, "%s", PK_QNN_GRAPH);
+                cache_key(e, m, h.key, sizeof h.key);
+                snprintf(h.chip, sizeof h.chip, "%s", e->chip);
+                snprintf(h.made, sizeof h.made, "pktito %s%s%s", PKTITO_VERSION, *PK_COMMIT ? " " : "", PK_COMMIT);
+                snprintf(h.built, sizeof h.built, "%s", build_id(e));
+                for (int k = 0; k < 6; k++) {
+                    const Qnn_Tensor_t *t = io(e, k);
+                    memcpy(h.names[k], e->names[k], sizeof h.names[k]);
+                    h.id[k] = t->v1.id;
+                    h.rank[k] = t->v1.rank;
+                    memcpy(h.dims[k], e->dims[k], sizeof h.dims[k]);
+                }
+                h.bytes = got;
+                ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(bin, 1, got, f) == got;
+            }
+        }
         ok = !fclose(f) && ok;
         if (!ok || pk_os_rename(tmp, path))
             pk_os_remove(tmp);
@@ -1466,10 +1834,10 @@ static int compile(pk_qnn *e, const pk_model *m, const char *cache, char *err, s
     QnnGraph_Config_t g_opt = { .option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &opt };
     QnnGraph_Config_t g_sig = { .option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &sig };
     QnnGraph_Config_t g_pp = { .option = QNN_GRAPH_CONFIG_OPTION_CUSTOM, .customConfig = &pp };
-    const QnnGraph_Config_t *gcfg[] = { &g_opt, &g_sig, &g_pp, NULL };
+    const QnnGraph_Config_t *gcfg[4] = { &g_opt, &g_sig, &g_pp, NULL };
     if ((s = e->q.graphCreate(e->context, "encoder", gcfg, &e->graph)))
         return fail(err, errlen, "graphCreate", s);
-    if (make_graph(e, m, err, errlen))
+    if (e->is_cohere ? make_cohere_graph(e, m, err, errlen) : make_graph(e, m, err, errlen))
         return -1;
     if (cache)
         write_cache(e, m, cache);
@@ -1508,6 +1876,8 @@ pk_qnn *pk_qnn_open(const pk_model *m, uint32_t frames, const char *cache, char 
             return NULL;
         }
         e->layers = (uint32_t)k;
+        if (e->layers < m->n_layers)
+            e->n_out = 1u;
     }
     if (m->encoder_coreml && e->layers < m->n_layers) {
         snprintf(err, errlen, "PKTITO_QNN_LAYERS is checked against the CPU's encoder, which the model leaves out");
@@ -1540,21 +1910,21 @@ pk_qnn *pk_qnn_open(const pk_model *m, uint32_t frames, const char *cache, char 
             pk_qnn_free(e);
             return NULL;
         }
-    /* the inputs' and output's buffers, of their shapes' sizes */
-    for (int k = 0; k < 6; k++) {
+    /* the inputs' and outputs' buffers, of their shapes' sizes */
+    const int nio = (int)io_count(e);
+    for (int k = 0; k < nio; k++) {
         uint32_t d[4];
         const size_t n = count(io_shape(e, k, d), d);
-        float **p = k < 5 ? &e->buf[k] : &e->x;
+        float **p = k < 5 ? &e->buf[k] : &e->x[k - 5];
         *p = calloc(n, sizeof(float));
-        io(e, k)->v1.clientBuf.data = *p;
-        io(e, k)->v1.clientBuf.dataSize = (uint32_t)(n * sizeof(float));
-    }
-    for (int k = 0; k < 5; k++)
-        if (!e->buf[k] || !e->x) {
+        if (!*p) {
             snprintf(err, errlen, "out of memory");
             pk_qnn_free(e);
             return NULL;
         }
+        io(e, k)->v1.clientBuf.data = *p;
+        io(e, k)->v1.clientBuf.dataSize = (uint32_t)(n * sizeof(float));
+    }
     return e;
 }
 
@@ -1573,7 +1943,8 @@ void pk_qnn_free(pk_qnn *e) {
         e->q.logFree(e->log);
     for (int k = 0; k < 5; k++)
         free(e->buf[k]);
-    free(e->x);
+    for (int k = 0; k < PK_QNN_MAX_OUT; k++)
+        free(e->x[k]);
     /* libQnnHtp.so stays loaded: QNN's documentation has it loaded once a
      * process */
     free(e);
@@ -1583,7 +1954,7 @@ uint32_t pk_qnn_frames(const pk_qnn *e) { return e->T0; }
 
 uint32_t pk_qnn_layers(const pk_qnn *e) { return e->layers; }
 
-uint32_t pk_qnn_encode(pk_qnn *e, const float *feat, uint32_t T0, float *x) {
+uint32_t pk_qnn_encode_taps(pk_qnn *e, const float *feat, uint32_t T0, float *x, float *hc, float *hb) {
     /* a graph for another chip is the cache's alone: here the CPU's
      * encoder runs (an x86 QNN would emulate the NPU's, at a fifth of real
      * time on a Ryzen 9 9950X) */
@@ -1602,11 +1973,22 @@ uint32_t pk_qnn_encode(pk_qnn *e, const float *feat, uint32_t T0, float *x) {
     }
     Qnn_ProfileHandle_t prof = profile(e, 0);
     vote(e, 1);
-    Qnn_ErrorHandle_t s = e->q.graphExecute(e->graph, e->in, 5, &e->out, 1, prof, NULL);
+    Qnn_ErrorHandle_t s = e->q.graphExecute(e->graph, e->in, 5, e->out, e->n_out, prof, NULL);
     vote(e, 0);
     profile_done(e, prof);
     if (s)
         return 0;
-    memcpy(x, e->x, (size_t)T3 * e->d * sizeof(float));
+    const size_t bytes = (size_t)T3 * e->d * sizeof(float);
+    memcpy(x, e->x[0], bytes);
+    if (e->n_out >= 3) {
+        if (hc)
+            memcpy(hc, e->x[1], bytes);
+        if (hb)
+            memcpy(hb, e->x[2], bytes);
+    }
     return T3;
+}
+
+uint32_t pk_qnn_encode(pk_qnn *e, const float *feat, uint32_t T0, float *x) {
+    return pk_qnn_encode_taps(e, feat, T0, x, NULL, NULL);
 }

@@ -46,6 +46,11 @@ uint32_t pk_qnn_layers(const pk_qnn *e);
  * call at a time. */
 uint32_t pk_qnn_encode(pk_qnn *e, const float *feat, uint32_t T0, float *x);
 
+/* Like pk_qnn_encode, and for a Cohere model with alignment heads also
+ * copies the CTC and boundary tap streams ([Te][d_model]) into hc and hb
+ * when non-NULL. */
+uint32_t pk_qnn_encode_taps(pk_qnn *e, const float *feat, uint32_t T0, float *x, float *hc, float *hb);
+
 /* The chip QNN runs on, in PKTITO_QNN_TARGET's words, into out
  * (pk_qnn_chip): 0, or -1 where QNN finds no NPU, and why in err */
 int pk_qnn_target(char *out, size_t n, char *err, size_t errlen);

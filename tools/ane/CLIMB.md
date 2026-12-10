@@ -859,3 +859,144 @@ measured beside the folded row. Its note means that 2026-10-31's row on
 the M4 Pro matches it to its digits. Both v3 rows are anecheck over
 encoder.py's own builds, and ane 9c68158's encoder.py builds the folded
 one again byte for byte (model.mil and the weights, md5), as it does v2's.
+
+# 2026-12-09 - Cohere Transcribe 2 (nano and 2B)
+
+## The machines and the tools
+
+|            |                                                                                                                                         |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| machines   | Mac mini M4 Pro (8 P + 4 E, 1 ANE, 48 GB), Mac mini M4 (4 P + 6 E, 1 ANE, 16 GB, macOS 26.4.1), Mac Studio M5 Ultra (12+24, 2 ANEs)     |
+| toolchain  | coremltools 9.0, Python 3.12, Apple clang, iOS 18 opset, fp16 compute with per-channel int8 1x1 conv weights (weight_threshold 16384)   |
+| models     | cohere-transcribe-2.0-nano.pkf (24L, D=768, 502.0 MB; slim 140.8 MB), cohere-transcribe-2.0.pkf (48L, D=1280, 2224.7 MB; slim 239.9 MB) |
+| converter  | tools/ane/cohere_encoder.py (lazy .pkf reader, 2 parts for nano, 4 parts for 2B, emitting hc and hb alignment taps alongside enc)       |
+| whole runs | `pktito-c bench` (best of 3) on tests/data/test.wav (60 s, 3 chunks) and AliceBench ch01 (640.5 s, 23 chunks)                           |
+| accuracy   | tools/ane/cohere_anecheck.py against int8 CPU over 498 recordings <= 30.72 s (ls200 + 5 FLEURS languages: de, es, fr, it, pl; 5069 s)   |
+
+## Dynamic range and FP16 stabilization (kept)
+
+Layer-by-layer float64 probing on tests/data/test.wav showed extreme activation
+dynamic range in Cohere's encoders, far beyond Parakeet:
+
+- nano (24L): subsampling output rms 0.059, residual stream |x| up to 733.1
+  (L23), SwiGLU silu(g)\*u up to 2,501.4 (L20), pre-QK-Norm Q/K rms down to
+  0.0012.
+- 2B (48L): subsampling output rms 0.057, residual stream |x| jumps to 1,832
+  at L6 and 6,427.6 at L47 (a single outlier channel ~6,425 while quiet frames
+  have rms 0.151 — a 42,000x dynamic range), SwiGLU silu(g)\*u up to 17,032.6
+  (L45), pre-QK-Norm Q/K rms down to 0.00017.
+- rms_eps = 2.4414e-10 underflows to exact 0 in fp16.
+
+Three static weight scalings plus a scale-invariant RMSNorm make fp16 exact
+without losing speed:
+
+1. Residual stream scaled by 1/scale (scale=4 nano, 8 for 2B) via sub.out,
+   every residual output projection, and unscaled (\* scale) on hc/hb outputs.
+2. SwiGLU up projection divided by ff_scale=16, down weights multiplied by 16
+   (bias unscaled), keeping silu(g)\*u <= ~1,100 even in 2B.
+3. Q and K projections multiplied by qk_scale=32 before QK-Norm so small heads
+   stay well above fp16 subnormals.
+4. Per-frame/per-head max-abs pre-scaled RMSNorm (maxmean):
+   `m = max(reduce_max(abs(x)), 1e-4); xs = x / m; ms = reduce_mean(xs*xs) + 6.1035e-5; out = xs * rsqrt(ms) * w`.
+   Every non-zero vector has ms in [1/D, 1.0] (>= 7.8e-4 >> 6.1e-5), preventing
+   both fp16 square overflow and subnormal underflow.
+
+In float32 CPU mode against float64 numpy reference on test.wav (4.5 s): hc rel
+err 3.36e-7, hb 3.49e-7, enc 1.45e-6, 0 non-finite. On M4 Pro, placement.py
+places 100% of ops on NeuralEngine for both nano (2 parts: f3072p0 L0..11 +
+hc@l8, f3072p1 L12..23 + hb@l18 + enc) and 2B (4 parts: f3072p0 L0..11 + hc@l8,
+f3072p1 L12..23, f3072p2 L24..35 + hb@l24, f3072p3 L36..47 + enc).
+
+## Program ablations on nano (M4 Pro, sequential ANE enc on test.wav, 498-clip accuracy)
+
+| variant                                   | test.wav enc  | 498 changed | WER (CPU 2.80%) | dlogp/tok (t)   | flips | word times exact / <=10ms | verdict                              |
+| ----------------------------------------- | ------------- | ----------- | --------------- | --------------- | ----- | ------------------------- | ------------------------------------ |
+| B0 (2 parts, maxmean, silu=mix, scale=4)  | 0.100 s       | 15/498      | 2.80%           | -0.00012 (-1.1) | 16    | 96.44% / 99.64%           | kept                                 |
+| E5 (silu=native everywhere)               | 0.099 s       | 18/498      | 2.83%           | -0.00016 (-1.8) | 18    | 96.22% / 99.63%           | rejected                             |
+| E2 (rms=direct, scale=8)                  | 0.097 s       | 44/498      | 2.86%           | -0.00084 (-3.2) | 43    | 86.35% / 98.18%           | rejected                             |
+| E1 (1 part)                               | 0.099 s       | —           | —               | —               | —     | —                         | rejected (2 parts for M1/iOS)        |
+| --fuse-ff / --fuse-qkv / --fold-att-scale | 0.100–0.101 s | —           | —               | —               | —     | —                         | rejected (level or -1%)              |
+| rms=l2norm                                | n/a           | —           | —               | —               | —     | —                         | rejected (mb.l2_norm lacks axes arg) |
+
+## Corpus accuracy vs int8 CPU (498 recordings <= 30.72 s, 5069 s, ls200 + 5 FLEURS)
+
+| model                     | changed  | WER CPU -> ANE (diff)  | dlogp/tok (paired t) | flips | word times exact / <=10ms / >90ms |
+| ------------------------- | -------- | ---------------------- | -------------------- | ----- | --------------------------------- |
+| nano (B0, 2 parts, w8)    | 15 / 498 | 2.80% -> 2.80% (0.08%) | -0.00012 (t=-1.1)    | 16    | 96.44% / 99.64% / 4 of 10648      |
+| 2B (4 parts, scale=8, w8) | 17 / 498 | 2.02% -> 1.98% (0.07%) | +0.00008 (t=+1.3)    | 17    | 92.08% / 98.99% / 17 of 10643     |
+
+Run-to-run ANE output is bit-for-bit deterministic on both nano and 2B, and
+slim .pkf files (140.8 MB nano, 239.9 MB 2B) produce byte-for-byte identical
+transcripts and word times to full .pkf files with the same .mlmodelc.
+
+## Asynchronous ANE pipelining and multi-Mac measurements (kept)
+
+In core/cohere.c (co_run_chunks_ane), up to `depth` ANE encoder calls run in
+flight via GCD while the CPU pool runs cross-attention, autoregressive decode,
+and word alignment on the preceding chunk (`nslots = depth + 1` so `co_mel`
+never overwrites the current chunk's features before `co_align`). Pipelined
+`--json` output is byte-for-byte identical to sequential ANE on both models.
+
+Single-ANE chips (M4 Pro) are slightly faster at `depth=1` than `depth=2`
+(test.wav nano 0.183 vs 0.195 s, 2B 0.464 vs 0.470 s) because two concurrent
+multi-part predictions contend on one ANE and delay chunk 0. Dual-ANE M5 Ultra
+benefits from `depth=2` (test.wav 2B 0.402 vs 0.425 s; ch01 nano 2.563 vs 2.715
+s, 2B 4.390 vs 4.561 s). Default depth is `pk_os_cores() >= 20 ? 2 : 1`.
+
+Whole runs (`pktito-c bench`, best of 3):
+
+| machine                 | model | recording       | CPU              | ANE (pipelined)  | speedup | ANE enc wait        |
+| ----------------------- | ----- | --------------- | ---------------- | ---------------- | ------- | ------------------- |
+| M4 Pro (8 P, 1 ANE)     | nano  | test.wav (60 s) | 0.352 s (170.3x) | 0.183 s (328.1x) | 1.92x   | 0.036 s (vs 0.207)  |
+| M4 Pro (8 P, 1 ANE)     | nano  | ch01 (640.5 s)  | 4.376 s (146.4x) | 2.144 s (298.8x) | 2.04x   | 0.043 s (vs 2.205)  |
+| M4 Pro (8 P, 1 ANE)     | 2B    | test.wav (60 s) | 1.258 s (47.7x)  | 0.464 s (129.3x) | 2.71x   | 0.229 s (vs 0.978)  |
+| M4 Pro (8 P, 1 ANE)     | 2B    | ch01 (640.5 s)  | 15.294 s (41.9x) | 3.946 s (162.3x) | 3.88x   | 0.170 s (vs 10.148) |
+| Base M4 (4 P, 1 ANE)    | nano  | test.wav (60 s) | 0.655 s (91.6x)  | 0.361 s (166.4x) | 1.81x   | 0.045 s (vs 0.346)  |
+| Base M4 (4 P, 1 ANE)    | nano  | ch01 (640.5 s)  | 8.435 s (75.9x)  | 4.809 s (133.2x) | 1.75x   | 0.045 s (vs 3.734)  |
+| Base M4 (4 P, 1 ANE)    | 2B    | test.wav (60 s) | 2.088 s (28.7x)  | 0.678 s (88.5x)  | 3.08x   | 0.147 s (vs 1.579)  |
+| Base M4 (4 P, 1 ANE)    | 2B    | ch01 (640.5 s)  | 24.648 s (26.0x) | 8.300 s (77.2x)  | 2.97x   | 0.147 s (vs 16.707) |
+| M5 Ultra (12+24, 2 ANE) | nano  | test.wav (60 s) | 0.439 s (136.6x) | 0.204 s (294.0x) | 2.15x   | 0.031 s (vs 0.169)  |
+| M5 Ultra (12+24, 2 ANE) | nano  | ch01 (640.5 s)  | 5.988 s (107.0x) | 2.563 s (249.9x) | 2.34x   | 0.030 s (vs 1.658)  |
+| M5 Ultra (12+24, 2 ANE) | 2B    | test.wav (60 s) | 1.109 s (54.1x)  | 0.402 s (149.3x) | 2.76x   | 0.120 s (vs 0.648)  |
+| M5 Ultra (12+24, 2 ANE) | 2B    | ch01 (640.5 s)  | 11.380 s (56.3x) | 4.390 s (145.9x) | 2.59x   | 0.120 s (vs 6.815)  |
+
+On ch01, pipelined ANE hides 98–99% of encoder latency across all three Macs;
+72–85% of remaining wall time is now CPU autoregressive decoding and 12–17%
+word-boundary alignment. On 2B M4 Pro, moving the 2 GB encoder off CPU also cut
+decode token time from 1.50 ms to 1.02 ms (-32%) by eliminating cache eviction.
+
+## Apple M6 (Base M6, 16 GB, post-CPU-climb continuous batching)
+
+Machine: Mac mini M6 (`macminim6.local`, Base M6 16 GB, 2 Super + 4 Performance +
+6 Efficiency cores, 1 ANE, macOS 27.2.1), running the post-CPU-climb build
+(`01a366c`, continuous batching B=16 nano / B=8 2B, `neon-sme`).
+
+Headless M6 note: over SSH with `UserIsActive == 0`, macOS puts the headless M6
+into DarkWake even under `caffeinate -i`, throttling both CPU and ANE by ~1.8x
+(nano ch01 ANE dropped from 441.0x to 249.8x, 2B ch01 ANE from 211.6x to
+113.4x). Keeping the machine awake with `caffeinate -u -s` restored full clocks;
+all rows below were measured awake (`pktito-c bench`, best of 3):
+
+| model | recording       | threads | CPU              | ANE (pipelined)  | speedup | ANE enc wait |
+| ----- | --------------- | ------- | ---------------- | ---------------- | ------- | ------------ |
+| nano  | test.wav (60 s) | 6 (def) | 0.355 s (169.2x) | 0.181 s (330.9x) | 1.96x   | 0.032 s      |
+| nano  | ch01 (640.5 s)  | 6 (def) | 3.721 s (172.1x) | 1.452 s (441.0x) | 2.56x   | 0.051 s      |
+| nano  | ch01 (640.5 s)  | 12      | 3.088 s (207.4x) | 1.299 s (492.9x) | 2.38x   | 0.046 s      |
+| 2B    | test.wav (60 s) | 6 (def) | 1.275 s (47.0x)  | 0.416 s (144.3x) | 3.06x   | 0.095 s      |
+| 2B    | ch01 (640.5 s)  | 6 (def) | 13.988 s (45.8x) | 3.027 s (211.6x) | 4.62x   | 0.178 s      |
+| 2B    | ch01 (640.5 s)  | 12      | 11.472 s (55.8x) | 2.887 s (221.9x) | 3.97x   | —            |
+
+Thread sweep on ch01 ANE (`d=1`, awake):
+
+- nano: `-t 2` 2.058 s (311.2x), `-t 4` 1.580 s (405.5x), `-t 6` 1.443 s (443.9x),
+  `-t 8` 1.353 s (473.4x), `-t 12` 1.299 s (492.9x).
+- 2B: `-t 2` 3.834 s (167.1x), `-t 4` 3.110 s (205.9x), `-t 6` 2.980 s (214.9x),
+  `-t 8` 2.903 s (220.6x), `-t 12` 2.887 s (221.9x).
+- `d=2` vs `d=1` at default `-t 6`: nano 1.450 vs 1.452 s (level), 2B 2.979 vs
+  3.027 s (+1.6%). Three consecutive 2B ANE `--json` runs on ch01 produced
+  byte-for-byte identical outputs (SHA-256 `08d0b8ac06e4d4ea...`).
+- On M6's 3-tier topology (`2 Super + 4 Perf + 6 Eff`), `pk_os_cores` defaults
+  to the 6 fast cores (`2 Super + 4 Perf`), whereas `-t 12` recruits the 6
+  Efficiency cores to speed up CPU encoder, mel, cross-keys, and word-time
+  alignment (`word times` 0.388 -> 0.264 s on 2B CPU) while leaving ANE nano at
+  492.9x real time.

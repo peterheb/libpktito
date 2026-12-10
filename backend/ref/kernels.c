@@ -373,6 +373,21 @@ static void k_tanh(float *x, size_t n) {
     for (size_t i = 0; i < n; i++) x[i] = pk_tanhf(x[i]);
 }
 
+static void k_rmsnorm(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                      const float *w, float eps) {
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        float acc[PK_LANES] = { 0 };
+        for (uint32_t i = 0; i < n; i += PK_LANES)
+            for (uint32_t l = 0; l < PK_LANES; l++)
+                acc[l] = acc[l] + v[i + l] * v[i + l];
+        const float r = 1.0f / sqrtf(lanes_sum(acc) / (float)n + eps);
+        for (uint32_t i = 0; i < n; i++)
+            o[i] = v[i] * r * w[i];
+    }
+}
+
 static const char *const needs[] = { NULL };
 
 const pk_kernels pk_kernels_ref = {
@@ -398,4 +413,5 @@ const pk_kernels pk_kernels_ref = {
     .layernorm_div = k_layernorm_div,
     .gelu_tanh = k_gelu_tanh,
     .tanh = k_tanh,
+    .rmsnorm = k_rmsnorm,
 };

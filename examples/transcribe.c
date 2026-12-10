@@ -97,16 +97,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s: %s\n", argv[3], err);
         return 1;
     }
-    char text[65536];
     for (long i = 0; i < nc; i++) {
-        const pk_tok *t;
-        long nt = pk_asr_run(a, x + chunk[i].start, (size_t)(chunk[i].end - chunk[i].start), &t);
+        pk_heard heard;
+        long nt = pk_asr_run(a, x + chunk[i].start, (size_t)(chunk[i].end - chunk[i].start), NULL, &heard);
         if (nt < 0) {
             fprintf(stderr, "no transcript: out of memory, or the encoder could not run (a slim model has none of its own)\n");
             return 1;
         }
-        pk_text(m, t, (size_t)nt, text, sizeof text);
-        printf("%.2f %.2f %s\n", (double)chunk[i].start / rate, (double)chunk[i].end / rate, text);
+        printf("%.2f %.2f %s\n", (double)chunk[i].start / rate, (double)chunk[i].end / rate, heard.text);
     }
     pk_asr_free(a);
     pk_vad_free(v);

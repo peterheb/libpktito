@@ -4102,3 +4102,299 @@ most a better tile could give back is the 48 x 40 x 64 calls' 14%, about
 0.4 ms of a 23 ms run, under 2%, in a kernel the recognizer and the VAD
 share. Not attempted. What remains of the embedder at 1 thread is the
 arithmetic itself.
+
+## 2026-12-07 - Cohere Transcribe 2 nano: the word times' CTC head (hypothesis)
+
+Not a kernel's change: core/cohere_align.c's use of pk_k_gemm_q8, measured
+here because this backend is what the 9950X runs. `pktito-c bench` on
+tests/data/test.wav (60 s, three chunks, 180 tokens), cohere-transcribe-
+2.0-nano.pkf at edf4e9c, with a transformers run on the GPU beside it
+(so rough): 1 thread 1.207 s, of it word times 0.180 s; 16 threads 0.703 s,
+word times 0.030 s. A quiet baseline is with the result.
+
+Where the 0.180 s should be, by the shapes: the CTC head is 14976 rows of
+768 over a chunk's 250 frames, 2.9 G int8 MACs a 20 s chunk, and its
+log-softmax 3.7 M pk_expf; the boundary head is 3.5 G float32 MACs.
+
+The alignment is a Viterbi path over the transcript's labels and the
+blank. Every path takes one emission from every frame, so what
+log-softmax subtracts from a frame, the same for every label, moves every
+path's score by the same amount and no comparison between two of them.
+The path needs the logits of the labels in the transcript and the blank
+alone: the panels of 16 rows that hold them, a hundred or so of the 936.
+
+Hypothesis: the CTC head computed for those panels alone, with no
+log-softmax, takes the head's share of word times to a tenth, and word
+times at 1 thread from 0.18 s to about 0.08 s (what is left is the
+boundary head). The times are no longer the reference's arithmetic in the
+last place: a path's score is a sum of logits (tens to a hundred each),
+not of log probabilities, so it is kept in float64. Kept only if the
+float32 file's words stay as near transformers' as they are (10667 of
+10678 on its frames, docs/COHERE.md) and the int8 file's as near (10441).
+
+## 2026-12-07 - Cohere nano: the word times' CTC head (result: kept)
+
+9950X, gcc 15.2, avx512-vnni, quiet, `pktito-c bench` on test.wav, two
+runs each, before (edf4e9c) and after:
+
+| threads | run before     | after        | word times before | after        |
+| ------- | -------------- | ------------ | ----------------- | ------------ |
+| 1       | 1.193, 1.182 s | 1.091, 1.080 | 0.181, 0.179 s    | 0.075, 0.074 |
+| 16      | 0.415, 0.419   | 0.411, 0.408 | 0.028, 0.029      | 0.018, 0.017 |
+
+9% of the run at 1 thread, as the hypothesis had it (0.08 s); at 16 the
+0.010 s is inside the run's spread and seen in the stage alone. Against
+transformers' times on the 499 recordings (times as docs/COHERE.md
+measures them): the float32 file 10667 of 10678 words on the reference's
+frames, as before, the same 11 off; the int8 file 10443 where it was 10441. test.wav's subtitles are the same bytes. What is left of word
+times at 1 thread is the boundary head, 3.5 G float32 MACs.
+
+## 2026-12-07 - Cohere nano: a token's products, each thread its own rows (hypothesis)
+
+Not a kernel's change: how core/cohere_decoder.c hands a token's products
+to the pool. The tokens are 0.19 s of test.wav's 0.41 s at 16 threads
+(1.03 to 1.06 ms each, 180 of them) and 1.50 ms each at 1.
+
+A token is one column through the decoder's matrices: 14 MB a layer in
+int8 and the head's 16.8 MB, 73 MB in all, each byte one MAC. One column
+through an int8 matrix on one core of the 9950X (a loop of pk_k_gemm_q8,
+1024 inputs, blocks of 32, best of 7, not committed): 164 GMAC/s over
+0.5 MB that stays in L2, 55 to 60 over 134 MB. 73 MB at 55 GB/s is
+1.3 ms: at 1 thread a token is the memory's speed, not the kernel's. At
+16 threads it is 71 GB/s, and the larger model's token (129 MB, 2.71 ms)
+48 GB/s.
+
+The pool deals items from a counter, so which thread takes which rows of
+a matrix differs token to token, and each core's cache sees all 73 MB go
+by. The 9950X has 1 MB of L2 a core and 32 MB of L3 for each eight: 80 MB
+in all, 5 MB a core, where a sixteenth of the decoder is 4.6 MB.
+
+Hypothesis: with a token's products cut into as many runs of rows as
+there are threads, and thread i taking run i of every matrix at every
+token (any other run only when its own is taken or done), the weights
+stay in the caches of the cores that read them, and a token at 16 threads
+goes from 1.03 ms toward the 0.45 ms that 164 GMAC/s a core would allow
+were it one core's work, at least to 0.7 ms. Nothing at 1 thread. The
+outputs are the same bits: an element is still computed whole by one
+call of the kernel, on whole panels. Threads are not pinned; the gain
+needs the system to leave them where they are, which is to be seen.
+
+## 2026-12-07 - Cohere nano: a token's products, each thread its own rows (result: rejected)
+
+co_product for fewer than 16 columns cut each int8 matrix into one run of
+panels a thread, an item taking its thread's run if free and the next free
+one otherwise (a run went to another thread 589 times in 108,000). Same
+subtitles. `pktito-c bench` on test.wav, default threads:
+
+| board                          | run before          | after               | a token before | after            |
+| ------------------------------ | ------------------- | ------------------- | -------------- | ---------------- |
+| 9950X, 16 threads, avx512-vnni | 0.411, 0.408 s      | 0.387, 0.378        | 1.06, 1.05 ms  | 0.88, 0.85       |
+| 12900HK, 14 threads, avx2-vnni | 1.042, 1.037, 1.042 | 1.064, 1.060, 1.054 | 2.31           | 2.40, 2.40, 2.38 |
+
+7% of the run on the 9950X, where the hypothesis asked for 0.7 ms a token
+and got 0.86; 1.8% slower on the 12900HK, whose 24 MB of L3 holds a third
+of the decoder however it is dealt and whose E-cores are given a P-core's
+share. Rejected: a gain on one board and a loss on the other, and telling
+them apart at run time needs the caches' sizes, which core/os.c does not
+read.
+
+What the measurements say of a token on the 9950X, for whoever comes
+back to it (timers round layer()'s calls, and PK_TOK_ACTIVE to set the
+pool's active threads for the tokens; neither committed):
+
+- it is the memory's work at any thread count: with the items dealt,
+  1.48 ms a token at 1 thread, 1.21 at 2, 1.14 at 4, 1.19 at 8, 1.00 at
+  12, 1.09 at 16. Two threads read the 73 MB as fast as sixteen;
+- with each thread its own rows, 1.21 at 2, 1.15 at 4, 1.14 at 8, 0.91
+  at 12, 0.85 at 16: no gain until the threads are on both halves of the
+  chip, each half's L3 then asked for 36 MB of weights and not 73;
+- of a 0.86 ms token, the layers' 52 products are 0.56 ms (10.8 us
+  each, for 65 KB of weights a thread), the head 0.13, the attention's
+  three pool runs a layer 0.15, the norms and quantizes 0.02;
+- an empty pool run of 16 items at 16 threads is 2.6 us (0.95 at 8,
+  0.45 at 4): 52 products and 12 attention runs are 0.17 ms a token of
+  dispatch alone.
+
+So the kernels are not what a token waits for. What would move it is
+fewer bytes a token (nothing here: the weights are int8 and read once),
+or a decoder that fits the caches of the threads reading it (this
+entry's, where there are two L3s), or fewer pool runs a token (q, k and
+v as one run, gate and up as one, the attention of one query on the
+calling thread: 0.1 ms of 1.03 at most, not tried).
+
+## 2026-12-07 - Cohere nano's encoder: the passes between the products (hypotheses)
+
+Not kernels': core/cohere_encoder.c's passes. test.wav's encoder is
+0.174 to 0.175 s at 16 threads and 0.68 to 0.69 at 1 (`pktito-c bench`,
+f365e25). By pass, timers round co_encode's calls, one cold run each
+(not committed), at 16 threads, 8 and 1:
+
+| pass                                                | 16      | 8     | 1     |
+| --------------------------------------------------- | ------- | ----- | ----- |
+| products                                            | 0.122 s | 0.109 | 0.531 |
+| queries and keys normed, rotated, packed (qkv_item) | 0.032   | 0.031 | 0.020 |
+| subsampling                                         | 0.020   | 0.019 | 0.042 |
+| quantize                                            | 0.014   | 0.006 | 0.020 |
+| residual add                                        | 0.010   | 0.005 | 0.004 |
+| attention                                           | 0.009   | 0.009 | 0.062 |
+| RMS norms                                           | 0.008   | 0.004 | 0.008 |
+| gate (silu, multiply)                               | 0.007   | 0.004 | 0.017 |
+
+At 16 threads the passes that are not products are 0.10 s of 0.22, and
+two of them are slower on 16 threads than on 1.
+
+A. qkv_item is a frame an item, and writes that frame's keys into panels
+where 16 frames share each 64 bytes: sixteen threads write the same
+lines. Hypothesis: 16 frames an item, the 16 of a panel's column group,
+takes the pass at 16 threads from 0.032 s to under 0.005 and the encoder
+from 0.175 to about 0.15. Nothing at 1 thread. Same bits: a frame's
+arithmetic is its own.
+
+B. The residual add is a pass on the calling thread over what sixteen
+threads have just written. pk_k_gemm_q8 takes `add`, the residual stream
+as its output: out + v, which co_add's x + r is, the same bits. Hypothesis:
+the last product of each module added into x by the kernel (an int8 matrix
+of one plane; the others as now) takes the 0.010 s away at 16 threads,
+0.004 at 1.
+
+## 2026-12-07 - Cohere nano's encoder: A and B (results: both kept), and C (hypothesis)
+
+9950X, quiet, `pktito-c bench` on test.wav, two runs each, same subtitles:
+
+|                                       | encoder at 16 threads | run at 16      | encoder at 1 |
+| ------------------------------------- | --------------------- | -------------- | ------------ |
+| f365e25                               | 0.174, 0.175 s        | 0.411, 0.408 s | 0.682, 0.685 |
+| A: qkv_item 16 frames an item         | 0.148, 0.148          | 0.383, 0.384   | 0.682, 0.680 |
+| A and B: the kernel adds the residual | 0.141, 0.140          | 0.384, 0.378   | 0.679, 0.684 |
+
+A is the 0.027 s the hypothesis named. B is 0.007 of the 0.010, and
+nothing at 1 thread, where the hypothesis had 0.004: inside that
+stage's spread there.
+
+C. Every RMS norm is followed by a quantize of what it wrote, and so is
+the feed-forward's gate: a frame an item for the norm (T items of 768
+floats), then 16 frames an item for the quantize, on whichever threads
+take them. Hypothesis: the norm, or the gate, and the quantize of its 16
+frames as one item, the floats still in that core's L1 when they are
+quantized, takes 0.008 s of the 0.029 that the norms, gates and
+quantizes are at 16 threads, and saves half the pool runs. Same bits.
+
+## 2026-12-07 - Cohere nano's encoder: C (result: kept), and the subsampling's items (a trial, kept)
+
+C, the norm or the gate with its quantize as one item of 16 frames: the
+encoder at 16 threads 0.141, 0.140 -> 0.135, 0.135 s; at 1 thread 0.679,
+0.684 -> 0.673, 0.678. The run at 16 threads 0.369, 0.372 s. 0.006 of the
+0.008 the hypothesis named. Same subtitles.
+
+The passes again after A, B and C (timers, warm, the stage's 0.135 s at
+16 threads shared out by them): products 0.092, subsampling 0.017, gate
+and its quantize 0.009, attention 0.009, norms and their quantizes 0.008,
+qkv 0.007. The products are no faster at 16 threads than at 8 (0.52 s at
+1 thread, 0.093 at 8, 0.092 at 16). Parakeet v3 on the same clip: 1.239 s
+at 1 thread, 0.352 at 4, 0.194 at 8, 0.161 at 16, so 7.7 times is what
+sixteen threads give that model here, and this encoder has 5.
+
+The subsampling was 0.037 s at 1 thread and 0.017 at 16: 16 frames an
+item is 16 items for a 20 s chunk, one a thread. Tried before it was
+written down as a hypothesis, which it would have been: more items than
+threads let a thread that finishes early take another, at the cost of
+the edge rows each item makes again.
+
+| CO_SUB_BLOCK | encoder at 16 threads | at 1         |
+| ------------ | --------------------- | ------------ |
+| 16           | 0.135, 0.135 s        | 0.673, 0.678 |
+| 8            | 0.126, 0.128          | 0.677, 0.680 |
+| 4            | 0.124, 0.122          | 0.681, 0.693 |
+
+8 kept: most of the gain, and nothing a single thread can see. The run
+at 16 threads is 0.366, 0.365 s, where f365e25 was 0.411, 0.408; at 1
+thread 1.068 where it was 1.091, 1.080.
+
+## 2026-12-08 - Cohere nano's threads on the 12900HK, and which of its cores are fast (results: kept)
+
+The hypothesis is backend/neon/CLIMB.md's of this day, from the M4 Pro:
+the transcriber's pool a thread a core of every kind but the slowest.
+The 12900HK (six P, eight E, Ubuntu's Linux 7.0.0-38, gcc 15.2,
+avx2-vnni), e978b93, test.wav, `pktito-c bench -t N`, best of 3:
+
+| threads         | whole   | encoder | tokens          |
+| --------------- | ------- | ------- | --------------- |
+| 1               | 2.423 s | 1.531   | 0.623 (3.46 ms) |
+| 6               | 0.854   | 0.458   | 0.283 (1.57)    |
+| 8               | 0.946   | 0.485   | 0.353 (1.96)    |
+| 12              | 0.937   | 0.437   | 0.394 (2.19)    |
+| 14, the default | 0.971   | 0.455   | 0.413 (2.29)    |
+| 16              | 0.970   | 0.458   | 0.409 (2.27)    |
+| 20              | 0.938   | 0.453   | 0.379 (2.10)    |
+
+As on the M4 Pro, the tokens are quickest on the fast cores alone and
+the encoder gains nothing past them.
+
+With the pool pk_os_cores_but_slowest's, the default stayed 14: under
+this kernel every one of the board's twenty CPUs says cpu_capacity 1024,
+P and E alike, where the kernels before said none and core/os.c read the
+cpufreq maxima (5.0 and 4.9 GHz for the P cores, 3.8 for the E), so
+pk_os_fast_cores and pk_os_cores_but_slowest had been answering "one
+kind" here for every model since the kernel changed. core/os.c now takes
+the cpufreq maxima where every core's capacity is the same. After, three
+runs each:
+
+|                                           | before (14 threads)         | after                           |
+| ----------------------------------------- | --------------------------- | ------------------------------- |
+| Cohere nano, test.wav                     | 0.912, 0.969, 0.966 s       | 0.851, 0.852, 0.852 (6 threads) |
+| Parakeet v2, --cpu, best of 5, two rounds | 0.739, 0.726                | 0.770, 0.728                    |
+| Parakeet v3, the same                     | 0.748, 0.744                | 0.745, 0.745                    |
+| the diarizer alone, bench --speakers      | 0.333, 0.332                | 0.332, 0.332                    |
+| B2's embedding of 4 s, best of 20 (mean)  | 16.64 ms (17.22), 8 threads | 16.95 (17.48), 6 threads        |
+| B4's                                      | 57.40 (57.97), 8            | 58.46 (59.56), 6                |
+
+Parakeet and the diarizer race the fast kind against every core and keep
+what they kept. The embedders' count goes from eight to the six P cores
+and they are 2% slower by it (at -t 8 after: 16.88 and 57.01 ms), which
+is the count's rule (backend/neon/CLIMB.md, 2026-12-06) meeting a board
+it was not measured on. KEPT, both: nano's default is 12% quicker here.
+
+Not done: the embedders' count on a board of six fast cores and eight
+slow, where eight threads are 2% better than six.
+
+## 2026-12-09 - Cohere Transcribe 2: cross-uarch x86 microkernel + engine climb (A1 rejected; A2, B1, B2, D1, D2, D4, D5 kept)
+
+Profiled Cohere Transcribe 2 nano (`wonderland_ch_01.wav`, 640.5 s, 23 chunks, 2944 tokens) across `evo1` (Ryzen AI Max+ 395, 16c Zen 5, `avx512-vnni`), `storage1` (i9-12900HK, 6P+8E Alder Lake, `avx2-vnni`), and `orbot1` (Ryzen 7 7735HS, 8c Zen 3+, `avx2`). Key pass shares before changes: `cross.pack` (1 frame/item false sharing + 14.4 MB per-chunk `memset`) was 84.0% of cross keys on `evo1`, 39.8% on `storage1`, and 32.2% on `orbot1`; `dec.cross_att` was 27.5-49.0% of the decoder, already at ~85-90% of DRAM/IF read bandwidth (33.5 GB FP32 cross-KV read per run: 107 GB/s on `evo1`, 45-46 GB/s on `storage1`/`orbot1`); `dec.argmax` was 3.7-4.2% on x86 (18.5% on M4 Pro).
+
+### Microkernel hypotheses and results (`backend/avx2/kernels.c`)
+
+- **A1 (rejected)**: `k_gemm_f32` `T=1` multi-panel ZMM (`MP=8`) and YMM remainder (`MR=8/4/2`). Bit-exact (`kcheck` 3,352/3,352), but interleaved A/B was level on `evo1`, `storage1`, `orbot1`, and `gmk1` because `dec.cross_att` is DRAM/IF-bandwidth bound. Reverted.
+- **A2 (kept)**: `avx512-vnni` 2-panel `q8_zmm_few` for `T = 2..16` (`PK_Q8_ZMM_XOFF = 17`) plus ZMM `k_glu` via `z_sigmoid`. `q8bench` on `evo1` jumped +53% to +69% on `T = 4..12` (`T=6`: 241.8 -> 407.8, `T=8`: 248.1 -> 378.9, `T=12`: 251.1 -> 392.2 GMAC/s) and +4-5% at `T=16` (378.9 -> 393.9). Won steady-state interleaved rounds on `evo1` 2B (`B=8`: 8.682 -> 8.631 s; `B=16`: 8.536 -> 8.480 s) and cut Intel Tiger Lake (`surface8.local`) `tokens` by -10.0% (1.452 -> 1.307 s).
+- **B1 (kept)**: `avx2-vnni` `PK_Q8_XOFF = 25` (eliminates the `T=16` `wsum` cliff on Alder Lake `storage1`): `q8bench` at `T=16` jumped 189.5/182.7/200.4 -> 206.7/202.8/211.6 GMAC/s (+9.1% / +11.0% / +5.6%), `T=18` +9-11%, `T=24` +5-6%; level to +2% on Zen 5 `avx2-vnni`, zero regression at `T >= 30`.
+- **B2 (kept; intermediate C 16x3 and C 16x4 rejected)**: `avx2` non-VNNI zero-spill 4-pointer inline-ASM `q8a_full4` (16x4) + 4-chain `q8_avx2_one` (`T=1`) + `q8_tile_full` (`T=2,3`). An intermediate C `16x3` tile regressed Zen 2 (`hopper0`) and Golden Cove (`storage1`) by 1-2% (worse `vpabsb` ratio), and C `16x4` spilled 143-193 times to stack under clang 21; zero-spill `q8a_full4` inline ASM eliminated the gcc/clang gap completely. `q8bench` `T=1` jumped +30% to +48% across every x86 CPU (`orbot1` 55.6 -> 76.0, `gmk1` clang 21 49.3 -> 72.9, `hopper0` 39.8 -> 56.9, `storage1` 51.7 -> 67.3 GMAC/s), and `T = 8..256` jumped +5.6% to +11.5% on Zen 3/3+ (`orbot1` 89.7 -> 95.3, `gmk1` clang 21 75.6 -> 81.8, `T=8` 76.7 -> 85.5).
+
+### Cohere engine changes (`core/cohere*.c`, `core/env.c`, `core/asr.c`)
+
+- **D1 (kept)**: 16-frame tiled `cross_item` + padding-only zeroing in `core/cohere_decoder.c` (removes 14.4 MB/chunk `memset` and false sharing): cross keys dropped 7.9x on `evo1` nano (0.220 -> 0.028 s) and 8.0x on 2B (0.449 -> 0.056 s), -44% on `storage1` and `hopper0`, -41% on `orbot1`.
+- **D2 (kept)**: parallel + 64-float branchless block-vectorizable exact `argmax` in `core/cohere_decoder.c`: tokens -3.7% to -4.3% on x86 (-18.9% on M4 Pro).
+- **D4 (kept)**: split hybrid-core tuning (`c->wide` for single-chunk encode, `c->dec_wide` raced in `co_slots_step` for batched decode and alignment; `fast <= 1` skips race and uses all cores). Fixes Wildcat Lake (1P+4E, `1t -> 5t`, 2.45x faster) and Strix Point (4 Zen 5 + 6 Zen 5c, `4t -> 10t`, +36.6% faster) while keeping fast P-cores for batched decoding on Alder Lake (`6P` decode + `14t` multi-lane encode).
+- **D5 (kept)**: multi-chunk CPU encoder lanes (`PKTITO_COHERE_LANES`, 1..4; default 4 at >= 12 cores, 2 on 10-core hybrid, 1 at <= 8 cores). Eliminates cross-CCD and hybrid-core barrier stalls via chunk-level atomic work stealing: on `evo1` nano (sustained TDP) `L=1` 2.416 -> `L=2` 2.259 -> `L=3` 2.198 -> `L=4` 2.136 s; on `9950X` nano `L=1` 2.436 -> `L=4` 2.208 s; on `storage1` `L=1` 7.295 -> `L=4` 6.865 s; on single-CCD 8c `orbot1` `L=1` (7.813 s) beats `L=2..4` (7.883-8.121 s).
+
+### Verification and cross-microarchitecture x86 results (`ch01.wav`, 640.5 s, nano unless noted)
+
+Every host below passed `tests/kcheck` (3,352/3,352 per supported ISA), `tests/q8check` (385/385 at guard pages), and bit-exact JSON parity against `tests/data/test.cohere-nano.json` (Windows binaries cross-built via `llvm-mingw` clang and signed with Azure Trusted Signing; `gmk1` verified under both gcc 15 and clang 21).
+
+| Host              | CPU / microarchitecture                   | OS    | Backend       | Before (`a4cf628`)   | After                                            | Speedup                |
+| ----------------- | ----------------------------------------- | ----- | ------------- | -------------------- | ------------------------------------------------ | ---------------------- |
+| `evo1`            | Ryzen AI Max+ 395 (16c Zen 5, sustained)  | Linux | `avx512-vnni` | 2.606 s (245.8x)     | 2.136 s (299.9x)                                 | +22.0%                 |
+| `evo1` (2B)       | Ryzen AI Max+ 395 (16c Zen 5, sustained)  | Linux | `avx512-vnni` | 8.682 s (73.8x)      | 7.626 s (84.0x)                                  | +13.8%                 |
+| `9950X`           | Ryzen 9 9950X (16c Zen 5)                 | WSL2  | `avx512-vnni` | 2.535 s (252.6x)     | 2.208 s (290.1x)                                 | +14.8%                 |
+| `9950X` (2B)      | Ryzen 9 9950X (16c Zen 5)                 | WSL2  | `avx512-vnni` | 7.985 s (80.2x)      | 7.326 s (`L=2`: 7.265 s, 88.2x)                  | +9.0% (+9.9%)          |
+| `vivobook`        | Ryzen AI 9 365 (4 Zen 5 + 6 Zen 5c)       | Win11 | `avx512-vnni` | 6.219 s (103.0x, 4t) | 4.552 s (140.7x, 10t)                            | +36.6%                 |
+| `lenny.local`     | Ryzen 7 PRO 8840HS (8c Zen 4)             | Win11 | `avx512-vnni` | 4.838 s (132.4x)     | 4.899 s (130.7x; tokens -4.1%, 23% bg)           | level (2.0x vs `avx2`) |
+| `lenny.local`     | Ryzen 7 PRO 8840HS (8c Zen 4, forced)     | Win11 | `avx2`        | 9.848 s (65.0x)      | 9.592 s (66.8x)                                  | +2.7%                  |
+| `surface8.local`  | Core i7-1185G7 (4c Tiger Lake)            | Win11 | `avx512-vnni` | 8.197 s (78.1x)      | 8.221 s (77.9x; tokens 1.452 -> 1.307 s, -10.0%) | level total / -10% tok |
+| `surface8.local`  | Core i7-1185G7 (4c Tiger Lake, forced)    | Win11 | `avx2`        | 17.722 s (36.1x)     | 17.360 s (36.9x; tokens -7.0%)                   | +2.1%                  |
+| `storage1`        | Core i9-12900HK (6P+8E Alder Lake)        | Linux | `avx2-vnni`   | 7.486 s (85.6x, 6t)  | 6.865 s (93.3x, 14t enc / 6t dec)                | +9.0%                  |
+| `desktop-9bulfme` | Core 3 304 (1P+4E Wildcat Lake)           | Win11 | `avx2-vnni`   | 25.593 s (25.0x, 1t) | 10.446 s (61.3x, 5t)                             | +145.0% (2.45x)        |
+| `nucboxg5`        | Intel N97 (4c Gracemont, 12W; `test.wav`) | Win11 | `avx2-vnni`   | 3.493 s (17.2x)      | 3.481 s (17.2x; `ch01` thermally throttled)      | +0.3%                  |
+| `orbot1`          | Ryzen 7 7735HS (8c Zen 3+)                | Linux | `avx2`        | 8.325 s (76.9x)      | 7.813 s (82.0x)                                  | +6.6%                  |
+| `gmk1`            | Ryzen 7 7730U (8c Zen 3, 15W)             | Linux | `avx2`        | 13.960 s (45.9x)     | 12.973 s gcc / 12.952 s clang (49.5x)            | +7.8%                  |
+| `hopper0`         | Ryzen 7 PRO 4750G (8c Zen 2)              | Linux | `avx2`        | 10.638 s (60.2x)     | 10.538 s (60.8x; cross -44%, tokens -3.4%)       | +0.9%                  |
+
+Zen 4 note (`lenny.local`): Zen 4 does not expose `avx2-vnni` (`avxvnni` absent), so `avx512-vnni` (double-pumped 2x256-bit in hardware) is its only VNNI path and delivers 2.0x end-to-end speedup over `avx2` (4.84-4.90 s vs 9.59 s). Similarly, Intel Tiger Lake (`surface8.local`) lacks `avx2-vnni` and gains 2.1x from `avx512-vnni` over `avx2` (8.20 s vs 17.36 s).

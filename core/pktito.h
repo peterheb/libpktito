@@ -20,9 +20,8 @@
  *                                 pk_steps_new, the same in steps for a
  *                                 caller who runs the transcribing itself
  *                pk_asr_run       the low-level path: 16 kHz samples in,
- *                                 tokens with times out, NeMo's to the bit
- *   text         pk_text,         tokens to UTF-8, as NeMo writes them, and
- *                pk_words         to words with times
+ *                                 what was heard out (pk_heard): its text,
+ *                                 its words with their times, its tokens
  *   segments     pk_asr_speech    Silero's speech segments of a recording;
  *                pk_vad_probs,    its per-frame speech probabilities, and
  *                pk_segments      get_speech_timestamps' segments from them
@@ -32,8 +31,8 @@
  *                                 transcribes them, each chunk's decoder
  *                                 beside the next one's encoder
  *   captions     pk_captions      words with times to a subtitle track's cues
- *   language     pk_language      which of the 25 languages words are in
- *   sentences    pk_sentences     tokens to the sentences a transcript reads in
+ *   language     pk_language_guess  which of 25 languages words are in
+ *   sentences    pk_sentences     words to the sentences a transcript reads in
  *   speakers     pk_diar_run      who speaks when: each speaker's
  *                                 probability every 10 ms, from a
  *                                 diarizer's model
@@ -50,7 +49,7 @@
  * NULL for the defaults. A time is in its own unit: a token's or a word's
  * in encoder frames (pk_model_frame_seconds), a stretch of audio's in
  * samples, a caption's in milliseconds. A language is a two-letter code, as
- * pk_language names it. core/wav.h reads WAV and AIFF files, front to back
+ * pk_language_guess names it. core/wav.h reads WAV and AIFF files, front to back
  * or, in a file that can seek, from any frame, and core/resample.h brings
  * another rate to the model's, from any sample on: pktito-c's file_audio
  * (core/cli.c) puts the two together as a pk_audio.
@@ -61,7 +60,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PKTITO_VERSION "0.9.9"
+/* a.b.c, and before a release a.b.c-beta.N, then a.b.c-rc.N (the
+ * candidates), as SemVer writes them. A pre-release is its release to
+ * what a file or edition needs (pktito_min, models.json's needs): main
+ * carries the formats it is to ship with. */
+#define PKTITO_VERSION "1.0.0-beta.1"
 
 /* ---------------------------------------------------------------- model --- */
 
@@ -113,6 +116,42 @@ void pk_model_describe(const pk_model *m, pk_model_info *out);
  * diarizer a row of its probabilities (0.01). */
 int    pk_model_rate(const pk_model *m);
 double pk_model_frame_seconds(const pk_model *m);
+
+/* What a model is and can do: a caller asks, and does not tell a family by
+ * its name (docs/API-1.0.md). family and id last as long as the model. */
+typedef enum { PK_TASK_ASR = 1, PK_TASK_DIAR, PK_TASK_EMBED } pk_task;
+typedef enum { PK_STYLE_DEFAULT = 0, PK_STYLE_VERBATIM, PK_STYLE_CLEAN } pk_style;
+typedef struct {
+    pk_task     task;
+    const char *family;         /* "parakeet-tdt", "cohere-asr", ...: the file's architecture */
+    const char *id;             /* the file's digest, 64 hex digits: what a stored result
+                                   names its model by, beside pk_model_name */
+    const char *languages;      /* a recognizer's, as its file lists them; NULL: not said */
+    int    takes_language;      /* a caller may tell it the language spoken */
+    int    tells_language;      /* it says a chunk's language itself */
+    int    takes_context;       /* words to expect */
+    int    styles;              /* bit 1 << s for each pk_style s it writes in */
+    int    word_times;          /* 1: its words have times */
+    int    streams;             /* it hears a recording a stretch at a time as it arrives */
+    int    fast_mode;           /* pk_asr_set_fast_mode changes something */
+    double time_step_s;         /* what its times are multiples of: 0.08, 0.01 */
+    double chunk_s;             /* the chunk it is measured at: pk_transcribe_defaults' */
+    double max_chunk_s;         /* the most it hears at once; 0: no limit of its own */
+    int    retry, context;      /* pk_transcribe_defaults' for it; 0: it has neither */
+} pk_model_caps;
+
+void pk_model_caps_get(const pk_model *m, pk_model_caps *out);
+
+/* What a caller may say of a recording: NULL and PK_STYLE_DEFAULT are the
+ * model's own. A model that cannot take a value refuses it, with why in
+ * err (pk_asr_check: 0, or -1), and never ignores it. */
+typedef struct {
+    const char *language;       /* one of the model's languages ("de"), or NULL */
+    const char *context;        /* words to expect, or NULL */
+    pk_style    style;
+} pk_ask;
+
+int pk_asr_check(const pk_model *m, const pk_ask *ask, char *err, size_t errlen);
 
 /* The speakers a diarizer's model tells apart (8 for Nemotron 3
  * Diarization), or 0 for a recognizer's. */
@@ -171,7 +210,9 @@ typedef struct pk_asr pk_asr;
  * threads and the memory for that the first time a recording takes them. */
 pk_asr *pk_asr_new(const pk_model *m, int threads);
 void    pk_asr_free(pk_asr *a);
+
 int     pk_asr_threads(const pk_asr *a);
+const pk_model *pk_asr_model(const pk_asr *a);      /* the model it was made for */
 
 /* The fast mode, off until asked for: the encoder's activations in blocks
  * of 64 inputs, not 32, wherever an input is whole blocks of 64 (every one
@@ -244,19 +285,54 @@ int     pk_asr_use_qnn(pk_asr *a, int on, const char *cache, char *err, size_t e
  * why in err. */
 int     pk_qnn_chip(char *chip, size_t cap, char *err, size_t errlen);
 
-/* One token of a transcript: a piece of the vocabulary, the encoder frame
- * it was emitted at, and the number of frames TDT says it lasts. */
+/* What was heard in a stretch of audio: its text, its words and its
+ * tokens. The same for every recognizer, whatever its tokens are; times are
+ * samples at pk_model_rate, counted from the stretch's first, and multiples
+ * of the model's time step (pk_model_caps: 1280 samples for Parakeet, whose
+ * step is NeMo's encoder frame, so NeMo's frame is a time / 1280).
+ *
+ * A token is a piece of the vocabulary and when the model wrote it: for
+ * Parakeet the frame it was emitted at and the frames TDT says it lasts;
+ * for a model whose tokens have no times of their own, its share of its
+ * word's. A token alone may not be text (pk_piece). */
 typedef struct {
-    int32_t id, frame, dur;
+    int32_t id, start, end;
 } pk_tok;
+
+/* A word: bytes [text, text + len) of the stretch's text, the punctuation
+ * it carries with it, and when it was said, [start, end). said is where
+ * the last of its tokens with a letter or a digit ends: start <= said <=
+ * end, and the time past it is what the model gave the marks that close
+ * it. A word is tokens [tok, tok + ntok): for Parakeet NeMo's words, a
+ * word starting at a piece with SentencePiece's space; in text written
+ * without spaces, a character or a few. */
+typedef struct {
+    int32_t text, len;
+    int32_t start, end, said;
+    int32_t tok, ntok;
+} pk_word;
+
+typedef struct {
+    const char    *text;        /* UTF-8, NUL-terminated: for Parakeet as NeMo writes it */
+    size_t         text_len;
+    const char    *language;    /* the code asked for (pk_ask), or NULL: not known, which
+                                   pk_language_guess may tell */
+    const pk_word *words;
+    long           n_words;
+    const pk_tok  *toks;
+    long           n_toks;
+} pk_heard;
 
 /* Transcribe n samples of 16 kHz mono audio, nominally in [-1, 1], as one
  * utterance: the whole of it through the encoder at once, as NeMo's
- * transcribe() does with a file. *toks points at the tokens, which belong to
- * the transcriber and last until its next call. Returns their count, or -1
- * if memory runs out or the encoder can't run (a slim model's with no
- * accelerator's encoder given, the accelerator failing it, or an input
- * longer than it takes). A sample that is not finite is read as 0.
+ * transcribe() does with a file. ask is what the caller says of it, or
+ * NULL (pk_asr_check). *out is what was heard, which belongs to the
+ * transcriber and lasts until its next call. Returns the count of tokens,
+ * or -1 if the model cannot take the ask, memory runs out or the encoder
+ * can't run (a slim model's with no accelerator's encoder given, the
+ * accelerator failing it, or an input longer than it takes: a model's
+ * max_chunk_s, and 2^31 samples for any). A sample that is not finite is
+ * read as 0.
  *
  * The encoder's attention costs grow with the square of the length, and
  * its working memory with the length: a minute is about 60 MB. Long
@@ -266,7 +342,7 @@ typedef struct {
  * the power throttling Windows gives a process without a window, and runs
  * SVE at 128 bits where Linux gives it more, as the transcriber's own
  * threads are for good; it leaves as it came (core/os.h). */
-long pk_asr_run(pk_asr *a, const float *x, size_t n, const pk_tok **toks);
+long pk_asr_run(pk_asr *a, const float *x, size_t n, const pk_ask *ask, pk_heard *out);
 
 /* A stretch of a recording, in samples; end is exclusive. */
 typedef struct { int64_t start, end; } pk_seg;
@@ -276,23 +352,20 @@ typedef struct { int64_t start, end; } pk_seg;
 typedef struct {
     size_t        i, n;         /* this chunk, of how many */
     pk_seg        at;           /* its samples in the recording */
-    const pk_tok *toks;         /* its tokens, frames from at.start, retries' included */
-    long          count;
+    pk_heard      heard;        /* what was heard in it, times from at.start, retries' included */
     int           retried;      /* stretches of it transcribed again */
     int64_t       done, total;  /* samples of chunks done, of all of them: progress */
-    int32_t       at_frame;     /* at.start in encoder frames, rounded: a token's frame
-                                   plus this counts from the recording's start */
     int           provisional;  /* of a recording still being read (pk_asr_transcribe): 1
                                    where this chunk comes again at the end */
 } pk_chunk_out;
 
-/* Has each chunk of a run in order, on the calling thread, its tokens
+/* Has each chunk of a run in order, on the calling thread, what was heard
  * lasting until it returns; nonzero stops the run there. */
 typedef int (*pk_chunk_fn)(void *arg, const pk_chunk_out *c);
 
-/* pk_asr_run over a recording's chunks c[0..n) of x (pk_chunks): fn has
- * chunk i's tokens as pk_asr_run would return them, the same bits, and
- * retried 0. Each chunk's decoder runs beside the next chunk's encoder, on a
+/* pk_asr_run over a recording's chunks c[0..n) of x (pk_chunks), with ask
+ * said of each (or NULL): fn has what pk_asr_run would return for chunk i,
+ * the same bits, and retried 0. Each chunk's decoder runs beside the next chunk's encoder, on a
  * thread of its own, so that only the last one's is waited for, and fn has
  * a chunk once the next one's encoder is done: 1.2 to 5.6% less time than
  * through pk_asr_run a chunk at a time where there are more than four
@@ -311,8 +384,8 @@ typedef int (*pk_chunk_fn)(void *arg, const pk_chunk_out *c);
  * chunk's joint half, 1 MB at 30 s, for each lane: about 45 MB a lane at
  * 30.72 s. Returns 0, 1 when fn stopped it, or -1 if memory runs out or the
  * encoder can't run, as pk_asr_run's (fn has then seen the chunks before). */
-int pk_asr_run_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, pk_chunk_fn fn,
-                      void *arg);
+int pk_asr_run_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, const pk_ask *ask,
+                      pk_chunk_fn fn, void *arg);
 
 /* A recording of any length, x, to its transcript, with all the
  * processing pktito does for one: the high-level path, where pk_asr_run is
@@ -360,9 +433,14 @@ typedef struct {
     double max_chunk_s;         /* 30.72: the most the encoder hears at once (README, "Long recordings") */
     int    retry;               /* 1: speech the model wrote nothing for heard again */
     int    context;             /* 1: a cut in mid-sentence heard with the speech past it */
+    pk_ask ask;                 /* the language, the style: nothing */
 } pk_transcribe_opts;
 
-void pk_transcribe_defaults(pk_transcribe_opts *o);
+/* m's own: the chunk it was measured at, and the retry and the context
+ * where it has them (pk_model_caps). A run is refused (-1, NULL) with a
+ * chunk longer than the model takes, a retry or a context it has not, or
+ * an ask it cannot take. */
+void pk_transcribe_defaults(const pk_model *m, pk_transcribe_opts *o);
 
 int pk_asr_transcribe(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o, pk_chunk_fn fn,
                       void *arg);
@@ -374,7 +452,7 @@ int pk_asr_transcribe(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o,
  * rest is jobs, each a stretch of x to hear: a chunk whole, or a stretch
  * of one that the retry hears again. The caller reads a job's samples from
  * x and hears them with pk_asr_run, on any transcriber of the same model
- * and mode, on any thread, and hands its tokens back with pk_steps_put,
+ * and mode, on any thread, and hands what it heard back with pk_steps_put,
  * the jobs in any order;
  * pk_steps_take has each chunk in order once its job and its retries are
  * in. They are the bits pk_asr_transcribe's fn has: pk_asr_run's are the
@@ -389,7 +467,7 @@ int pk_asr_transcribe(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o,
  * and one at a time, since each is heard only while the recording's
  * budget for them lasts, which the last one's tokens decide
  * (core/transcribe.c, RETRY_SHARE). pk_steps_put returns 0, or -1 if
- * memory runs out, count is -1 (pk_asr_run failed), or j is not a job of
+ * memory runs out, heard is NULL (pk_asr_run failed), or j is not a job of
  * s's that is out, as pk_steps_job handed it out. pk_steps_take returns 1
  * with the next chunk in *out, its tokens lasting until the next call on
  * s; 0 while that chunk is not done; -1 if memory runs out. The run is
@@ -416,32 +494,15 @@ typedef struct {
 pk_steps *pk_steps_new(pk_asr *a, const pk_audio *x, const pk_transcribe_opts *o);
 size_t    pk_steps_chunks(const pk_steps *s);
 int       pk_steps_job(pk_steps *s, pk_job *j);
-int       pk_steps_put(pk_steps *s, const pk_job *j, const pk_tok *toks, long count);
+int       pk_steps_put(pk_steps *s, const pk_job *j, const pk_heard *heard);
 int       pk_steps_take(pk_steps *s, pk_chunk_out *out);
 void      pk_steps_free(pk_steps *s);
 
-/* The text of n tokens, UTF-8 and NUL-terminated in out[cap]: SentencePiece's
- * decoding with NeMo's one change to it, the space before punctuation taken
- * away. Returns the text's length; if that is cap or more, out holds as much
- * as fits, cut at a character's boundary. */
-size_t pk_text(const pk_model *m, const pk_tok *t, size_t n, char *out, size_t cap);
-
-/* One piece of the vocabulary as UTF-8 and its length, with SentencePiece's
- * U+2581 still standing for a space: for printing a token on its own. */
+/* One piece of the vocabulary and its length, with SentencePiece's U+2581
+ * still standing for a space: for printing a token on its own. A piece
+ * may be less than a character, and no UTF-8 alone: one byte of one (a
+ * Cohere model's 0xE3, the first of a kana's three). */
 const char *pk_piece(const pk_model *m, int32_t id, size_t *len);
-
-/* The words of n tokens, as NeMo groups them for its word timestamps: a
- * word starts at a token whose piece starts with SentencePiece's space
- * (and at the first token), and the tokens after it that do not belong to
- * it, punctuation included. A word spans encoder frames [start, end): its
- * first token's frame to its last token's frame plus that token's duration.
- * Returns how many words there are; out has room for n. */
-typedef struct {
-    int32_t tok, ntok;          /* its tokens: t[tok] .. t[tok + ntok - 1] */
-    int32_t start, end;         /* in encoder frames */
-} pk_word;
-
-size_t pk_words(const pk_model *m, const pk_tok *t, size_t n, pk_word *out);
 
 /* The backend the library runs, picked from those it was built with for
  * this CPU, e.g. "neon-dp (ARMv8.2 NEON: SDOT int8, fp32)": the text before
@@ -545,7 +606,8 @@ typedef struct {
 
 void pk_seg_defaults(pk_seg_params *p);
 
-/* get_speech_timestamps_from_probs (silero_vad/utils_vad.py, v6.2.3): the
+/* get_speech_timestamps_from_probs (silero_vad/utils_vad.py; core/segment.c
+ * says of which day): the
  * speech in n frames' probabilities, with p, or Silero's defaults where p is
  * NULL. Returns how many segments there are; if that is more than cap, out
  * is unfinished. 2n + 1 is always enough. */
@@ -578,6 +640,7 @@ typedef struct {
     int     frame;
     double  threshold, neg_threshold;
     double  min_silence_samples, speech_pad_samples;
+    double  last_speech_end;        /* the last end given: a start's pad stops at it */
     int     triggered;
     int64_t temp_end, current_sample;
 } pk_vad_iter;
@@ -611,34 +674,57 @@ long pk_chunks(const pk_audio *x, const pk_seg *speech, size_t n_speech, int64_t
 
 /* ------------------------------------------------------------- captions --- */
 
-/* A word to caption: its text, UTF-8 with the punctuation it carries (as
- * pk_text writes a pk_word's tokens), and when it was said, in
- * milliseconds. */
+/* A word of a transcript, for what works on one whatever model wrote it
+ * (pk_captions, pk_sentences, pk_language_guess): its text, UTF-8 and
+ * NUL-terminated, with the punctuation it carries, and when it was said in
+ * milliseconds of the recording, the unit a subtitle is written in. said
+ * is pk_word's, where its letters end, which pk_sentences reads and the
+ * others do not. glued is 1 where no space goes between it and the word
+ * before it: a line of several words is their texts with a space before
+ * each that is not glued. Japanese and Chinese are written so, a word
+ * there a character or a few.
+ *
+ * pk_twords makes them of a chunk: out[i] for h's word i, the times from
+ * the recording's start for a chunk that starts at sample `at` (rounded
+ * to the millisecond, a half up), at `rate` samples a second, the texts
+ * copied one after another into buf, each with its NUL; glued as the
+ * chunk's text has them, and for its first word, which follows another
+ * chunk's last, whether it starts with a Chinese character or a kana.
+ * Returns the bytes
+ * of buf the texts take, h->text_len + h->n_words at most; with less room
+ * than that in cap, nothing is written. */
 typedef struct {
     const char *text;
-    int64_t     start, end;
-} pk_capword;
+    int64_t     start, end, said;
+    int         glued;
+} pk_tword;
+
+size_t pk_twords(const pk_heard *h, int64_t at, int rate, char *buf, size_t cap, pk_tword *out);
 
 /* A cue of a subtitle track: words [first, first + n), shown from start to
  * end (milliseconds), on one line, or on two with the second from word
- * line2 on (0: one line). chars is what a reader reads, graphemes and the
- * spaces between words; flags say where the track could not be all it
- * should. */
+ * line2 on (0: one line); a line is its words' texts, with a space before
+ * each that is not glued. chars is what a reader reads, graphemes and the
+ * spaces between words - in Japanese, Chinese and Korean counted in
+ * half-widths, a full-width character two; flags say where the track could
+ * not be all it should. */
 typedef struct {
     int32_t first, n, line2, chars, flags;
     int64_t start, end;
 } pk_cue;
 
 enum {
-    PK_CUE_FAST   = 1,  /* over 20 characters a second to read: the words come faster than that */
+    PK_CUE_FAST   = 1,  /* over 20 characters a second to read (Japanese 9, Chinese 11, Korean 14):
+                           the words come faster than that */
     PK_CUE_SHORT  = 2,  /* on for less than a second: the next words or the recording's end come first */
     PK_CUE_FORCED = 4,  /* a word, or words said over each other, too wide or too long for any cue */
     PK_CUE_PAUSE  = 8,  /* cut at a pause in mid-sentence: shown with an ellipsis, U+2026, after its
                            last word, which chars and its last line count */
 };
 
-/* The captions of n words in order: lines of at most 42 characters, one or
- * two to a cue, each cue on from its first word until a little after its
+/* The captions of n words in order: lines of at most 42 characters (16
+ * full-width ones in Japanese and Korean, 18 in Chinese), one or two to a
+ * cue, each cue on from its first word until a little after its
  * last, and the words cut into cues where their pauses, punctuation and
  * timing read best - the cheapest of every possible cut by
  * core/captions.c's costs, not the first that fits. speaker, if not NULL,
@@ -646,25 +732,29 @@ enum {
  * wherever the words' times let one end (they always do for pktito's own
  * words, which never overlap); a speaker's name, to be counted in the
  * line, goes in the text of the first word of their turn. lang is the
- * words' language as pk_language names it: "en" adds the English rules (no
+ * words' language as pk_language_guess names it: "en" adds the English rules (no
  * cue or line ends on "the" or "to"; an abbreviation's period ends no
- * sentence), and another, or NULL, leaves punctuation and pauses.
+ * sentence), "ja", "zh" and "ko" their own line and reading rate, and
+ * another, or NULL, leaves punctuation and pauses. Between words with no
+ * space between them a line breaks before a phrase where the writing
+ * shows one, and not inside a word of katakana or a number.
  * media_end is when the recording ends (ms), or 0 if unknown. out has room
  * for n. Returns the count of cues, or -1 if memory runs out (91 bytes a
  * word, given back before it returns). */
-long pk_captions(const pk_capword *w, size_t n, const int32_t *speaker, const char *lang, int64_t media_end,
+long pk_captions(const pk_tword *w, size_t n, const int32_t *speaker, const char *lang, int64_t media_end,
                  pk_cue *out);
 
-/* The language of n words, one of the 25 the multilingual model writes (bg
- * cs da de el en es et fi fr hr hu it lt lv mt nl pl pt ro ru sk sl sv uk),
- * as its two-letter code: the language their commonest words are commonest
- * in (core/language.c). NULL for words too few, or no language ahead by
- * enough. Only the words' text is read. */
-const char *pk_language(const pk_capword *w, size_t n);
+/* The language of n words, as its two-letter code: one of the 25 Parakeet's
+ * multilingual model writes (bg cs da de el en es et fi fr hr hu it lt lv
+ * mt nl pl pt ro ru sk sl sv uk), the language their commonest words are
+ * commonest in, or one told by its writing alone (ar ja ko vi zh), which
+ * Cohere Transcribe writes too (core/language.c). NULL for words too few,
+ * or no language ahead by enough. Only the words' text is read. */
+const char *pk_language_guess(const pk_tword *w, size_t n);
 
 /* ------------------------------------------------------------ sentences --- */
 
-/* A sentence: tokens [first, first + n) of those pk_sentences was given. */
+/* A sentence: words [first, first + n) of those pk_sentences was given. */
 typedef struct {
     int32_t first, n, flags;
 } pk_sentence;
@@ -673,32 +763,31 @@ enum {
     PK_SENTENCE_LONG = 1,   /* broken because it ran past 30 s, at a comma or a pause, not at its end */
 };
 
-/* The sentences of n tokens in order, their frames counted from one start:
- * a recording's chunks laid end to end, each chunk's frames plus its
- * at_frame (pk_chunk_out). A sentence ends at a word
- * ending in . ? ! or an ellipsis, unless the next word starts with a small
+/* The sentences of n words in order (pk_twords', a recording's chunks one
+ * after another). A sentence ends at a word
+ * ending in . ? ! or an ellipsis (or Japanese's and Chinese's 。 ？ ！,
+ * Arabic's ؟), unless the next word starts with a small
  * letter, or the word is shaped like an abbreviation ("Dr.", "F.", "U.S.")
  * and its times say no sentence ended there; and one that runs past 30 s is
  * broken after a comma, semicolon, colon or dash that leaves a first part of
  * 10 to 20 s, else at the longest pause there (core/sentences.c; README,
  * "Sentences", has the measurements). speaker, if not NULL, is each
- * token's speaker, a word's its first token's (pk_speakers' for the
- * word), and a change of speaker ends a sentence too. lang is the words'
- * language as pk_language names it, for the rules of one language's ("en",
- * "de"), or NULL.
+ * word's speaker (pk_speakers'), and a change of speaker ends a sentence
+ * too. lang is the words' language as pk_language_guess names it, for the
+ * rules of one language's ("en", "de"), or NULL.
  *
- * done is 1 when the tokens run to the recording's end, so that the words
+ * done is 1 when the words run to the recording's end, so that the words
  * after the last sentence's end make one too, and 0 when more may come:
  * then those words are no sentence yet, and a caller hearing a recording
- * chunk by chunk passes them again with the next chunk's tokens. A
+ * chunk by chunk passes them again with the next chunk's words. A
  * sentence's end depends on its own words and the word after it alone, so
- * the sentences are the same however the tokens come.
+ * the sentences are the same however the words come.
  *
- * Returns the count; out has room for n. -1 if memory runs out (five times
- * the first power of two past the longest word's text, 320 bytes at least,
- * given back before it returns). */
-long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *speaker, const char *lang,
-                  int done, pk_sentence *out);
+ * Returns the count; out has room for n. -1 if memory runs out (four
+ * bytes a byte of the longest word's text, given back before it
+ * returns). */
+long pk_sentences(const pk_tword *w, size_t n, const int32_t *speaker, const char *lang, int done,
+                  pk_sentence *out);
 
 /* ------------------------------------------------------------- speakers --- */
 
@@ -761,8 +850,8 @@ void pk_diar_reset(pk_diar *d);
  * for Nemotron 3 Diarization once its cache is full), and returns the bytes
  * written. pk_diar_load takes a diarizer of the same model back to it, and
  * returns the sample the next pk_diar_feed must start from (-1, the
- * diarizer unchanged, for a state with more cache or FIFO than it has room
- * for: another model's), which is before
+ * diarizer unchanged, for another model's state: a state begins with its
+ * model's id, pk_model_caps'), which is before
  * the saved state's last chunk ended (the next chunk's first frame reaches
  * back 16 ms, and further in a model whose chunks have context before
  * them). Fed the same samples from there, it hands over the same rows as
@@ -781,15 +870,14 @@ int pk_diar_run(pk_diar *d, const float *x, size_t n, pk_diar_fn fn, void *arg);
 /* Which speaker said each of n words: out[i] for the word heard over
  * samples w[i] of a recording (start 0 or more) whose rows from the
  * diarizer's model d are p[rows][S], S = pk_model_speakers(d): its column,
- * 0 the first speaker to speak. frame is the recognizer's encoder frame in
- * samples (pk_model_frame_seconds times pk_model_rate, 1280 for
- * Parakeet's). NeMo's rule: the rows averaged over frames of that size,
- * then each speaker's averaged over the word's frames and the frame before
- * them; the largest wins, the first of equals (core/speakers.c;
+ * 0 the first speaker to speak. NeMo's rule: the rows averaged over frames
+ * of 80 ms (1280 samples, Parakeet's encoder frame, which the rule was
+ * measured with), then each speaker's averaged over the word's frames and
+ * the frame before them; the largest wins, the first of equals (core/speakers.c;
  * docs/DIARIZATION.md, "From frames to words"). Unlike NeMo, no average is
  * raised to 0.01 first, so a word no one was heard saying still goes to the
  * speaker likeliest over it, not to speaker 0. */
-void pk_speakers(const pk_model *d, const float *p, size_t rows, uint32_t frame, const pk_seg *w, size_t n,
+void pk_speakers(const pk_model *d, const float *p, size_t rows, const pk_seg *w, size_t n,
                  int32_t *out);
 
 /* A stretch of one speaker's speech, in samples; end is exclusive. */

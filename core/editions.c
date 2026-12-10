@@ -71,7 +71,7 @@ int ed_version_cmp(const char *a, const char *b) {
         const unsigned long x = strtoul(a, &ea, 10), y = strtoul(b, &eb, 10);
         if (x != y)
             return x < y ? -1 : 1;
-        a = *ea == '.' ? ea + 1 : ea + strlen(ea);   /* "0.9" is "0.9.0" */
+        a = *ea == '.' ? ea + 1 : ea + strlen(ea);   /* "0.9" is "0.9.0", "1.0.0-rc.1" "1.0.0" */
         b = *eb == '.' ? eb + 1 : eb + strlen(eb);
     }
     return 0;
@@ -99,6 +99,85 @@ const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run
             best = f, top = e;
     }
     return top ? top : cpu;
+}
+
+const ed_measured *ed_row(const ed_model *m, const char *language) {
+    for (int i = 0; i < m->n_measured; i++)
+        if (!strcmp(m->measured[i].language, language))
+            return &m->measured[i];
+    return NULL;
+}
+
+static int lists(const ed_model *m, const char *language) {
+    int n = 0, has = 0;
+    for (; m->languages && m->languages[n]; n++)
+        has |= !strcmp(m->languages[n], language);
+    return has ? n : 0;              /* how many it lists, where this is one */
+}
+
+static uint64_t download(const ed_edition *e) { return e->model.bytes + (e->encoder.file ? e->encoder.bytes : 0); }
+
+/* Whether a was released after b: 1, -1 for before, 0 where they cannot
+ * be told apart. A model with no date is before any with one; a month and
+ * a day in it ("2025-08", "2025-08-14") are not told apart. */
+static int newer(const char *a, const char *b) {
+    if (!a || !b)
+        return (a != NULL) - (b != NULL);
+    const size_t la = strlen(a), lb = strlen(b);
+    const int c = strncmp(a, b, la < lb ? la : lb);
+    return (c > 0) - (c < 0);
+}
+
+/* ed_best's rule among the models picked as `pick`: the lowest measured
+ * rate and the smallest download within ED_BEST_SPREAD of it, or without
+ * rows the most languages, the latest released, the smallest download */
+static const ed_model *best_of(const ed_model *catalog, int n, int pick, const char *language,
+                               const ed_device *d, int (*can_run)(const ed_edition *)) {
+    /* the lowest rate of those that may be chosen, for the spread to be from */
+    double low = -1;
+    for (int i = 0; i < n; i++) {
+        const ed_model *m = &catalog[i];
+        const ed_measured *r = ed_row(m, language);
+        if (m->task == ED_TRANSCRIBE && m->pick == pick && r && lists(m, language)
+            && ed_choose(m, d, can_run, 0) && (low < 0 || r->rate < low))
+            low = r->rate;
+    }
+    const ed_model *best = NULL;
+    uint64_t best_bytes = 0;
+    double best_rate = 0;
+    int best_langs = 0;
+    const char *best_at = NULL;
+    for (int i = 0; i < n; i++) {
+        const ed_model *m = &catalog[i];
+        const int langs = lists(m, language);
+        const ed_edition *e =
+            m->task == ED_TRANSCRIBE && m->pick == pick && langs ? ed_choose(m, d, can_run, 0) : NULL;
+        if (!e)
+            continue;
+        const uint64_t bytes = download(e);
+        if (low >= 0) {             /* by the rows */
+            const ed_measured *r = ed_row(m, language);
+            if (!r || r->rate > low + ED_BEST_SPREAD)
+                continue;
+            if (!best || bytes < best_bytes || (bytes == best_bytes && r->rate < best_rate))
+                best = m, best_bytes = bytes, best_rate = r->rate;
+        } else {                    /* by what the models say of themselves */
+            const int later = best ? newer(m->released, best_at) : 0;
+            if (!best || langs > best_langs || (langs == best_langs && (later > 0 || (!later && bytes < best_bytes))))
+                best = m, best_bytes = bytes, best_langs = langs, best_at = m->released;
+        }
+    }
+    return best;
+}
+
+const ed_model *ed_best(const ed_model *catalog, int n, const char *language, const ed_device *d,
+                        int (*can_run)(const ed_edition *)) {
+    const ed_model *def = best_of(catalog, n, ED_PICK_DEFAULT, language, d, can_run);
+    const ed_model *fill = best_of(catalog, n, ED_PICK_FILL, language, d, can_run);
+    if (!def)
+        return fill ? fill : best_of(catalog, n, ED_PICK_MANUAL, language, d, can_run);
+    const ed_measured *rd = ed_row(def, language), *rf = fill ? ed_row(fill, language) : NULL;
+    return rd && rf && rf->rate < rd->rate ? fill : def;
 }
 
 const ed_edition *ed_cpu(const ed_model *m) {

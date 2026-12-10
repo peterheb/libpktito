@@ -51,4 +51,10 @@ uint32_t pk_ane_encode(pk_ane *e, const float *feat, uint32_t T0, float *x);
  * slots may run at the same time, from other threads */
 uint32_t pk_ane_encode_in(pk_ane *e, int slot, const float *feat, uint32_t T0, float *x);
 
+/* pk_ane_encode_in, also copying optional intermediate encoder taps ("hc",
+ * "hb", Cohere's alignment layers) into hc and hb [Te][d_model] when given
+ * and emitted by the Core ML model. */
+uint32_t pk_ane_encode_taps(pk_ane *e, int slot, const float *feat, uint32_t T0, float *x,
+                            float *hc, float *hb);
+
 #endif

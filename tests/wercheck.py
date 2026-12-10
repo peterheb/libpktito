@@ -3,6 +3,7 @@ its transcripts compare with another run's, float32's from
 tools/quantcheck.py or another build's.
 
   wercheck.py PKTITO MODEL.pkf CORPUS_DIR... [--against RUN.json] [--save OUT.json] [--retry]
+                                             [--measured LANGUAGE SET]
 
 A corpus directory is tools/corpus.py's: WAVs and a refs.tsv. Each
 recording is transcribed whole (--max-chunk past any of them), which is
@@ -10,10 +11,16 @@ what NeMo does with a file, and with --no-retry, so that each transcript
 is NeMo's (pk_asr_run's); --retry measures pk_asr_transcribe's path as
 pktito-c runs it by default instead. --against takes quantcheck's JSON (its "f32"
 run) or a --save of this script, and reports the recordings whose
-transcript differs and the WER between the two runs.
+transcript differs and the WER between the two runs. --measured writes
+the WER into models.json as the model's row for LANGUAGE (tools/catalog.py
+--measured: the rate, SET with the count of recordings, today, the CPU's
+edition), which is what core/editions.c's ed_best picks a model by; the
+model is the catalog's of the file's name, and the run is --retry's, the
+one a person gets.
 """
 
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -48,7 +55,15 @@ def main():
         action="store_true",
         help="measure the GPU path instead of pinning --cpu ref",
     )
+    ap.add_argument(
+        "--measured",
+        nargs=2,
+        metavar=("LANGUAGE", "SET"),
+        help="write the WER as the model's row for LANGUAGE in models.json",
+    )
     a = ap.parse_args()
+    if a.measured and not a.retry:
+        sys.exit("--measured wants --retry: a row is of the run a person gets")
 
     files, refs = [], {}
     for d in a.corpus:
@@ -91,6 +106,23 @@ def main():
             n,
         )
     )
+    if a.measured:
+        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(top, "tools", "catalog.py"),
+                "--measured",
+                os.path.basename(a.model)[: -len(".pkf")],
+                a.measured[0],
+                "wer",
+                "%.4f" % (e / n),
+                "%s, %d recordings" % (a.measured[1], len(files)),
+                datetime.date.today().isoformat(),
+                "cpu",
+            ],
+            check=True,
+        )
     if a.against:
         with open(a.against, encoding="utf-8") as f:
             other = json.load(f)

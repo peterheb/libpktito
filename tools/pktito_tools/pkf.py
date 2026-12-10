@@ -15,8 +15,8 @@ VERSION = 1
 ALIGN = 64
 NAME, KEY = 48, 32
 QR, QG = 16, 4  # a q8 panel's rows, a group's inputs
-F32, Q8 = 0, 1
-TYPE_NAMES = {F32: "f32", Q8: "q8"}
+F32, Q8, I32 = 0, 1, 2
+TYPE_NAMES = {F32: "f32", Q8: "q8", I32: "i32"}
 PARAM_U32, PARAM_I32, PARAM_F32 = 0, 1, 2
 
 HEADER = struct.Struct("<II32s64sII8Q32s48s")
@@ -24,7 +24,14 @@ PARAM = struct.Struct("<32sI4s")
 TENSOR = struct.Struct("<48sII2IQQ2Q")
 assert HEADER.size == 256 and PARAM.size == 40 and TENSOR.size == 96
 
-PIECE_TYPES = {1: "normal", 2: "unknown", 3: "control", 4: "user", 5: "unused"}
+PIECE_TYPES = {
+    1: "normal",
+    2: "unknown",
+    3: "control",
+    4: "user",
+    5: "unused",
+    6: "byte",
+}
 
 
 def _align(n):
@@ -63,7 +70,9 @@ def dequantize_q8(data, scale):
 def vocab_blob(pieces, types, punct):
     """core/pkf.h's vocabulary: the count, the offsets, the types, the text,
     and the punctuation NeMo strips the space before."""
-    text = [p.encode("utf-8") for p in pieces]
+    text = [
+        p if isinstance(p, bytes) else p.encode("utf-8") for p in pieces
+    ]  # bytes: a byte piece's one
     off = np.zeros(len(text) + 1, np.uint32)
     off[1:] = np.cumsum([len(t) for t in text])
     pb = punct.encode("utf-8")
@@ -84,7 +93,10 @@ def read_vocab(blob):
     off = np.frombuffer(blob, np.uint32, n + 1, 4)
     types = list(blob[4 + 4 * (n + 1) : 4 + 4 * (n + 1) + n])
     t0 = 4 + 4 * (n + 1) + n
-    pieces = [blob[t0 + off[i] : t0 + off[i + 1]].decode("utf-8") for i in range(n)]
+    pieces = [blob[t0 + off[i] : t0 + off[i + 1]] for i in range(n)]
+    pieces = [
+        p if t == 6 else p.decode("utf-8") for p, t in zip(pieces, types)
+    ]  # a byte piece stays bytes
     p0 = t0 + int(off[n])
     np_ = struct.unpack_from("<I", blob, p0)[0]
     return pieces, types, blob[p0 + 4 : p0 + 4 + np_].decode("utf-8")
@@ -126,7 +138,7 @@ def write(path, arch, name, params, tensors, vocab, meta):
             raise ValueError("tensor name %r is too long" % tname)
         ndim = len(dims)
         d = list(dims) + [1] * (2 - ndim)
-        want = d[0] * d[1] * (4 if typ == F32 else 1)
+        want = d[0] * d[1] * (1 if typ == Q8 else 4)
         if len(raw) != want:
             raise ValueError(
                 "%s: %d bytes for %s %s" % (tname, len(raw), TYPE_NAMES[typ], dims)
@@ -250,7 +262,7 @@ class File:
 
     def raw(self, name):
         typ, ndim, (d0, d1), off, nbytes = self.descs[name]
-        dt = np.float32 if typ == F32 else np.int8
+        dt = {F32: np.float32, Q8: np.int8, I32: np.int32}[typ]
         a = np.frombuffer(self.buf, dt, d0 * d1, off).reshape(d0, d1)
         return a if ndim == 2 else a.reshape(d0)
 

@@ -1,7 +1,7 @@
 /* pktito-c: speech in a WAV or AIFF file to text, from the command line.
  *
  *   pktito-c talk.wav                   the transcript, a sentence a line
- *   pktito-c --json talk.wav            the transcript as JSON (pktito/1), tokens and all
+ *   pktito-c --json talk.wav            the transcript as JSON (pktito/2), tokens and all
  *   pktito-c --srt talk.wav             subtitles, or --vtt as WebVTT: pk_captions' cues
  *   pktito-c bench talk.wav             how fast this machine transcribes it
  *   pktito-c info                       the model file: where it came from
@@ -29,6 +29,13 @@
  */
 #include "pktito.h"
 #include "asr.h"
+#include "cohere.h"
+#ifdef PK_ANE
+#include "ane.h"
+#endif
+#ifdef PK_QNN
+#include "qnn.h"
+#endif
 #include "editions.h"
 #include "kernels.h"
 #include "os.h"
@@ -170,8 +177,14 @@ static const char *usage_options =
     "                               in $PKTITO_QNN_CACHE\n"
     "      --encoder FILE  with --npu (which it implies), the NPU's encoder by\n"
     "                      name: a Core ML model (.mlmodelc) or a QNN graph (.qnn)\n"
-    "      --max-chunk S   longest chunk, in seconds (30.72); longer audio is cut\n"
-    "                      at pauses\n"
+    "      --max-chunk S   longest chunk, in seconds (the model's own: 30.72 for\n"
+    "                      Parakeet); longer audio is cut at pauses\n"
+    "      --language CODE the language spoken, such as en, for a model that is\n"
+    "                      told it (pktito-c info); without it the model tells.\n"
+    "                      With several models in models/ and no -m, it picks\n"
+    "                      the one measured best for it (pktito-c models --all)\n"
+    "      --clean         leave out fillers and repeats, for a model that can\n"
+    "                      An option a model cannot take is refused.\n"
     "      --no-retry      don't retranscribe speech that gave no words\n"
     "      --no-context    don't extend a cut made mid-sentence\n"
     "                      (with --no-retry: each chunk exactly as NeMo has it)\n"
@@ -180,7 +193,7 @@ static const char *usage_options =
     "      --diarizer FILE the diarizer's model by name (and says --speakers)\n"
     "      --no-hold       give every voice a speaker's number as it is heard, a\n"
     "                      few seconds of an ad's too (the model as NeMo runs it)\n"
-    "      --json          the transcript as JSON (pktito/1): sentences, words,\n"
+    "      --json          the transcript as JSON (pktito/2): sentences, words,\n"
     "                      captions, and chunks with their tokens\n"
     "      --srt, --vtt    subtitles\n"
     "      --stream        transcribe FILE as it arrives, a line per pause\n"
@@ -213,6 +226,8 @@ typedef struct {
     int nin, threads, json, subs, verbose, stream, fast, no_retry, no_context, no_hold, all;   /* subs: SUBS_SRT or SUBS_VTT */
     int speakers, dev;               /* dev: 0, pktito-c's choice, or DEV_CPU, DEV_GPU, DEV_NPU */
     int cosine;
+    const char *language;            /* --language's code, for a Cohere model */
+    int clean;                       /* --clean */
     double max_chunk, pause_ms, at, seconds;
 } opts;
 
@@ -291,9 +306,7 @@ static void embedder_takes(const opts *o, const char *what) {
 static void parse(int argc, char **argv, opts *o) {
     memset(o, 0, sizeof *o);
     o->cmd = "text";
-    pk_transcribe_opts d;
-    pk_transcribe_defaults(&d);
-    o->max_chunk = d.max_chunk_s;
+    o->max_chunk = 0;               /* the model's own (max_chunk_of) */
     o->pause_ms = 1000;
     o->ins = calloc((size_t)argc, sizeof *o->ins);
     if (!o->ins)
@@ -321,6 +334,8 @@ static void parse(int argc, char **argv, opts *o) {
         }
         else if (!strcmp(a, "--speakers")) o->speakers = 1;
         else if (!strcmp(a, "--cosine")) o->cosine = 1;
+        else if (!strcmp(a, "--language")) { if (!v) bad("%s wants a code, such as en", a); o->language = v; i++; }
+        else if (!strcmp(a, "--clean")) o->clean = 1;
         else if (!strcmp(a, "--at")) { o->at = num(a, v, 0, 1e6); if (!o->cut) o->cut = a; i++; }
         else if (!strcmp(a, "--seconds")) { o->seconds = num(a, v, 0.01, 600); if (!o->cut) o->cut = a; i++; }
         else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o->threads = (int)num(a, v, 1, 256); i++; }
@@ -562,14 +577,24 @@ static int named_only(const ed_model *m, char *why, size_t cap) {
  * else models/ beside pktito-c, each of models.json's transcribers that
  * pktito-c takes unasked in its edition for this machine where that
  * edition is all there (a slim file and its encoder), else its whole .pkf,
- * the CPU's; one model, or -m says which */
+ * the CPU's; one model, or -m says which, or --language does: of two or
+ * more there, the catalog's best for that language (ed_best: the lowest
+ * measured error rate, as pktito-c models --all prints them) */
 static int want_dev;    /* the command line's --cpu, --gpu or --npu, for find_model */
+static const char *want_language;   /* its --language, or NULL */
+/* --language chose the model, and the model is not told one (Parakeet
+ * writes what it hears): the flag has done its work, and is the
+ * document's language without being asked of the model, which would
+ * refuse it (pk_asr_check) */
+static int language_chose, language_unasked;
 
 static const char *find_model(const char *argv0, char *found, size_t cap) {
     char dir[4096], p[4608], slim_alone[4608] = "", skipped[4608 + 64] = "";
     for (int d = 0; d < 2; d++) {
         models_dir(d, argv0, dir, sizeof dir);
         int n = 0;
+        static ed_model have[8];        /* the models found, and each one's file */
+        static char at[8][4608];
         for (int i = 0; i < ed_n_models; i++) {
             const ed_model *m = &ed_catalog[i];
             char pick[4608] = "", why[64];
@@ -593,13 +618,24 @@ static const char *find_model(const char *argv0, char *found, size_t cap) {
             snprintf(p, sizeof p, "%s%s.pkf", dir, m->name);
             if (!pick[0] && file_size(p) >= 0)
                 snprintf(pick, sizeof pick, "%s", p);
-            if (pick[0] && n++)
-                die("two models, %s and %s: say which with -m", found, pick);
-            if (pick[0])
-                snprintf(found, cap, "%s", pick);
+            if (pick[0] && n < 8) {
+                have[n] = *m;
+                snprintf(at[n++], sizeof at[0], "%s", pick);
+            }
         }
-        if (n)
+        int k = 0;
+        if (n > 1) {
+            const ed_model *best = want_language ? ed_best(have, n, want_language, device(), can_run) : NULL;
+            if (!best)
+                die("two models, %s and %s: say which with -m%s", at[0], at[1],
+                    want_language ? "" : ", or the language spoken with --language");
+            k = (int)(best - have);
+            language_chose = 1;
+        }
+        if (n) {
+            snprintf(found, cap, "%s", at[k]);
             return found;
+        }
     }
     if (slim_alone[0])
         die("%s runs only with its NPU's encoder beside it, in a build with that NPU: pktito-c models says "
@@ -629,6 +665,9 @@ static pk_model *load_model(const char *flag, const char *argv0) {
     if (pk_model_speakers(m))
         die("%s is a diarizer's model, which says who speaks when, not what is said: --diarizer takes it", p);
     model_path = p;
+    pk_model_caps caps;
+    pk_model_caps_get(m, &caps);
+    language_unasked = language_chose && !caps.takes_language;
     return m;
 }
 
@@ -729,18 +768,19 @@ static pk_asr *asr_new(const opts *o, const pk_model *m, int encodes) {
     if (!npu && edition_encoder(m, here, sizeof here, &e))
         npu = here;
     else if (!npu && (o->dev == DEV_NPU || !whole)) {
+#ifdef PK_QNN
+        if (o->dev == DEV_NPU && whole
+            && ((e && e->kind == ED_QNN) || getenv("PKTITO_QNN_TARGET") || getenv("PKTITO_QNN_CACHE")))
+            build = 1;
+        else
+#endif
         if (!e || e->kind == ED_CPU) {
             if (o->dev == DEV_NPU)
                 die("--npu: this pktito-c runs no NPU here for %s (a build with ANE=1 on a Mac, QNN=1 on a "
                     "Snapdragon; pktito-c models)", model_path);
             die("%s is a slim model file, which runs only on an NPU, and this pktito-c runs none here: the "
                 "whole model runs on the CPU (pktito-c models)", model_path);
-        }
-#ifdef PK_QNN
-        else if (o->dev == DEV_NPU && whole && e->kind == ED_QNN)
-            build = 1;
-#endif
-        else
+        } else
             die("%s runs on %s with its encoder, %s, beside it, or one named with --encoder (pktito-c models "
                 "says where to get it)", model_path, e->about, last_slash(here) ? last_slash(here) + 1 : here);
     }
@@ -1010,6 +1050,28 @@ static void read_failed(const file_audio *f, const char *path) {
  * speech, else its speech cut at its silences, and what lies between that
  * is neither silent nor too short to hear. The VAD runs on a's threads, as
  * pk_asr_transcribe's does. */
+/* --max-chunk's seconds, or the model's own chunk (pk_transcribe_defaults) */
+static double max_chunk_of(const opts *o, const pk_model *m) {
+    pk_transcribe_opts d;
+    pk_transcribe_defaults(m, &d);
+    return o->max_chunk > 0 ? o->max_chunk : d.max_chunk_s;
+}
+
+/* --language and --clean, as the library is asked them */
+static pk_ask ask_of(const opts *o) {
+    return (pk_ask){ language_unasked ? NULL : o->language, NULL, o->clean ? PK_STYLE_CLEAN : PK_STYLE_DEFAULT };
+}
+
+/* What pk_asr_transcribe is asked for m: the model's own, less what the
+ * options take away */
+static void transcribe_opts_of(const opts *o, const pk_model *m, pk_transcribe_opts *to) {
+    pk_transcribe_defaults(m, to);
+    to->max_chunk_s = max_chunk_of(o, m);
+    to->retry = to->retry && !o->no_retry;
+    to->context = to->context && !o->no_context;
+    to->ask = ask_of(o);
+}
+
 static pk_seg *chunks_of(pk_asr *a, const pk_model *m, const pk_audio *x, double max_chunk,
                          size_t *nchunks, double *vad_s) {
     const int rate = pk_model_rate(m);
@@ -1203,14 +1265,62 @@ static void json_gpu(sbuf *b, const pk_gpu_info *gi) {
     sb_printf(b, "}");
 }
 
+/* A model as a document names it: its name, which a newer file may carry
+ * too, the digest of this file, and its family */
+static void json_model(sbuf *b, const pk_model *m) {
+    pk_model_caps c;
+    pk_model_caps_get(m, &c);
+    sb_printf(b, "{\"name\": ");
+    sb_str(b, pk_model_name(m));
+    sb_printf(b, ", \"id\": ");
+    sb_str(b, c.id);
+    sb_printf(b, ", \"family\": ");
+    sb_str(b, c.family);
+    sb_printf(b, "}");
+}
+
+/* What made a document, on lines of their own: the engine, on the one line
+ * a release changes (tests/check-c.sh leaves it out of what it compares),
+ * and the models, m a recognizer's and dm a diarizer's, either NULL */
+static void json_made(sbuf *b, const pk_model *m, const pk_model *dm, const char *sep) {
+    sb_printf(b, "\"engine\": {\"version\": ");
+    sb_str(b, PKTITO_VERSION);
+    sb_printf(b, "}%s\"models\": {", sep);
+    if (m) {
+        sb_printf(b, "\"recognizer\": ");
+        json_model(b, m);
+    }
+    if (dm) {
+        sb_printf(b, "%s\"diarizer\": ", m ? ", " : "");
+        json_model(b, dm);
+    }
+    sb_printf(b, "}");
+}
+
+/* Every option that shaped a transcript, as it was in force: null where
+ * the model was left to itself */
+static void json_asked(sbuf *b, const opts *o, const pk_model *m, int transcriber) {
+    pk_transcribe_opts to;
+    transcribe_opts_of(o, m, &to);
+    sb_printf(b, "\"asked\": {\"language\": ");
+    if (to.ask.language)
+        sb_str(b, to.ask.language);
+    else
+        sb_printf(b, "null");
+    sb_printf(b, ", \"style\": %s, \"context\": null, \"max_chunk\": ",
+              to.ask.style == PK_STYLE_CLEAN ? "\"clean\"" : to.ask.style == PK_STYLE_VERBATIM ? "\"verbatim\"" : "null");
+    sb_time(b, to.max_chunk_s);
+    if (transcriber)                /* pk_asr_transcribe's, which --stream and bench do not use */
+        sb_printf(b, ", \"retry\": %s, \"context_cut\": %s", to.retry ? "true" : "false", to.context ? "true" : "false");
+    sb_printf(b, ", \"fast\": %s}", o->fast ? "true" : "false");
+}
+
 static void json_run(sbuf *b, const pk_asr *a, int top, double audio_s, double asr_s, double diar_s) {
     sb_printf(b, "{\"transcription\": %.3f", asr_s);
     if (diar_s >= 0)
         sb_printf(b, ", \"diarization\": %.3f", diar_s);
     if (top) {
-        sb_printf(b, ", \"audio\": %.3f, \"speed\": %.1f, \"version\": ", audio_s, asr_s > 0 ? audio_s / asr_s : 0.0);
-        sb_str(b, PKTITO_VERSION);
-        sb_printf(b, ", \"backend\": ");
+        sb_printf(b, ", \"audio\": %.3f, \"speed\": %.1f, \"backend\": ", audio_s, asr_s > 0 ? audio_s / asr_s : 0.0);
         sb_str(b, pk_backend());
         sb_printf(b, ", \"compiler\": ");
         sb_str(b, pk_compiler());
@@ -1251,13 +1361,13 @@ static void json_speakers(sbuf *b, int heard, int others) {
  * SRT or WebVTT. The English rules apply when the model's languages are
  * English alone. */
 typedef struct {
-    pk_capword *w;
+    pk_tword *w;
     int32_t *spk;                    /* each word's speaker, with --speakers */
     char *text;                      /* the words' texts, each with its NUL */
     size_t n, cap, len, tcap;
 } capwords;
 
-static void cap_add(capwords *c, const char *word, int64_t start, int64_t end, int32_t speaker) {
+static void cap_add(capwords *c, const char *word, int64_t start, int64_t end, int32_t speaker, int glued) {
     size_t l = strlen(word) + 1;
     if (c->n == c->cap) {
         c->cap = c->cap ? 2 * c->cap : 1024;
@@ -1270,7 +1380,7 @@ static void cap_add(capwords *c, const char *word, int64_t start, int64_t end, i
             die("out of memory");
     memcpy(c->text + c->len, word, l);
     /* where the text is, until the buffer stops moving */
-    c->w[c->n++] = (pk_capword){ (const char *)(uintptr_t)c->len, start, end };
+    c->w[c->n++] = (pk_tword){ (const char *)(uintptr_t)c->len, start, end, end, glued };
     c->len += l;
 }
 
@@ -1292,11 +1402,11 @@ static void cap_texts(capwords *c) {
 }
 
 /* A file's language: the English model's, or what all of its words say
- * (pk_language), NULL when they say too little. The texts are pointers
+ * (pk_language_guess), NULL when they say too little. The texts are pointers
  * (cap_texts). */
 static const char *file_language(const pk_model *m, const capwords *c) {
     const char *langs = pk_model_meta(m, "languages");
-    return langs && !strcmp(langs, "en") ? "en" : pk_language(c->w, c->n);
+    return langs && !strcmp(langs, "en") ? "en" : pk_language_guess(c->w, c->n);
 }
 
 /* The cues of c's words (pk_captions), their texts pointers (cap_texts)
@@ -1342,7 +1452,7 @@ static void cap_free(capwords *c, pk_cue *cue, char **named) {
 static void cap_print(capwords *c, int vtt, const char *lang, int64_t media_end, int speakers) {
     cap_texts(c);
     if (!lang)
-        lang = pk_language(c->w, c->n);
+        lang = pk_language_guess(c->w, c->n);
     pk_cue *cue;
     char **named;
     const long nc = cues_of(c, lang, media_end, speakers, &cue, &named);
@@ -1359,8 +1469,10 @@ static void cap_print(capwords *c, int vtt, const char *lang, int64_t media_end,
         else if (vtt && speakers)
             printf("<v " OTHER ">");
         for (int32_t i = cue[k].first; i < cue[k].first + cue[k].n; i++) {
-            if (i > cue[k].first)
-                putchar(i == cue[k].line2 ? '\n' : ' ');
+            if (i > cue[k].first && i == cue[k].line2)
+                putchar('\n');
+            else if (i > cue[k].first && !c->w[i].glued)
+                putchar(' ');
             if (vtt)
                 vtt_text(c->w[i].text);
             else
@@ -1394,7 +1506,7 @@ static void json_captions(sbuf *b, capwords *c, const char *lang, int64_t media_
                 sb_printf(b, ", ");
                 line.n = 0;
                 line.s[0] = 0;
-            } else if (i > cue[k].first)
+            } else if (i > cue[k].first && !c->w[i].glued)
                 sb_put(&line, " ", 1);
             sb_put(&line, c->w[i].text, strlen(c->w[i].text));
         }
@@ -1407,16 +1519,32 @@ static void json_captions(sbuf *b, capwords *c, const char *lang, int64_t media_
     cap_free(c, cue, named);
 }
 
-/* Where a sentence token's chunk starts, for --json: its seconds, and its
- * frames from the recording's start, rounded (pk_chunk_out.at_frame). A
- * word's time is the first plus its own frames past the second, so that
- * each chunk keeps its own times, as the apps' transcribe.rs has them;
- * and where its word ends (word_ends). */
+/* Whether s[0, n) is whole characters of UTF-8, as a piece of text is and
+ * a byte piece of a character's later bytes is not */
+static int utf8_whole(const char *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = (unsigned char)s[i];
+        const size_t k = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (!k || k > n - i)
+            return 0;
+        for (size_t j = 1; j < k; j++)
+            if (((unsigned char)s[i + j] & 0xC0) != 0x80)
+                return 0;
+        i += k;
+    }
+    return 1;
+}
+
+/* A word waiting for its sentence: its text (where in chunk_out.wtext),
+ * its times in ms of the recording as pk_twords gives them, which
+ * pk_sentences reads; where --json and the subtitles end it (word_ends);
+ * its speaker; and whether no space goes before it (pk_tword's glued). */
 typedef struct {
-    double off;
-    int32_t base;
-    double wend;
-} tok_at;
+    size_t text;
+    int64_t start, end, said, wend;
+    int32_t spk;
+    int glue;
+} tailword;
 
 /* A chunk, kept for --json's "chunks": its stretch in samples, its words
  * counted in the file, the stretches of it heard again, and its tokens */
@@ -1435,174 +1563,166 @@ typedef struct {
     const opts *o;
     const pk_model *m;
     int many, rate;
-    double fs, printing;
+    double printing;
     char *text;
     size_t cap;
     capwords words;
-    /* a sentence a line: the tokens in none yet, their frames from the
-     * recording's start, and the words' language once they say it */
-    pk_tok *tail;
+    /* a sentence a line: the words in none yet and their texts, and the
+     * words' language once they say it */
+    tailword *tail;
     size_t ntail, tailcap;
+    char *wtext;
+    size_t wlen, wcap;
     const char *lang;
     /* --speakers: the diarizer's rows of the file */
     const pk_model *dm;
     const float *dp;
     size_t drows;
     pk_held dheld;                   /* what pk_diar_run_held held: for pk_held_others */
-    uint32_t frame;                  /* the recognizer's encoder frame, in samples */
     int32_t num[PK_MAX_SPK];         /* each diarizer column's speaker, 0 until it says a word */
     int heard;                       /* speakers numbered so far */
     int others;                      /* a word was Other's (0): a held voice's that took no number */
-    int32_t *tailspk;                /* each tail token's speaker, its word's */
     int32_t said;                    /* the speaker of the last sentence printed, 0 before the first */
     int lines;                       /* sentences printed */
-    /* --json: the sentences so far, as the document has them; each tail
-     * token's chunk; the chunks; and the file's words so far */
+    /* --json: the sentences so far, as the document has them; the
+     * chunks; and the file's words so far */
     sbuf segs;
     size_t nsegs;
-    tok_at *tailat;
     json_chunk *chunks;
     size_t nchunks, chunkcap, nwords;
 } chunk_out;
 
-/* The language of the words so far (pk_language), their texts where the
+/* The language of the words so far (pk_language_guess), their texts where the
  * buffer is now, for a file still being heard */
 static const char *words_language(const capwords *c) {
-    pk_capword *w = malloc((c->n ? c->n : 1) * sizeof *w);
+    pk_tword *w = malloc((c->n ? c->n : 1) * sizeof *w);
     if (!w)
         die("out of memory");
     for (size_t i = 0; i < c->n; i++)
-        w[i] = (pk_capword){ c->text + (uintptr_t)c->w[i].text, 0, 0 };
-    const char *lang = pk_language(w, c->n);
+        w[i] = (pk_tword){ c->text + (uintptr_t)c->w[i].text, 0, 0, 0, 0 };
+    const char *lang = pk_language_guess(w, c->n);
     free(w);
     return lang;
 }
 
-/* A word's time in seconds: its frame past its chunk's start (tok_at) */
-static double tok_time(const tok_at *at, int32_t frame, double fs) {
-    return at->off + (double)(frame - at->base) * fs;
+/* A sample of the recording in ms, a half rounded up: pk_twords' */
+static int64_t ms_of(int64_t sample, int rate) {
+    return (sample * 1000 + rate / 2) / rate;
 }
 
-/* Tail tokens [first, first + n), a sentence, as one of --json's
+/* Tail words [first, first + n) as one text in p->text, a space between
+ * two but where the second's chunk had none: its length */
+static size_t tail_text(chunk_out *p, size_t first, size_t n) {
+    size_t len = 0;
+    for (size_t k = first; k < first + n; k++) {
+        const char *w = p->wtext + p->tail[k].text;
+        const size_t l = strlen(w);
+        while (len + l + 2 > p->cap)
+            if (!(p->text = realloc(p->text, p->cap *= 2)))
+                die("out of memory");
+        if (len && l && !p->tail[k].glue)
+            p->text[len++] = ' ';
+        memcpy(p->text + len, w, l);
+        len += l;
+    }
+    p->text[len] = 0;
+    return len;
+}
+
+/* Tail words [first, first + n), a sentence, as one of --json's
  * "segments": its times, its speaker with --speakers (who), its text and
  * its words, as format.rs writes a segment */
 static void json_segment(chunk_out *p, size_t first, size_t n, int32_t who) {
-    const pk_model *m = p->m;
-    const pk_tok *tk = p->tail + first;
-    const tok_at *at = p->tailat + first;
-    pk_word *wd = malloc((n ? n : 1) * sizeof *wd);
-    if (!wd)
-        die("out of memory");
-    const size_t nw = pk_words(m, tk, n, wd);
-    double start = 0, end = 0;
-    if (nw) {
-        start = tok_time(&at[wd[0].tok], wd[0].start, p->fs);
-        end = at[wd[nw - 1].tok].wend;
-    }
-    while (pk_text(m, tk, n, p->text, p->cap) >= p->cap)
-        if (!(p->text = realloc(p->text, p->cap *= 2)))
-            die("out of memory");
+    const tailword *w = p->tail + first;
+    tail_text(p, first, n);
     sbuf *b = &p->segs;
     sb_printf(b, "%s    {\"start\": ", p->nsegs++ ? ",\n" : "");
-    sb_time(b, start);
+    sb_time(b, n ? (double)w[0].start / 1000 : 0);
     sb_printf(b, ", \"end\": ");
-    sb_time(b, end);
+    sb_time(b, n ? (double)w[n - 1].wend / 1000 : 0);
     if (p->dm)                         /* 0: Other's (json_speakers) */
         sb_printf(b, ", \"speaker\": %d", (int)who);
     sb_printf(b, ", \"text\": ");
     sb_str(b, p->text);
     sb_printf(b, ", \"words\": [\n");
-    for (size_t k = 0; k < nw; k++) {
-        char word[1024];
-        pk_text(m, tk + wd[k].tok, (size_t)wd[k].ntok, word, sizeof word);
+    for (size_t k = 0; k < n; k++) {
         sb_printf(b, "%s      {\"word\": ", k ? ",\n" : "");
-        sb_str(b, word);
+        sb_str(b, p->wtext + w[k].text);
         sb_printf(b, ", \"start\": ");
-        sb_time(b, tok_time(&at[wd[k].tok], wd[k].start, p->fs));
+        sb_time(b, (double)w[k].start / 1000);
         sb_printf(b, ", \"end\": ");
-        sb_time(b, at[wd[k].tok].wend);
+        sb_time(b, (double)w[k].wend / 1000);
         sb_printf(b, "}");
     }
     sb_printf(b, "\n    ]}");
-    free(wd);
 }
 
-/* A file's sentences, a line each, as its chunks come: the tokens in none
- * yet, then the chunk's, their frames counted from the recording's start
- * as pk_sentences takes them. A sentence that runs on into the next chunk
- * waits for it, and the last chunk ends the last one. With --speakers (spk,
- * each of the chunk's words' speakers), a change of speaker ends a
- * sentence too, and each turn starts "Speaker N: " (or "Other: ", a held
- * voice's that took no number) after a blank line; with
- * several files, the sentences on the file's line; with --json, each the
- * document's segment. */
-static void print_sentences(chunk_out *p, const pk_chunk_out *ch, const pk_word *wd, size_t nw,
-                            const int32_t *spk, const double *wend) {
-    const pk_model *m = p->m;
+/* A file's sentences, a line each, as its chunks come: the words in none
+ * yet, then the chunk's (tw, pk_twords' of it, with where each ends for
+ * --json, wend). A sentence that runs on into the next chunk waits for it,
+ * and the last chunk ends the last one. With --speakers (spk, each of the
+ * chunk's words' speakers), a change of speaker ends a sentence too, and
+ * each turn starts "Speaker N: " (or "Other: ", a held voice's that took
+ * no number) after a blank line; with several files, the sentences on the
+ * file's line; with --json, each the document's segment. */
+static void print_sentences(chunk_out *p, const pk_chunk_out *ch, const pk_tword *tw, const int32_t *spk,
+                            const int64_t *wend) {
     const int json = p->o->json;
-    const size_t nt = (size_t)ch->count;
-    if (p->ntail + nt > p->tailcap) {
-        while (p->ntail + nt > p->tailcap)
+    const pk_heard *h = &ch->heard;
+    const size_t nw = (size_t)h->n_words;
+    if (p->ntail + nw > p->tailcap) {
+        while (p->ntail + nw > p->tailcap)
             p->tailcap = p->tailcap ? 2 * p->tailcap : 1024;
-        if (!(p->tail = realloc(p->tail, p->tailcap * sizeof *p->tail))
-            || (spk && !(p->tailspk = realloc(p->tailspk, p->tailcap * sizeof *p->tailspk)))
-            || (json && !(p->tailat = realloc(p->tailat, p->tailcap * sizeof *p->tailat))))
+        if (!(p->tail = realloc(p->tail, p->tailcap * sizeof *p->tail)))
             die("out of memory");
     }
-    for (size_t w = 0; spk && w < nw; w++)    /* a word's tokens, its speaker */
-        for (int32_t k = 0; k < wd[w].ntok; k++)
-            p->tailspk[p->ntail + (size_t)wd[w].tok + (size_t)k] = spk[w];
-    const size_t ntail0 = p->ntail;
-    for (size_t k = 0; k < nt; k++) {
-        if (json)
-            p->tailat[p->ntail] = (tok_at){ (double)ch->at.start / p->rate, ch->at_frame, 0 };
-        p->tail[p->ntail] = ch->toks[k];
-        p->tail[p->ntail++].frame += ch->at_frame;
-    }
-    for (size_t w = 0; json && w < nw; w++)   /* and where the word ends */
-        for (int32_t k = 0; k < wd[w].ntok; k++)
-            p->tailat[ntail0 + (size_t)wd[w].tok + (size_t)k].wend = wend[w];
-    if (!p->lang && nt) {           /* the multilingual model's, until its words say */
-        if (!json) {                /* --json's words are there already, with their times */
-            pk_word *cw = malloc(nt * sizeof *cw);
-            if (!cw)
+    for (size_t k = 0; k < nw; k++) {
+        const pk_word *w = &h->words[k];
+        const size_t l = (size_t)w->len + 1;
+        while (p->wlen + l > p->wcap)
+            if (!(p->wtext = realloc(p->wtext, p->wcap = p->wcap ? 2 * p->wcap : 4096)))
                 die("out of memory");
-            const size_t cn = pk_words(m, ch->toks, nt, cw);
-            for (size_t k = 0; k < cn; k++) {
-                char word[1024];
-                pk_text(m, ch->toks + cw[k].tok, (size_t)cw[k].ntok, word, sizeof word);
-                cap_add(&p->words, word, 0, 0, 0);
-            }
-            free(cw);
-        }
+        memcpy(p->wtext + p->wlen, tw[k].text, l);
+        p->tail[p->ntail++] = (tailword){ p->wlen, tw[k].start, tw[k].end, tw[k].said, wend ? wend[k] : tw[k].end,
+                                          spk ? spk[k] : 0, tw[k].glued };
+        p->wlen += l;
+    }
+    if (!p->lang && nw) {           /* the multilingual model's, until its words say */
+        if (!json)                  /* --json's words are there already, with their times */
+            for (size_t k = 0; k < nw; k++)
+                cap_add(&p->words, tw[k].text, 0, 0, 0, tw[k].glued);
         p->lang = words_language(&p->words);
     }
-    pk_sentence *s = malloc((p->ntail ? p->ntail : 1) * sizeof *s);
-    if (!s)
+    const size_t n = p->ntail ? p->ntail : 1;
+    pk_sentence *s = malloc(n * sizeof *s);
+    pk_tword *all = malloc(n * sizeof *all);
+    int32_t *who = malloc(n * sizeof *who);
+    if (!s || !all || !who)
         die("out of memory");
-    long ns = pk_sentences(m, p->tail, p->ntail, spk ? p->tailspk : NULL, p->lang, ch->i + 1 == ch->n, s);
+    for (size_t k = 0; k < p->ntail; k++) {
+        all[k] = (pk_tword){ p->wtext + p->tail[k].text, p->tail[k].start, p->tail[k].end, p->tail[k].said,
+                             p->tail[k].glue };
+        who[k] = p->tail[k].spk;
+    }
+    long ns = pk_sentences(all, p->ntail, spk ? who : NULL, p->lang, ch->i + 1 == ch->n, s);
     if (ns < 0)
         die("out of memory");
     for (long k = 0; k < ns; k++) {
         if (json) {
-            json_segment(p, (size_t)s[k].first, (size_t)s[k].n, spk ? p->tailspk[s[k].first] : 0);
+            json_segment(p, (size_t)s[k].first, (size_t)s[k].n, spk ? who[s[k].first] : 0);
             continue;
         }
-        size_t len;
-        while ((len = pk_text(m, p->tail + s[k].first, (size_t)s[k].n, p->text, p->cap)) >= p->cap)
-            if (!(p->text = realloc(p->text, p->cap *= 2)))
-                die("out of memory");
-        if (!len)
+        if (!tail_text(p, (size_t)s[k].first, (size_t)s[k].n))
             continue;
         if (spk) {
-            const int32_t who = p->tailspk[s[k].first];
-            if (who != p->said && who > 0)
-                printf("%sSpeaker %d: ", p->lines ? p->many ? " " : "\n" : "", (int)who);
-            else if (who != p->said)        /* the held voices that took no number: a turn of their own */
+            const int32_t w = who[s[k].first];
+            if (w != p->said && w > 0)
+                printf("%sSpeaker %d: ", p->lines ? p->many ? " " : "\n" : "", (int)w);
+            else if (w != p->said)          /* the held voices that took no number: a turn of their own */
                 printf("%s" OTHER ": ", p->lines ? p->many ? " " : "\n" : "");
             else if (p->many)
                 putchar(' ');
-            p->said = who;
+            p->said = w;
         }
         fputs(p->text, stdout);
         if (!p->many)
@@ -1610,30 +1730,34 @@ static void print_sentences(chunk_out *p, const pk_chunk_out *ch, const pk_word 
         p->lines++;
     }
     if (ns > 0) {
+        /* the words left, and their texts, moved down */
         const size_t used = (size_t)(s[ns - 1].first + s[ns - 1].n);
+        const size_t from = used < p->ntail ? p->tail[used].text : p->wlen;
+        memmove(p->wtext, p->wtext + from, p->wlen - from);
+        p->wlen -= from;
         memmove(p->tail, p->tail + used, (p->ntail - used) * sizeof *p->tail);
-        if (spk)
-            memmove(p->tailspk, p->tailspk + used, (p->ntail - used) * sizeof *p->tailspk);
-        if (json)
-            memmove(p->tailat, p->tailat + used, (p->ntail - used) * sizeof *p->tailat);
         p->ntail -= used;
+        for (size_t k = 0; k < p->ntail; k++)
+            p->tail[k].text -= from;
     }
     free(s);
+    free(all);
+    free(who);
 }
 
-/* A chunk's words, and with --speakers each one's speaker (pk_speakers):
- * the speakers numbered from 1 in the order they first say a word */
-static size_t chunk_words(chunk_out *p, const pk_chunk_out *ch, pk_word *wd, int32_t *spk) {
-    const size_t nw = pk_words(p->m, ch->toks, (size_t)ch->count, wd);
-    if (!p->dm || !nw)
-        return nw;
+/* With --speakers, each of a chunk's words' speakers (pk_speakers): the
+ * speakers numbered from 1 in the order they first say a word */
+static void chunk_speakers(chunk_out *p, const pk_chunk_out *ch, int32_t *spk) {
+    const pk_heard *h = &ch->heard;
+    const size_t nw = (size_t)h->n_words;
+    if (!nw)
+        return;
     pk_seg *at = malloc(nw * sizeof *at);
     if (!at)
         die("out of memory");
     for (size_t k = 0; k < nw; k++)
-        at[k] = (pk_seg){ ch->at.start + (int64_t)wd[k].start * p->frame,
-                          ch->at.start + (int64_t)wd[k].end * p->frame };
-    pk_speakers(p->dm, p->dp, p->drows, p->frame, at, nw, spk);
+        at[k] = (pk_seg){ ch->at.start + h->words[k].start, ch->at.start + h->words[k].end };
+    pk_speakers(p->dm, p->dp, p->drows, at, nw, spk);
     pk_held_others(&p->dheld, at, nw, spk);
     free(at);
     for (size_t k = 0; k < nw; k++) {
@@ -1646,97 +1770,89 @@ static size_t chunk_words(chunk_out *p, const pk_chunk_out *ch, pk_word *wd, int
             p->num[spk[k]] = ++p->heard;
         spk[k] = p->num[spk[k]];
     }
-    return nw;
 }
 
-/* Where each of a chunk's words ends, in seconds, for --json and the
+/* Where each of a chunk's words ends, in ms, for --json and the
  * subtitles: at its last token's end, but no later than the chunk's, the
  * audio it was heard in, nor than the next word's start, and no earlier
  * than its own. A token's length is the model's guess, and a chunk's last
  * word often runs past the chunk with it (in 67 of a 37-minute podcast's
  * 89 chunks, 2026-11-16), at a seam into the next chunk's first word. A
- * word's start, the frame the model wrote it at, is kept; so are the
- * tokens' own times under "chunks". */
-static void word_ends(const chunk_out *p, const pk_chunk_out *ch, const pk_word *wd, size_t nw, double *end) {
-    const double start = (double)ch->at.start / p->rate, stop = (double)ch->at.end / p->rate;
+ * word's start, where the model wrote it, is kept; so are the tokens' own
+ * times under "chunks". */
+static void word_ends(const chunk_out *p, const pk_chunk_out *ch, int64_t *end) {
+    const pk_word *w = ch->heard.words;
+    const size_t nw = (size_t)ch->heard.n_words;
+    const int64_t stop = ch->at.end - ch->at.start;
     for (size_t k = 0; k < nw; k++) {
-        const double s = start + wd[k].start * p->fs;
-        double e = start + wd[k].end * p->fs;
+        int64_t e = w[k].end;
         if (e > stop)
             e = stop;
-        if (k + 1 < nw && e > start + wd[k + 1].start * p->fs)
-            e = start + wd[k + 1].start * p->fs;
-        end[k] = e > s ? e : s;
+        if (k + 1 < nw && e > w[k + 1].start)
+            e = w[k + 1].start;
+        end[k] = ms_of(ch->at.start + (e > w[k].start ? e : w[k].start), p->rate);
     }
 }
 
 /* A chunk for --json's "chunks", its tokens copied: the transcriber's are
  * its own again once the chunk is printed */
-static void keep_chunk(chunk_out *p, const pk_chunk_out *ch, size_t nw) {
+static void keep_chunk(chunk_out *p, const pk_chunk_out *ch) {
+    const long nt = ch->heard.n_toks;
+    const size_t nw = (size_t)ch->heard.n_words;
     if (p->nchunks == p->chunkcap
         && !(p->chunks = realloc(p->chunks, (p->chunkcap = p->chunkcap ? 2 * p->chunkcap : 64) * sizeof *p->chunks)))
         die("out of memory");
     json_chunk *c = &p->chunks[p->nchunks++];
-    *c = (json_chunk){ ch->at.start, ch->at.end, p->nwords, nw, ch->retried, NULL, ch->count };
-    if (ch->count) {
-        if (!(c->toks = malloc((size_t)ch->count * sizeof *c->toks)))
+    *c = (json_chunk){ ch->at.start, ch->at.end, p->nwords, nw, ch->retried, NULL, nt };
+    if (nt) {
+        if (!(c->toks = malloc((size_t)nt * sizeof *c->toks)))
             die("out of memory");
-        memcpy(c->toks, ch->toks, (size_t)ch->count * sizeof *c->toks);
+        memcpy(c->toks, ch->heard.toks, (size_t)nt * sizeof *c->toks);
     }
     p->nwords += nw;
 }
 
-/* One chunk's tokens, printed as -o asks (pk_asr_transcribe's fn) */
+/* One chunk, printed as -o asks (pk_asr_transcribe's fn) */
 static int print_chunk(void *arg, const pk_chunk_out *ch) {
     chunk_out *p = arg;
-    const size_t i = ch->i;
-    const pk_tok *t = ch->toks;
-    const long nt = ch->count;
+    const pk_heard *h = &ch->heard;
     const opts *o = p->o;
-    const pk_model *m = p->m;
-    const double fs = p->fs, t0 = pk_os_now();
-    size_t len;
-    while ((len = pk_text(m, t, (size_t)nt, p->text, p->cap)) >= p->cap)
-        if (!(p->text = realloc(p->text, p->cap *= 2)))
-            die("out of memory");
-    const double start = (double)ch->at.start / p->rate;
-    pk_word *wd = NULL;
-    int32_t *spk = NULL;
-    size_t nw = 0;
-    if (o->json || o->subs || p->dm) {
-        wd = malloc(((size_t)nt ? (size_t)nt : 1) * sizeof *wd);
-        spk = malloc(((size_t)nt ? (size_t)nt : 1) * sizeof *spk);
-        if (!wd || !spk)
-            die("out of memory");
-        nw = chunk_words(p, ch, wd, spk);
+    const double t0 = pk_os_now();
+    const size_t nw = (size_t)h->n_words, room = nw ? nw : 1;
+    if (p->many && !o->json && !o->subs && !p->dm) {
+        printf("%s%s", ch->i && h->text_len ? " " : "", h->text);
+        fflush(stdout);
+        p->printing += pk_os_now() - t0;
+        return 0;
     }
+    /* the words in the recording's time, each one's speaker, and where
+     * each ends */
+    pk_tword *tw = malloc(room * sizeof *tw);
+    char *texts = malloc(h->text_len + room);
+    int32_t *spk = malloc(room * sizeof *spk);
+    int64_t *wend = malloc(room * sizeof *wend);
+    if (!tw || !texts || !spk || !wend)
+        die("out of memory");
+    pk_twords(h, ch->at.start, p->rate, texts, h->text_len + room, tw);
+    if (p->dm)
+        chunk_speakers(p, ch, spk);
     if (o->json || o->subs) {
         /* the words, with their times and speakers, for the captions at the
          * file's end, and --json's language */
-        double *wend = malloc((nw ? nw : 1) * sizeof *wend);
-        if (!wend)
-            die("out of memory");
-        word_ends(p, ch, wd, nw, wend);
-        for (size_t k = 0; k < nw; k++) {
-            char word[1024];
-            pk_text(m, t + wd[k].tok, (size_t)wd[k].ntok, word, sizeof word);
-            cap_add(&p->words, word, llround((start + wd[k].start * fs) * 1000), llround(wend[k] * 1000),
-                    p->dm ? spk[k] : 0);
-        }
+        word_ends(p, ch, wend);
+        for (size_t k = 0; k < nw; k++)
+            cap_add(&p->words, tw[k].text, tw[k].start, wend[k], p->dm ? spk[k] : 0, tw[k].glued);
         if (o->json) {
-            keep_chunk(p, ch, nw);
-            print_sentences(p, ch, wd, nw, p->dm ? spk : NULL, wend);
+            keep_chunk(p, ch);
+            print_sentences(p, ch, tw, p->dm ? spk : NULL, wend);
         }
-        free(wend);
-    } else if (p->dm) {
-        print_sentences(p, ch, wd, nw, spk, NULL);
-    } else if (p->many) {
-        printf("%s%s", i && len ? " " : "", p->text);
     } else {
-        print_sentences(p, ch, NULL, 0, NULL, NULL);
+        print_sentences(p, ch, tw, p->dm ? spk : NULL, NULL);
     }
-    free(wd);
+    free(tw);
+    free(texts);
     free(spk);
+    free(wend);
     fflush(stdout);
     p->printing += pk_os_now() - t0;
     return 0;
@@ -1762,13 +1878,25 @@ static int keep_late(void *arg, const pk_chunk_out *ch) {
         memset(l->c + l->cap, 0, (cap - l->cap) * sizeof *l->c);
         l->cap = cap;
     }
-    pk_tok *t = malloc(((size_t)ch->count + 1) * sizeof *t);
-    if (!t)
+    /* what was heard, copied into one block: its text, words and tokens */
+    const pk_heard *h = &ch->heard;
+    const size_t nw = (size_t)h->n_words, nt = (size_t)h->n_toks;
+    const size_t tb = (h->text_len + 8) & ~(size_t)7;
+    char *blk = malloc(tb + (nw + 1) * sizeof(pk_word) + (nt + 1) * sizeof(pk_tok));
+    if (!blk)
         die("out of memory");
-    memcpy(t, ch->toks, (size_t)ch->count * sizeof *t);
-    free((void *)(uintptr_t)l->c[ch->i].toks);
+    pk_word *w = (pk_word *)(void *)(blk + tb);
+    pk_tok *t = (pk_tok *)(void *)(blk + tb + (nw + 1) * sizeof(pk_word));
+    memcpy(blk, h->text, h->text_len + 1);
+    if (nw)
+        memcpy(w, h->words, nw * sizeof *w);
+    if (nt)
+        memcpy(t, h->toks, nt * sizeof *t);
+    free((void *)(uintptr_t)l->c[ch->i].heard.text);
     l->c[ch->i] = *ch;
-    l->c[ch->i].toks = t;
+    l->c[ch->i].heard.text = blk;
+    l->c[ch->i].heard.words = w;
+    l->c[ch->i].heard.toks = t;
     l->n = ch->i + 1 > l->n ? ch->i + 1 : l->n;
     return 0;
 }
@@ -1784,7 +1912,7 @@ static void print_late(late_chunks *l, void *out) {
         c->total = total;
         c->provisional = 0;
         print_chunk(out, c);
-        free((void *)(uintptr_t)c->toks);
+        free((void *)(uintptr_t)c->heard.text);
     }
     free(l->c);
 }
@@ -1887,11 +2015,12 @@ static const char *base_name(const char *path) {
     return b;
 }
 
-/* A file's transcript as one document, pktito/1, which pktito-cli and the
- * apps write too (their format.rs), byte for byte but for what pktito-c
- * adds: "fast" with --fast, each chunk's tokens, and "run" with -v. In it:
- * the file's name and length; the model; the words' language, null when
- * they say too little; with --speakers the diarizer and the speakers
+/* A file's transcript as one document, pktito/2 (docs/API-1.0.md; the
+ * apps' format.rs writes pktito/1 until they move), with what pktito-c
+ * adds: each chunk's tokens, and "run" with -v. In it: the engine and the
+ * models that made it, each with its file's digest; the file's name and
+ * length; what was asked; the language, the one asked for or the words'
+ * own, null when they say too little; how fine the times are; with --speakers the diarizer and the speakers
  * heard, numbered from 1 in the order they first speak; the sentences, a
  * speaker's each; the subtitles' cues, each with its lines as the SRT has
  * them; and the chunks the recording was cut into at its pauses, each
@@ -1901,25 +2030,29 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
     sbuf b = { 0 };
     capwords *c = &p->words;
     cap_texts(c);
-    const char *lang = file_language(p->m, c);
-    sb_printf(&b, "{\n  \"format\": \"pktito/1\",\n  \"file\": ");
+    const char *lang = o->language ? o->language : file_language(p->m, c);
+    pk_model_caps mc;
+    pk_model_caps_get(p->m, &mc);
+    sb_printf(&b, "{\n  \"format\": \"pktito/2\",\n  ");
+    json_made(&b, p->m, p->dm, ",\n  ");
+    sb_printf(&b, ",\n  \"file\": ");
     sb_name(&b, base_name(path));
     sb_printf(&b, ",\n  \"duration\": ");
     sb_time(&b, duration);
-    sb_printf(&b, ",\n  \"model\": ");
-    sb_str(&b, pk_model_name(p->m));
-    if (o->fast)
-        sb_printf(&b, ",\n  \"fast\": true");
+    sb_printf(&b, ",\n  ");
+    json_asked(&b, o, p->m, 1);
     sb_printf(&b, ",\n  \"language\": ");
     if (lang)
         sb_str(&b, lang);
     else
         sb_printf(&b, "null");
-    if (p->dm) {                     /* a diarizer ran: its speakers, none where no one said a word */
-        sb_printf(&b, ",\n  \"diarizer\": ");
-        sb_str(&b, pk_model_name(p->dm));
+    /* what every time is a multiple of, and whose they are: the
+     * recognizer's own, until one takes an aligner's */
+    sb_printf(&b, ",\n  \"times\": {\"step\": ");
+    sb_time(&b, mc.time_step_s);
+    sb_printf(&b, ", \"from\": %s}", mc.word_times ? "\"recognizer\"" : "null");
+    if (p->dm)                       /* a diarizer ran: its speakers, none where no one said a word */
         json_speakers(&b, p->heard, p->others);
-    }
     /* a list of nothing is [] */
     sbuf caps = { 0 };
     json_captions(&caps, c, lang, media_end, p->dm != NULL);
@@ -1961,12 +2094,17 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
             const char *piece = pk_piece(p->m, tk->id, &pl);
             char buf[256];
             snprintf(buf, sizeof buf, "%.*s", (int)(pl < 255 ? pl : 255), piece);
-            sb_printf(&b, "%s{\"id\": %d, \"piece\": ", t ? ", " : "", tk->id);
+            /* a piece that is no text alone, a byte of a character, in hex */
+            const int text = utf8_whole(piece, pl);
+            if (!text)
+                for (size_t k = 0; k < pl && k < 127; k++)
+                    snprintf(buf + 2 * k, 3, "%02x", (unsigned char)piece[k]);
+            sb_printf(&b, "%s{\"id\": %d, \"%s\": ", t ? ", " : "", tk->id, text ? "piece" : "bytes");
             sb_str(&b, buf);
             sb_printf(&b, ", \"start\": ");
-            sb_time(&b, start + tk->frame * p->fs);
+            sb_time(&b, (double)ms_of(ck->start + tk->start, p->rate) / 1000);
             sb_printf(&b, ", \"end\": ");
-            sb_time(&b, start + (tk->frame + tk->dur) * p->fs);
+            sb_time(&b, (double)ms_of(ck->start + tk->end, p->rate) / 1000);
             sb_printf(&b, "}");
         }
         sb_printf(&b, "]}");
@@ -2006,8 +2144,8 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
         return 0;
     }
     const char *langs = pk_model_meta(m, "languages");
-    chunk_out out = { .o = o, .m = m, .many = many, .rate = rate, .fs = pk_model_frame_seconds(m),
-                      .text = malloc(1 << 16), .cap = 1 << 16, .lang = langs && !strcmp(langs, "en") ? "en" : NULL };
+    chunk_out out = { .o = o, .m = m, .many = many, .rate = rate,
+                      .text = malloc(1 << 16), .cap = 1 << 16, .lang = o->language ? o->language : langs && !strcmp(langs, "en") ? "en" : NULL };
     if (!out.text)
         die("out of memory");
     rows_buf rb = { 0 };
@@ -2023,13 +2161,9 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
         out.dp = rb.p;
         out.drows = rb.n;
         out.dheld = rb.held;
-        out.frame = (uint32_t)llround(out.fs * rate);
     }
     pk_transcribe_opts to;
-    pk_transcribe_defaults(&to);
-    to.max_chunk_s = o->max_chunk;
-    to.retry = !o->no_retry;
-    to.context = !o->no_context;
+    transcribe_opts_of(o, m, &to);
     late_chunks lc = { 0 };
     /* what goes before a file's transcript: at once, or for a pipe, whose
      * chunks are printed at its end, once it is known to hold audio */
@@ -2088,10 +2222,9 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
         free(out.chunks[k].toks);
     free(out.chunks);
     free(out.segs.s);
-    free(out.tailat);
     free(out.tail);
+    free(out.wtext);
     free(out.text);
-    free(out.tailspk);
     free(rb.p);
     pk_held_free(&rb.held);
     close_audio(&f);
@@ -2168,7 +2301,7 @@ static int stream(const opts *o, pk_model *m) {
     sp.min_silence_ms = o->pause_ms;
     pk_vad_iter it;
     pk_vad_iter_init(&it, rate, &sp);
-    const int64_t max_len = (int64_t)(o->max_chunk * rate);
+    const int64_t max_len = (int64_t)(max_chunk_of(o, m) * rate);
     /* buf holds the samples from `base` on; probs the frames' probabilities
      * since then, for the cut */
     size_t cap = (size_t)max_len + 4 * rate, have = 0, pcap = cap / PK_VAD_SAMPLES + 2;
@@ -2184,23 +2317,21 @@ static int stream(const opts *o, pk_model *m) {
         raw = malloc(PK_VAD_SAMPLES * sizeof *raw);
         rsout = malloc(room * sizeof *rsout);
     }
-    char *text = malloc(1 << 16);
-    if (!v || !buf || !probs || !in || (rs && (!raw || !rsout)) || !text)
+    if (!v || !buf || !probs || !in || (rs && (!raw || !rsout)))
         die("out of memory");
     int64_t base = 0, start = -1, frame_at = 0;
-    double fs = pk_model_frame_seconds(m);
-    (void)fs;
+    const pk_ask ask = ask_of(o);
 
     /* transcribe [s, e) of the stream and drop what is before e */
     #define EMIT(s_, e_) do {                                                        \
         int64_t s0 = (s_) < base ? base : (s_), e0 = (e_);                            \
-        const pk_tok *t;                                                              \
+        pk_heard h;                                                                   \
         /* an end the iterator found before a forced cut is no stretch */             \
         if (e0 <= s0) break;                                                          \
-        long nt = pk_asr_run(a, buf + (s0 - base), (size_t)(e0 - s0), &t);            \
-        if (nt < 0) run_failed(m);                                                    \
-        size_t len = pk_text(m, t, (size_t)nt, text, 1 << 16);                        \
-        if (len) {                                                                    \
+        if (pk_asr_run(a, buf + (s0 - base), (size_t)(e0 - s0), &ask, &h) < 0)        \
+            run_failed(m);                                                            \
+        const char *text = h.text;                                                    \
+        if (h.text_len) {                                                             \
             if (o->json) {                                                            \
                 printf("{\"start\": %.3f, \"end\": %.3f, \"text\": ",                  \
                        (double)s0 / rate, (double)e0 / rate);                         \
@@ -2212,6 +2343,17 @@ static int stream(const opts *o, pk_model *m) {
         }                                                                             \
     } while (0)
 
+    if (o->json) {                  /* what made the lines that follow, before the first */
+        sbuf b = { 0 };
+        sb_printf(&b, "{\"format\": \"pktito-stream/2\", ");
+        json_made(&b, m, NULL, ", ");
+        sb_printf(&b, ", ");
+        json_asked(&b, o, m, 0);
+        sb_printf(&b, "}\n");
+        fwrite(b.s, 1, b.n, stdout);
+        fflush(stdout);
+        free(b.s);
+    }
     for (int done = 0; !done;) {
         /* the next frame at the model's rate */
         size_t got = 0;
@@ -2299,7 +2441,6 @@ static int stream(const opts *o, pk_model *m) {
     free(in);
     free(raw);
     free(rsout);
-    free(text);
     return 0;
 }
 
@@ -2375,7 +2516,7 @@ static float *whole_audio(const char *path, int rate, const opts *o, size_t *n) 
 }
 
 static int count_tokens(void *arg, const pk_chunk_out *c) {
-    *(long *)arg += c->count;
+    *(long *)arg += c->heard.n_toks;
     return 0;
 }
 
@@ -2390,13 +2531,14 @@ static int bench(const opts *o, pk_model *m) {
     pk_asr *a = asr_new(o, m, 1);
     size_t nc;
     double vad_s;
-    pk_seg *c = chunks_of(a, m, &x, o->max_chunk, &nc, &vad_s);
+    pk_seg *c = chunks_of(a, m, &x, max_chunk_of(o, m), &nc, &vad_s);
     double best = 1e30;
     long ntok = 0;
+    const pk_ask ask = ask_of(o);
     for (int rep = 0; rep < 5; rep++) {
         double t0 = pk_os_now();
         ntok = 0;
-        if (pk_asr_run_chunks(a, &x, c, nc, count_tokens, &ntok))
+        if (pk_asr_run_chunks(a, &x, c, nc, &ask, count_tokens, &ntok))
             run_failed(m);
         double dt = pk_os_now() - t0;
         best = dt < best ? dt : best;
@@ -2525,7 +2667,7 @@ static int diar_probs(const opts *o, const pk_model *dm) {
 /* pktito-c speakers: who speaks when, from the diarizer alone. Each
  * speaker's stretches of speech (pk_speaker_segments), a line each, start
  * and end in seconds and the speaker, numbered from 1 in the order they
- * first speak. --json: a pktito/1 document with no transcript in it, the
+ * first speak. --json: a pktito-speakers/2 document, no transcript in it, the
  * file, its length, the diarizer and its speakers as --speakers --json
  * writes them, and the stretches as "speech" ("segments" are a
  * transcript's sentences); with -v, "run". */
@@ -2562,12 +2704,12 @@ static int speakers(const opts *o, const pk_model *dm) {
     }
     if (o->json) {
         sbuf b = { 0 };
-        sb_printf(&b, "{\n  \"format\": \"pktito/1\",\n  \"file\": ");
+        sb_printf(&b, "{\n  \"format\": \"pktito-speakers/2\",\n  ");
+        json_made(&b, NULL, dm, ",\n  ");
+        sb_printf(&b, ",\n  \"file\": ");
         sb_name(&b, base_name(o->in));
         sb_printf(&b, ",\n  \"duration\": ");
         sb_time(&b, (double)n / rate);
-        sb_printf(&b, ",\n  \"diarizer\": ");
-        sb_str(&b, pk_model_name(dm));
         json_speakers(&b, heard, 0);     /* a held voice with no number has no stretch here */
         sb_printf(&b, ",\n  \"speech\": [");
         if (sp.n) {
@@ -2577,10 +2719,8 @@ static int speakers(const opts *o, const pk_model *dm) {
         }
         sb_printf(&b, "]");
         if (o->verbose) {
-            sb_printf(&b, ",\n  \"run\": {\"diarization\": %.3f, \"audio\": %.3f, \"speed\": %.1f, \"version\": ",
+            sb_printf(&b, ",\n  \"run\": {\"diarization\": %.3f, \"audio\": %.3f, \"speed\": %.1f, \"backend\": ",
                       secs, (double)n / rate, secs > 0 ? (double)n / rate / secs : 0.0);
-            sb_str(&b, PKTITO_VERSION);
-            sb_printf(&b, ", \"backend\": ");
             sb_str(&b, pk_backend());
             sb_printf(&b, ", \"compiler\": ");
             sb_str(&b, pk_compiler());
@@ -2735,7 +2875,16 @@ static int models(const opts *o, const char *argv0) {
             printf("\n%s, %s%s", m->name, m->about, m->task == ED_DIARIZE ? "; a diarizer"
                    : m->task == ED_EMBED ? "; a speaker embedder" : "");
             caveats(m->status == ED_PREVIEW, m->needs, "-m names it");
+            printf("\n  by %s", m->by);
+            if (m->released)
+                printf(", released %s", m->released);
             printf("\n");
+            /* what it was measured at, a language a line: ed_best's rows */
+            for (int k = 0; k < m->n_measured; k++) {
+                const ed_measured *r = &m->measured[k];
+                printf("  %s: %.2f%% %s on %s (%s, the %s edition)\n", r->language, 100 * r->rate,
+                       r->cer ? "CER" : "WER", r->set, r->at, r->edition);
+            }
             for (int k = 0; k < m->n_editions; k++) {
                 const ed_edition *e = &m->editions[k];
                 printf("  %-13s %s: ", e->id, e->about);
@@ -2898,6 +3047,12 @@ static int info(pk_model *m) {
         if (pk_model_speakers(m)) {
             printf("speakers  %d, a row of probabilities every %g ms\n", pk_model_speakers(m),
                    pk_model_frame_seconds(m) * 1e3);
+        } else if (pk_model_cohere(m)) {
+            pk_cohere_info ci;
+            pk_cohere_describe(m, &ci);
+            printf("decoder   %u Transformer layers of %u, %u heads reading %u of keys, feed-forward %u; "
+                   "%u tokens, %u a chunk at most\n", ci.layers, ci.hidden, ci.heads, ci.kv_heads, ci.mlp,
+                   mi.vocab, ci.max_tokens);
         } else {
             printf("decoder   %u-unit LSTM x %u, joint %u; %u tokens and blank; durations",
                    mi.pred_hidden, mi.pred_layers, mi.joint_hidden, mi.vocab);
@@ -2937,6 +3092,176 @@ static int info(pk_model *m) {
     return 0;
 }
 
+/* ------------------------------------------------- Cohere Transcribe 2 --- */
+
+typedef struct {
+    const opts *o;
+    int quiet;
+    size_t tokens, chunks;
+    double audio;
+    const pk_model *m;
+    capwords words;            /* with --srt and --vtt, and no text printed */
+} cohere_out;
+
+/* A chunk of the bench's run, counted */
+static int cohere_chunk(void *arg, const pk_cohere_chunk *c) {
+    cohere_out *out = arg;
+    out->tokens += c->n_ids;
+    out->chunks++;
+    out->audio += (double)(c->at.end - c->at.start) / 16000;
+    return 0;
+}
+
+/* pktito-c bench with a Cohere Transcribe 2 model: the run's time and its
+ * stages' (docs/COHERE.md). Everything else such a model does is the
+ * transcriber's, as any recognizer's. */
+static int cohere(const opts *o, pk_model *m) {
+    const int bench = 1;
+    if (o->language && !pk_cohere_language(m, o->language))
+        bad("--language %s: this model takes one of %s, or none for it to tell", o->language,
+            pk_model_meta(m, "languages"));
+    pk_cohere_opts co;
+    pk_cohere_defaults(&co);
+    co.language = o->language;
+    co.clean = o->clean;
+    if (o->max_chunk > 0)
+        co.max_chunk_s = o->max_chunk > 35 ? 35 : o->max_chunk;
+    pk_cohere *c = pk_cohere_new(m, o->threads);
+    if (!c)
+        die("out of memory");
+    const char *enc_kind = NULL, *enc_name = NULL;
+    pk_gpu_info gi = { 0 };
+    int on_gpu = 0;
+#ifdef PK_ANE
+    pk_ane *ane = NULL;
+#endif
+#ifdef PK_QNN
+    pk_qnn *qnn = NULL;
+#endif
+    if (o->dev == DEV_CPU || o->dev == DEV_GPU) {
+        if (!pk_model_has_encoder(m))
+            die("%s: %s is a slim model file, whose only encoder is an NPU's",
+                o->dev == DEV_CPU ? "--cpu" : "--gpu", model_path);
+        pk_cohere_set_gpu(c, o->dev == DEV_CPU ? 0 : 2);
+        if (o->dev == DEV_GPU) {
+            on_gpu = pk_cohere_gpu_open(c, &gi);
+            if (!on_gpu)
+                die("--gpu: no GPU runs the encoder here: %s", gi.reason[0] ? gi.reason : "none found");
+        }
+    } else {
+        char here[4608], err[512];
+        const ed_edition *e = NULL;
+        const char *npu = o->npu;
+        const int whole = pk_model_has_encoder(m);
+        int build_qnn = 0;
+        if (!npu && edition_encoder(m, here, sizeof here, &e))
+            npu = here;
+        else if (!npu && (o->dev == DEV_NPU || !whole)) {
+#ifdef PK_QNN
+            if (o->dev == DEV_NPU && whole
+                && ((e && e->kind == ED_QNN) || getenv("PKTITO_QNN_TARGET") || getenv("PKTITO_QNN_CACHE")))
+                build_qnn = 1;
+            else
+#endif
+            die("%s: --npu needs an encoder (--encoder FILE or beside the model)", model_path);
+        }
+        if (npu) {
+            const size_t nlen = strlen(npu);
+            if (nlen > 4 && !strcmp(npu + nlen - 4, ".qnn")) {
+#ifdef PK_QNN
+                hush_begin();
+                qnn = pk_qnn_open(m, 0, npu, err, sizeof err);
+                hush_end();
+                if (!qnn)
+                    die("%s: %s", npu, err);
+                pk_cohere_set_qnn(c, qnn);
+                enc_kind = "the Hexagon NPU";
+                enc_name = npu;
+#else
+                (void)err;
+                die("%s: this pktito was built without QNN=1", npu);
+#endif
+            } else {
+#ifdef PK_ANE
+                hush_begin();
+                ane = pk_ane_open(npu, m, err, sizeof err);
+                hush_end();
+                if (!ane)
+                    die("%s: %s", npu, err);
+                pk_cohere_set_ane(c, ane);
+                enc_kind = "Apple's Neural Engine";
+                enc_name = npu;
+#else
+                (void)err;
+                die("%s: this pktito was built without ANE=1", npu);
+#endif
+            }
+        } else if (build_qnn) {
+#ifdef PK_QNN
+            const char *cache = utf8_getenv("PKTITO_QNN_CACHE");
+            hush_begin();
+            qnn = pk_qnn_open(m, 0, cache, err, sizeof err);
+            hush_end();
+            if (!qnn)
+                die("--npu: %s", err);
+            pk_cohere_set_qnn(c, qnn);
+            enc_kind = "the Hexagon NPU";
+            enc_name = cache ? cache : "the graph built here";
+#endif
+        } else {
+            on_gpu = pk_cohere_gpu_open(c, &gi);
+        }
+    }
+    int rc = 0;
+    if (bench) {
+        size_t n;
+        float *all = whole_audio(o->in, pk_model_rate(m), o, &n);
+        const pk_audio x = pk_audio_floats(all, n);
+        cohere_out out = { o, 1, 0, 0, 0, m, { 0 } };
+        double best = 1e30;
+        pk_cohere_times t0, t1, bt = { 0 };
+        for (int rep = 0; rep < 3; rep++) {
+            out.tokens = out.chunks = 0;
+            out.audio = 0;
+            pk_cohere_times_get(c, &t0);
+            const double s = pk_os_now();
+            if (pk_cohere_transcribe(c, &x, &co, cohere_chunk, &out))
+                die("the transcription failed");
+            const double dt = pk_os_now() - s;
+            pk_cohere_times_get(c, &t1);
+            if (dt < best) {
+                best = dt;
+                bt = (pk_cohere_times){ t1.mel - t0.mel, t1.encoder - t0.encoder, t1.cross - t0.cross,
+                                        t1.prefill - t0.prefill, t1.generate - t0.generate, t1.align - t0.align, 0 };
+            }
+        }
+        const double audio = (double)n / pk_model_rate(m);
+        on_gpu = pk_cohere_gpu(c, &gi);
+        gpu_held(o, on_gpu, &gi);
+        printf("model     %s\n", pk_model_name(m));
+        printf("backend   %s, %d threads\n", pk_backend(), pk_cohere_threads(c));
+        if (enc_name)
+            printf("encoder   %s (%s)\n", enc_kind, enc_name);
+        else if (on_gpu)
+            printf("encoder   %s (%s, %s)\n", gi.device, gi.api, gi.tier);
+        printf("audio     %.2f s, %zu chunks of %.2f s in all, %zu tokens\n", audio, out.chunks, out.audio,
+               out.tokens);
+        printf("time      %.3f s, best of 3: %.1fx real time\n", best, audio / best);
+        printf("stages    mel %.3f, encoder %.3f, cross keys %.3f, prompt %.3f, tokens %.3f s (%.2f ms a token), word times %.3f\n",
+               bt.mel, bt.encoder, bt.cross, bt.prefill, bt.generate,
+               out.tokens ? 1e3 * bt.generate / (double)out.tokens : 0.0, bt.align);
+        free(all);
+    }
+    pk_cohere_free(c);
+#ifdef PK_ANE
+    pk_ane_free(ane);
+#endif
+#ifdef PK_QNN
+    pk_qnn_free(qnn);
+#endif
+    return rc;
+}
+
 int main(int argc, char **argv) {
     opts o;
     pk_os_stdio();
@@ -2951,6 +3276,7 @@ int main(int argc, char **argv) {
         die("cannot read the command line");
     parse(argc, argv, &o);
     want_dev = o.dev;
+    want_language = o.language;
     if (!strcmp(o.cmd, "models")) {
         const int rc = models(&o, argv[0]);
         free(o.ins);
@@ -2996,7 +3322,9 @@ int main(int argc, char **argv) {
         rc = bench_diar(&o, dm);
     } else {
         m = load_model(o.model, argv[0]);
-        if (pk_embed_dim(m)) {
+        if (pk_model_cohere(m) && !strcmp(o.cmd, "bench")) {
+            rc = cohere(&o, m);         /* its own stages' times */
+        } else if (pk_embed_dim(m)) {
             /* an embedder's model is told from a recognizer's once it is
              * open: bench times it, and nothing else here hears one */
             if (strcmp(o.cmd, "bench"))
@@ -3008,6 +3336,19 @@ int main(int argc, char **argv) {
             if (o.cut)
                 bad("%s is for pktito-c embed, and bench with a speaker embedder's model; %s is a recognizer's",
                     o.cut, model_path);
+            /* what the model cannot do is said, not passed over */
+            pk_model_caps caps;
+            pk_model_caps_get(m, &caps);
+            const pk_ask ask = ask_of(&o);
+            char why[256];
+            if (pk_asr_check(m, &ask, why, sizeof why))
+                bad("%s", why);
+            if (o.subs && !caps.word_times)
+                bad("%s has no times for its words: --srt and --vtt need them", pk_model_name(m));
+            if (o.stream && !caps.streams)
+                bad("%s does not hear a recording as it arrives: --stream is not for it", pk_model_name(m));
+            if (caps.max_chunk_s > 0 && o.max_chunk > caps.max_chunk_s)
+                bad("--max-chunk %g: %s hears %g s at most", o.max_chunk, pk_model_name(m), caps.max_chunk_s);
             rc = !strcmp(o.cmd, "bench") ? bench(&o, m)
                : !strcmp(o.cmd, "segments") || !strcmp(o.cmd, "probs") ? vad(&o, m)
                : o.stream ? stream(&o, m) : transcribe(&o, m, dm);

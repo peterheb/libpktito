@@ -76,9 +76,27 @@ def main(argv=None):
         metavar="HEX",
         help="a ReDimNet2 checkpoint outside the v1.0.0 release, by its digest",
     )
+    co = sub.add_parser(
+        "cohere",
+        help="a Cohere Transcribe 2 repository and silero_vad.onnx -> .pkf (docs/COHERE.md)",
+    )
+    co.add_argument("src", help="the HuggingFace repository's directory")
+    co.add_argument("vad", help="silero_vad.onnx")
+    co.add_argument("dst")
+    co.add_argument(
+        "--f32",
+        default="",
+        metavar="CLASSES",
+        help="classes of matrices kept float32, with 2: in two int8 planes, or with 8: "
+        "in int8 (all are but align): "
+        "sub,ff,att,atto,conv,bridge,self,cross,mlp,head,embed,align",
+    )
     t = sub.add_parser("tiny", help="a tiny .pkf with random weights, for the C checks")
     t.add_argument(
         "--diarizer", action="store_true", help="a diarizer's, not a recognizer's"
+    )
+    t.add_argument(
+        "--cohere", action="store_true", help="a Cohere Transcribe 2 model's"
     )
     t.add_argument(
         "--embedder",
@@ -124,12 +142,18 @@ def main(argv=None):
                 "pktito-tools convert: model.nemo silero_vad.onnx out.pkf, "
                 "Nemotron-3-Diarization.nemo out.pkf, or b4-vox2-lm.pt out.pkf"
             )
+    elif a.cmd == "cohere":
+        from . import cohere
+
+        cohere.convert(a.src, a.vad, a.dst, [c for c in a.f32.split(",") if c])
     elif a.cmd == "tiny":
         from . import tiny
 
         size = (
             tiny.write_diarizer
             if a.diarizer
+            else tiny.write_cohere
+            if a.cohere
             else tiny.write_embedder
             if a.embedder
             else tiny.write

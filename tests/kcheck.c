@@ -344,6 +344,16 @@ static void rows_cases(void) {
         kr->layernorm(o2, xs, o2, xs, T, n, w, b, 1e-5f);
         for (uint32_t t = 0; t < T; t++)
             same("layernorm in place", o1 + t * xs, o2 + t * xs, n, 4);
+        (kt->rmsnorm ? kt->rmsnorm : kr->rmsnorm)(o1, xs, x, xs, T, n, w, 2.4414e-10f);
+        kr->rmsnorm(o2, xs, x, xs, T, n, w, 2.4414e-10f);
+        for (uint32_t t = 0; t < T; t++)
+            same("rmsnorm", o1 + t * xs, o2 + t * xs, n, 4);
+        memcpy(o1, x, (size_t)T * xs * sizeof *x);
+        memcpy(o2, x, (size_t)T * xs * sizeof *x);
+        (kt->rmsnorm ? kt->rmsnorm : kr->rmsnorm)(o1, xs, o1, xs, T, n, w, 2.4414e-10f);
+        kr->rmsnorm(o2, xs, o2, xs, T, n, w, 2.4414e-10f);
+        for (uint32_t t = 0; t < T; t++)
+            same("rmsnorm in place", o1 + t * xs, o2 + t * xs, n, 4);
 
         uint32_t m = 1 + rnd() % 700;                        /* any length, tails and all */
         float *s1 = xmalloc(m * sizeof *s1), *s2 = xmalloc(m * sizeof *s2);
@@ -517,6 +527,15 @@ static void model_cases(const char *path, uint32_t qb) {
     if (!m) {
         printf("kcheck: %s\n", err);
         g_bad++;
+        return;
+    }
+    /* the cases below read a Parakeet's layers, which no other file has */
+    pk_model_caps caps;
+    pk_model_caps_get(m, &caps);
+    if (strcmp(caps.family, "parakeet-tdt")) {
+        printf("kcheck: %s is a %s model: its matrices are taken from a Parakeet's\n", path, caps.family);
+        g_bad++;
+        pk_model_free(m);
         return;
     }
     const pk_layer *L = &m->layers[m->n_layers / 2];

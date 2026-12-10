@@ -22,6 +22,8 @@ the committed file is reproducible. Float values sit on a grid of 1/64,
 which keeps git's copy of the file small.
 """
 
+import hashlib
+
 import numpy as np
 
 from . import canon, convert, pkf, spm
@@ -445,3 +447,291 @@ def write_embedder(path):
     return pkf.write(
         path, "redimnet2", "pktito-tiny-embed", redimnet2.params(a), ts, b"", meta
     )
+
+
+# A Cohere Transcribe 2 file's ("cohere-asr", core/cohere.h): a checkpoint
+# of seeded random tensors under the names the real one has, through the
+# converter's own pack, so that the tiny file has every tensor, param and
+# table a real one has, the word times' among them. Its vocabulary has the
+# prompt's tokens, byte pieces, and pieces enough for words in two scripts;
+# its alignment tokenizer a few merges, a fold (É to é) and a character
+# with no piece of its own.
+COHERE = dict(
+    D=64,
+    heads=4,
+    F=96,
+    C=32,
+    M=16,
+    K=9,
+    layers=2,
+    H=64,
+    P=96,
+    QH=4,
+    KH=2,
+    HD=16,
+    dec_layers=2,
+    A=32,
+    AK=5,
+)
+COHERE_DILATIONS = [1, 2]
+COHERE_CONTROL = [
+    "<unk>",
+    "<|startofcontext|>",
+    "<|startoftranscript|>",
+    "<|endoftext|>",
+    "<|pnc|>",
+    "<|verbatim|>",
+    "<|clean|>",
+    "<|unklang|>",
+    "<|en|>",
+    "<|ja|>",
+]
+COHERE_TEXT = (
+    [spm.SPACE]
+    + list("abcdefghijklmnopqrstuvwxyz")
+    + [spm.SPACE + "a", spm.SPACE + "the", "th", "he", "the", "in", "ing"]
+    + list(".,?'35")
+    + ["日", "本", "é", "É", "ü", "€", spm.SPACE + "é", spm.SPACE + "\U0001f600"]
+)
+COHERE_MERGES = [
+    ("t", "h"),
+    ("th", "e"),
+    (spm.SPACE, "the"),
+    (spm.SPACE, "a"),
+    ("i", "n"),
+    ("in", "g"),
+    ("h", "e"),
+]
+
+
+class _Checkpoint:
+    def __init__(self):
+        self.t = {}
+
+    def names(self):
+        return list(self.t)
+
+    def get(self, name):
+        return self.t[name]
+
+    def shape(self, name):
+        return self.t[name].shape
+
+
+def cohere_tokenizers():
+    """The transcript's tokenizer and the alignment's, as tokenizer.json has them"""
+    pieces = COHERE_CONTROL + COHERE_TEXT + ["<0x%02X>" % b for b in range(256)]
+    pieces += [spm.SPACE + c for c in "bcdefghijklmnop"][: -len(pieces) % 16]
+    tok = {
+        "model": {"vocab": {p: i for i, p in enumerate(pieces)}},
+        "added_tokens": [{"id": i, "content": p} for i, p in enumerate(COHERE_CONTROL)],
+    }
+    # the alignment's: the bytes, the text's pieces but the capital, the
+    # symbol and the punctuation, and the word mark last, its blank
+    kept = [
+        p
+        for p in COHERE_TEXT[1:]
+        if p not in ("É", "€", ".", ",", "?", "'") and "\U0001f600" not in p
+    ]
+    avocab = ["<unk>"] + ["<0x%02X>" % b for b in range(256)] + kept + [spm.SPACE]
+    atok = {
+        "model": {
+            "vocab": {p: i for i, p in enumerate(avocab)},
+            "merges": [list(m) for m in COHERE_MERGES],
+        }
+    }
+    return pieces, tok, atok
+
+
+def cohere_checkpoint(rng, n_pieces, n_labels):
+    c = COHERE
+    D, F, C, M, K, H, P, A = (
+        c["D"],
+        c["F"],
+        c["C"],
+        c["M"],
+        c["K"],
+        c["H"],
+        c["P"],
+        c["A"],
+    )
+    Q, KV, dk = c["QH"] * c["HD"], c["KH"] * c["HD"], c["D"] // c["heads"]
+    ck = _Checkpoint()
+
+    def w(name, *shape):
+        fan = int(np.prod(shape[1:])) if len(shape) > 1 else 1
+        scale = 1 / np.sqrt(fan) if len(shape) > 1 else 0.1
+        ck.t[name] = _grid(scale * rng.standard_normal(shape)).astype(np.float32)
+
+    def one(name, n):
+        ck.t[name] = _grid(1 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+
+    ck.t["preprocessor.featurizer.fb"] = np.zeros((1, M, 257), np.float32)
+    ck.t["preprocessor.featurizer.window"] = np.zeros(400, np.float32)
+    pre = "encoder.pre_encode."
+    for i in (0, 2, 5):
+        w(pre + "conv.%d.weight" % i, C, 1, 3, 3)
+        w(pre + "conv.%d.bias" % i, C)
+    for i in (3, 6):
+        w(pre + "conv.%d.weight" % i, C, C, 1, 1)
+        w(pre + "conv.%d.bias" % i, C)
+    w(pre + "out.weight", D, C * (M // 8))
+    w(pre + "out.bias", D)
+    for i in range(c["layers"]):
+        p = "encoder.layers.%d." % i
+        for ff in ("feed_forward1", "feed_forward2"):
+            one(p + "norm_" + ff + ".weight", D)
+            for part, rows, cols in (("gate", F, D), ("up", F, D), ("down", D, F)):
+                w(p + ff + "." + part + "_proj.weight", rows, cols)
+                w(p + ff + "." + part + "_proj.bias", rows)
+        one(p + "norm_self_att.weight", D)
+        for part in ("q", "k", "v", "out"):
+            w(p + "self_attn.linear_" + part + ".weight", D, D)
+        one(p + "self_attn.q_norm.weight", dk)
+        one(p + "self_attn.k_norm.weight", dk)
+        w(p + "self_attn.linear_out.bias", D)
+        one(p + "norm_conv.weight", D)
+        w(p + "conv.pointwise_conv1.weight", 2 * D, D, 1)
+        w(p + "conv.pointwise_conv1.bias", 2 * D)
+        w(p + "conv.depthwise_conv.weight", D, 1, K)
+        w(p + "conv.depthwise_conv.bias", D)
+        one(p + "conv.batch_norm.weight", D)
+        w(p + "conv.batch_norm.bias", D)
+        w(p + "conv.batch_norm.running_mean", D)
+        ck.t[p + "conv.batch_norm.running_var"] = _grid(0.5 + rng.random(D)).astype(
+            np.float32
+        )
+        w(p + "conv.pointwise_conv2.weight", D, D, 1)
+        w(p + "conv.pointwise_conv2.bias", D)
+    one("encoder.final_norm.weight", D)
+    dec = "transf_decoder._decoder."
+    w(dec + "encoder_bridge.weight", H, D)
+    w(dec + "embedding.token_embedding.weight", n_pieces, H)
+    for i in range(c["dec_layers"]):
+        p = dec + "layers.%d." % i
+        for att, norm, kv_rows in (
+            ("self_attention", "self_norm", KV),
+            ("cross_attention", "cross_norm", Q),
+        ):
+            one(p + norm + ".weight", H)
+            w(p + att + ".q_proj.weight", Q, H)
+            w(p + att + ".k_proj.weight", kv_rows, H)
+            w(p + att + ".v_proj.weight", kv_rows, H)
+            w(p + att + ".o_proj.weight", H, Q)
+            one(p + att + ".q_norm.weight", c["HD"])
+            one(p + att + ".k_norm.weight", c["HD"])
+        one(p + "ffn_norm.weight", H)
+        w(p + "ffn.gate_proj.weight", P, H)
+        w(p + "ffn.up_proj.weight", P, H)
+        w(p + "ffn.down_proj.weight", H, P)
+    one(dec + "final_norm.weight", H)
+    w("aux_ctc.heads.0.net.1.weight", n_labels, D, 1)
+    w("aux_ctc.heads.0.net.1.bias", n_labels)
+    bh = "aux_ctc.boundary_head."
+    w(bh + "enc_proj.weight", A, D)
+    w(bh + "enc_proj.bias", A)
+    w(bh + "sub", 8, A)
+    w(bh + "mel_proj.weight", A, M, 5)
+    w(bh + "mel_proj.bias", A)
+    for i in range(len(COHERE_DILATIONS)):
+        one(bh + "blocks.%d.norm.weight" % i, A)
+        w(bh + "blocks.%d.norm.bias" % i, A)
+        w(bh + "blocks.%d.conv.weight" % i, A, A, c["AK"])
+        w(bh + "blocks.%d.conv.bias" % i, A)
+        w(bh + "blocks.%d.pw.weight" % i, A, A, 1)
+        w(bh + "blocks.%d.pw.bias" % i, A)
+    w(bh + "out.weight", 2, A, 1)
+    w(bh + "out.bias", 2)
+    return ck
+
+
+def write_cohere(path):
+    from . import cohere
+
+    rng = np.random.default_rng(SEED)
+    c = COHERE
+    pieces, tok, atok = cohere_tokenizers()
+    n_labels = len(atok["model"]["vocab"])
+    rope = {"rope_type": "default", "rope_theta": 10000.0}
+    cfg = {
+        "encoder_config": {
+            "hidden_size": c["D"],
+            "intermediate_size": c["F"],
+            "subsampling_conv_channels": c["C"],
+            "num_mel_bins": c["M"],
+            "conv_kernel_size": c["K"],
+            "num_attention_heads": c["heads"],
+            "num_hidden_layers": c["layers"],
+            "subsampling_factor": 8,
+            "subsampling_conv_kernel_size": 3,
+            "hidden_act": "silu",
+            "qk_norm": True,
+            "feed_forward_residual_scale": 0.5,
+            "rope_parameters": rope,
+            "rms_norm_eps": 1e-6,
+        },
+        "decoder_config": {
+            "hidden_size": c["H"],
+            "intermediate_size": c["P"],
+            "head_dim": c["HD"],
+            "num_attention_heads": c["QH"],
+            "num_key_value_heads": c["KH"],
+            "num_hidden_layers": c["dec_layers"],
+            "vocab_size": len(pieces),
+            "rope_parameters": rope,
+            "rms_norm_eps": 1e-6,
+        },
+        "alignment_head_config": {
+            "word_timestamp_layer": 0,
+            "word_boundary_layer": 1,
+            "vocab_size": n_labels,
+            "hidden_size": c["A"],
+            "kernel_size": c["AK"],
+            "word_boundary_dilations": COHERE_DILATIONS,
+        },
+        "tie_word_embeddings": True,
+        "decoder_start_token_id": pieces.index(spm.SPACE),
+        "eos_token_id": pieces.index("<|endoftext|>"),
+    }
+    fe = {
+        "sampling_rate": 16000,
+        "n_fft": 512,
+        "win_length": 400,
+        "hop_length": 160,
+        "preemphasis": 0.97,
+    }
+    # a reach and a shortest word of a few frames, so that a few seconds
+    # of random scores meet the placement's limits
+    pc = {
+        "word_boundary_window_frames": 12,
+        "word_boundary_penalty": 0.05,
+        "word_boundary_min_duration_frames": 2,
+    }
+    L, params, pcs, types, _ = cohere.pack(
+        cohere_checkpoint(rng, len(pieces), n_labels),
+        cfg,
+        fe,
+        tok,
+        {"max_length": 32},
+        pc,
+        atok,
+        ("8:align",),
+    )
+    ts = L.out + [
+        t for t in tensors(np.random.default_rng(SEED)) if t[0].startswith("vad.")
+    ]
+    meta = {
+        "family": "tiny",
+        "params": "%.0fK" % (sum(int(np.prod(d)) for _, _, d, _ in ts) / 1e3),
+        "source": "pktito-tools tiny --cohere, seed %d" % SEED,
+        # there is no checkpoint: what a real file's digest of one stands for
+        "source_sha256": hashlib.sha256(
+            b"pktito-tools tiny --cohere, seed %d" % SEED
+        ).hexdigest(),
+        "license": "MIT",
+        "notice": "Synthetic weights for pktito's checks: seeded random, not a speech recognizer.",
+        "languages": "en,ja",
+        "pktito_min": "0.9.9",
+    }
+    vocab = pkf.vocab_blob(cohere.file_pieces(pcs, types), types, "")
+    return pkf.write(path, cohere.ARCH, "pktito-tiny-cohere", params, ts, vocab, meta)

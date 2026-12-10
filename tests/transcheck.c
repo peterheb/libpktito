@@ -25,15 +25,15 @@ static int fails;
 typedef struct {
     size_t n;
     pk_seg at[64];
-    pk_tok *t[64];
+    pk_ftok *t[64];
     long nt[64];
     int retried[64];            /* pk_chunk_out's */
-    int32_t at_frame[64];
+    int shaped;                 /* every chunk's heard was whole (heard_whole) */
     int64_t done[64], total;
     size_t stop_after;          /* stop after this many chunks; 0: never */
 } seen;
 
-static void keep(seen *s, size_t i, pk_seg at, const pk_tok *t, long nt) {
+static void keep(seen *s, size_t i, pk_seg at, const pk_ftok *t, long nt) {
     if (i >= 64)
         return;
     s->at[i] = at;
@@ -43,12 +43,48 @@ static void keep(seen *s, size_t i, pk_seg at, const pk_tok *t, long nt) {
     s->n = i + 1;
 }
 
+/* The model's time step in samples, and a heard's tokens in steps, as the
+ * transcriber keeps them: in a buffer that lasts until the next call */
+static int32_t step;
+
+static const pk_ftok *steps_of(const pk_heard *h) {
+    static pk_ftok *t;
+    static long cap;
+    if (h->n_toks + 1 > cap)
+        t = realloc(t, (size_t)(cap = 2 * h->n_toks + 64) * sizeof *t);
+    for (long i = 0; i < h->n_toks; i++)
+        t[i] = (pk_ftok){ h->toks[i].id, h->toks[i].start / step, (h->toks[i].end - h->toks[i].start) / step };
+    return t;
+}
+
+/* What a heard promises: times in whole steps, each word a stretch of the
+ * text in order with its tokens following the last word's, its times its
+ * tokens', and every token in a word */
+static int heard_whole(const pk_heard *h) {
+    int ok = h->text && strlen(h->text) == h->text_len;
+    long tok = 0;
+    int32_t at = 0;
+    for (long i = 0; ok && i < h->n_toks; i++)
+        ok = h->toks[i].start % step == 0 && h->toks[i].end % step == 0 && h->toks[i].end >= h->toks[i].start;
+    for (long i = 0; ok && i < h->n_words; i++) {
+        const pk_word *w = &h->words[i];
+        ok = w->text >= at && w->len >= 0 && (size_t)(w->text + w->len) <= h->text_len && w->tok == tok && w->ntok > 0
+             && w->tok + w->ntok <= h->n_toks && w->start == h->toks[w->tok].start
+             && w->end == h->toks[w->tok + w->ntok - 1].end && w->said >= w->start && w->said <= w->end;
+        at = w->text + w->len;
+        tok += w->ntok;
+    }
+    return ok && tok == h->n_toks;
+}
+
 static int on_out(void *arg, const pk_chunk_out *c) {
     seen *s = arg;
-    keep(s, c->i, c->at, c->toks, c->count);
+    if (c->i == 0)
+        s->shaped = 1;
+    s->shaped &= heard_whole(&c->heard);
+    keep(s, c->i, c->at, steps_of(&c->heard), c->heard.n_toks);
     if (c->i < 64) {
         s->retried[c->i] = c->retried;
-        s->at_frame[c->i] = c->at_frame;
         s->done[c->i] = c->done;
         s->total = c->total;
     }
@@ -71,7 +107,7 @@ static uint32_t cut_rnd(uint64_t *rs) {
  * chunks taken in order. Returns 0, or -1 where a call failed or the run
  * stalled, nothing out and nothing to hand out. */
 static int drive(pk_steps *st, pk_asr *h[2], const float *x, int64_t spf, seen *s, int drop,
-                 pk_tok *want, long *nwant, pk_seg *got, int *nst, int *ok) {
+                 pk_ftok *want, long *nwant, pk_seg *got, int *nst, int *ok) {
     pk_job out[256];
     size_t nout = 0, next = 0, taken = 0, turn = 0;
     const size_t nc = pk_steps_chunks(st);
@@ -92,14 +128,15 @@ static int drive(pk_steps *st, pk_asr *h[2], const float *x, int64_t spf, seen *
         if (rc < 0 || nout == 0)
             return -1;
         j = out[--nout];
-        const pk_tok *t;
-        long nt = pk_asr_run(h[turn++ % 2], x + j.at.start, (size_t)(j.at.end - j.at.start), &t);
+        pk_heard hd;
+        long nt = pk_asr_run(h[turn++ % 2], x + j.at.start, (size_t)(j.at.end - j.at.start), NULL, &hd);
         if (nt < 0)
             return -1;
+        const pk_ftok *t = steps_of(&hd);
         if (!j.retry && j.chunk == 0) {
             start0 = j.at.start;
             if (drop)
-                nt = 0;
+                nt = hd.n_toks = 0;
         }
         if (j.retry) {
             retries_out--;
@@ -111,7 +148,7 @@ static int drive(pk_steps *st, pk_asr *h[2], const float *x, int64_t spf, seen *
                 }
             }
         }
-        if (pk_steps_put(st, &j, t, nt))
+        if (pk_steps_put(st, &j, &hd))
             return -1;
         pk_chunk_out c;
         while ((rc = pk_steps_take(st, &c)) == 1) {
@@ -130,7 +167,7 @@ static int same(const seen *a, const seen *b) {
         return 0;
     for (size_t i = 0; i < a->n; i++)
         if (a->at[i].start != b->at[i].start || a->at[i].end != b->at[i].end || a->nt[i] != b->nt[i]
-            || a->at_frame[i] != b->at_frame[i] || a->done[i] != b->done[i]
+            || a->done[i] != b->done[i]
             || memcmp(a->t[i], b->t[i], (size_t)a->nt[i] * sizeof *a->t[i]))
             return 0;
     return a->total == b->total;
@@ -244,6 +281,7 @@ int main(int argc, char **argv) {
         printf("transcheck: %s\n", err);
         return 1;
     }
+    step = pk_model_step(m);
     float *x = malloc((size_t)info.frames * sizeof *x);
     size_t n = x ? pk_wav_read(w, x, (size_t)info.frames) : 0;
     pk_wav_close(w);
@@ -253,7 +291,7 @@ int main(int argc, char **argv) {
 
     /* without the context and the retry, the low-level path's chunks */
     pk_transcribe_opts o;
-    pk_transcribe_defaults(&o);
+    pk_transcribe_defaults(m, &o);
     o.retry = 0;
     o.context = 0;
     CHECK(pk_asr_transcribe(a, &X, &o, on_out, &hi) == 0, "no retry: runs to the end");
@@ -277,7 +315,7 @@ int main(int argc, char **argv) {
         pk_seg *c = malloc((2 * ns + 2 + (size_t)((int64_t)n / max_len)) * sizeof *c);
         const long lc = pk_chunks(&X, seg, ns, max_len, c);
         const size_t nc = lc > 0 ? (size_t)lc : 0;
-        CHECK(lc >= 0 && pk_asr_run_chunks(a, &X, c, nc, on_out, &lo) == 0, "pk_asr_run_chunks runs");
+        CHECK(lc >= 0 && pk_asr_run_chunks(a, &X, c, nc, NULL, on_out, &lo) == 0, "pk_asr_run_chunks runs");
         CHECK(nc > 1 && lo.n == nc, "the recording is more than one chunk");
         const int64_t spf = llround(pk_model_frame_seconds(m) * rate);
         int64_t done = 0;
@@ -285,17 +323,18 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < lo.n; i++) {
             done += c[i].end - c[i].start;
             ok &= lo.at[i].start == c[i].start && lo.at[i].end == c[i].end && !lo.retried[i]
-                  && lo.done[i] == done && lo.at_frame[i] == (lo.at[i].start + spf / 2) / spf;
+                  && lo.done[i] == done;
         }
-        CHECK(ok && lo.total == done, "pk_asr_run_chunks: each chunk's place, its frame and the progress");
+        CHECK(ok && lo.total == done && lo.shaped && spf == step,
+              "pk_asr_run_chunks: each chunk's place, what was heard in it and the progress");
         seen one = { .stop_after = 1 };
-        CHECK(pk_asr_run_chunks(a, &X, c, nc, on_out, &one) == 1 && one.n == 1 && one.nt[0] == lo.nt[0],
+        CHECK(pk_asr_run_chunks(a, &X, c, nc, NULL, on_out, &one) == 1 && one.n == 1 && one.nt[0] == lo.nt[0],
               "pk_asr_run_chunks: stopped after one chunk");
         forget(&one);
         one.stop_after = 0;
         probe pf;
         const pk_audio F = probed(&pf, x, n, 2);
-        CHECK(pk_asr_run_chunks(a, &F, c, nc, on_out, &one) == -1, "pk_asr_run_chunks: a read failing, -1");
+        CHECK(pk_asr_run_chunks(a, &F, c, nc, NULL, on_out, &one) == -1, "pk_asr_run_chunks: a read failing, -1");
         forget(&one);
         pk_vad_free(v);
         free(pad), free(probs), free(seg), free(c);
@@ -323,9 +362,9 @@ int main(int argc, char **argv) {
         const int64_t spf = llround(pk_model_frame_seconds(m) * pk_model_rate(m));
         CHECK(pk_asr_transcribe(a, &X, NULL, on_out, &r) == 0 && r.n > 1, "defaults: runs to the end");
         int in = 1;
-        pk_word *wd = malloc(4096 * sizeof *wd);
+        pk_fword *wd = malloc(4096 * sizeof *wd);
         for (size_t i = 0; i < r.n && i < 64; i++) {
-            const size_t nw = r.nt[i] < 4096 ? pk_words(m, r.t[i], (size_t)r.nt[i], wd) : 0;
+            const size_t nw = r.nt[i] < 4096 ? pk_fwords(m, r.t[i], (size_t)r.nt[i], wd) : 0;
             for (size_t j = 0; j < nw; j++)
                 in &= r.at[i].start + (int64_t)wd[j].start * spf < r.at[i].end;
         }
@@ -349,7 +388,7 @@ int main(int argc, char **argv) {
         pk_asr *one = pk_asr_new(m, 4), *two = pk_asr_new(m, 8);
         seen s1 = { 0 }, s2 = { 0 };
         pk_transcribe_opts o4;
-        pk_transcribe_defaults(&o4);
+        pk_transcribe_defaults(m, &o4);
         o4.max_chunk_s = 10;
         CHECK(x4 && one && two, "lanes: two transcribers");
         if (x4 && one && two) {
@@ -391,7 +430,7 @@ int main(int argc, char **argv) {
         pk_asr *two = pk_asr_new(m, 8);
         seen s1 = { 0 }, s2 = { 0 };
         pk_transcribe_opts o4;
-        pk_transcribe_defaults(&o4);
+        pk_transcribe_defaults(m, &o4);
         o4.max_chunk_s = 10;
         probe p;
         CHECK(x4 && two, "reads: made");
@@ -439,10 +478,10 @@ int main(int argc, char **argv) {
         float *x4 = malloc(4 * n * sizeof *x4);
         const pk_audio X4 = pk_audio_floats(x4, 4 * n);
         pk_asr *one = pk_asr_new(m, 4), *h[2] = { pk_asr_new(m, 3), pk_asr_new(m, 5) };
-        pk_tok *want = malloc(4096 * sizeof *want);
+        pk_ftok *want = malloc(4096 * sizeof *want);
         seen s1 = { 0 }, s2 = { 0 }, s3 = { 0 };
         pk_transcribe_opts o4;
-        pk_transcribe_defaults(&o4);
+        pk_transcribe_defaults(m, &o4);
         o4.max_chunk_s = 10;
         pk_seg got[8];
         long nwant = 0;
@@ -482,7 +521,7 @@ int main(int argc, char **argv) {
      * a refusal refused too */
     {
         pk_transcribe_opts oh;
-        pk_transcribe_defaults(&oh);
+        pk_transcribe_defaults(m, &oh);
         oh.max_chunk_s = 0.5;
         CHECK(pk_steps_new(a, &X, &oh) == NULL, "steps: max_chunk_s under a second, none");
         pk_steps *st = pk_steps_new(a, &X0, NULL);
@@ -494,13 +533,14 @@ int main(int argc, char **argv) {
         st = pk_steps_new(a, &X, NULL);
         CHECK(st && pk_steps_job(st, &j) == 1 && j.chunk == 0 && !j.retry, "steps: chunk 0 first");
         pk_steps_free(st);
-        const pk_tok *heard;
-        const long nt = pk_asr_run(a, x + j.at.start, (size_t)(j.at.end - j.at.start), &heard);
+        pk_heard heard;
+        const long nt = pk_asr_run(a, x + j.at.start, (size_t)(j.at.end - j.at.start), NULL, &heard);
         pk_tok *t = malloc(((size_t)(nt > 0 ? nt : 1)) * sizeof *t);     /* past the next call on a */
         if (!t)
             return 1;
         if (nt > 0)
-            memcpy(t, heard, (size_t)nt * sizeof *t);
+            memcpy(t, heard.toks, (size_t)nt * sizeof *t);
+        heard.toks = t;         /* its tokens are all pk_steps_put reads */
         const pk_job later = { 1, 0, j.at }, again = { 0, 1, j.at },
                      moved = { 0, 0, { j.at.start + 1, j.at.end } };
         const struct { const pk_job *bad; int first; const char *what; } refused[] = {
@@ -514,8 +554,8 @@ int main(int argc, char **argv) {
             st = pk_steps_new(a, &X, NULL);
             int ok = st && pk_steps_job(st, &h) == 1 && h.chunk == 0;
             if (ok && refused[k].first)
-                ok = pk_steps_put(st, &h, t, nt) == 0;
-            ok = ok && pk_steps_put(st, refused[k].bad, t, nt) == -1 && pk_steps_put(st, &h, t, nt) == -1
+                ok = pk_steps_put(st, &h, &heard) == 0;
+            ok = ok && pk_steps_put(st, refused[k].bad, &heard) == -1 && pk_steps_put(st, &h, &heard) == -1
                  && pk_steps_job(st, &h) == -1 && pk_steps_take(st, &c) == -1;
             CHECK(ok, refused[k].what);
             pk_steps_free(st);
@@ -612,46 +652,46 @@ int main(int argc, char **argv) {
         if (The >= 0 && the >= 0 && was >= 0 && no >= 0 && sr.t && sr.w) {
             /* the last chunk heard "was no" past its cut; this one "The was no" */
             sr.nseam = 2;
-            sr.seam[0] = (pk_tok){ was, 0, 1 };
-            sr.seam[1] = (pk_tok){ no, 0, 1 };
+            sr.seam[0] = (pk_ftok){ was, 0, 1 };
+            sr.seam[1] = (pk_ftok){ no, 0, 1 };
             sr.seam_at[0] = ch.start + 2 * spf;
             sr.seam_at[1] = ch.start + 5 * spf;
             sr.seam_word[0] = 0, sr.seam_word[1] = 1, sr.seam_word[2] = 2;
-            sr.t[0] = (pk_tok){ The, 0, 1 };
-            sr.t[1] = (pk_tok){ was, 3, 1 };
-            sr.t[2] = (pk_tok){ no, 5, 1 };
+            sr.t[0] = (pk_ftok){ The, 0, 1 };
+            sr.t[1] = (pk_ftok){ was, 3, 1 };
+            sr.t[2] = (pk_ftok){ no, 5, 1 };
             int64_t head = 0;
             size_t k = seam(&sr, &ch, 3, &head);
             CHECK(k == 2 && sr.t[0].id == was && sr.t[1].id == no, "seam: the word written twice goes");
             CHECK(head == 3, "seam: the retry kept off the head the last chunk's words cover");
             /* the last chunk heard "the no", this one "The no" */
-            sr.seam[0] = (pk_tok){ the, 0, 1 };
+            sr.seam[0] = (pk_ftok){ the, 0, 1 };
             sr.seam_at[0] = ch.start;
             sr.seam_at[1] = ch.start + 3 * spf;
-            sr.t[0] = (pk_tok){ The, 1, 1 };
-            sr.t[1] = (pk_tok){ no, 3, 1 };
+            sr.t[0] = (pk_ftok){ The, 1, 1 };
+            sr.t[1] = (pk_ftok){ no, 3, 1 };
             k = seam(&sr, &ch, 2, &head);
             CHECK(k == 2 && sr.t[0].id == the && sr.t[0].frame == 0 && sr.t[1].id == no,
                   "seam: the first word's case as the last chunk wrote it");
             /* this one's words start apart from the last chunk's */
-            sr.t[0] = (pk_tok){ The, 20, 1 };
-            sr.t[1] = (pk_tok){ was, 22, 1 };
+            sr.t[0] = (pk_ftok){ The, 20, 1 };
+            sr.t[1] = (pk_ftok){ was, 22, 1 };
             k = seam(&sr, &ch, 2, &head);
             CHECK(k == 2 && sr.t[0].id == The && sr.t[1].id == was, "seam: words that start apart as they are");
             /* the cut fell in the last chunk's last word, "the", which ends
              * 4 frames into this chunk; this one opens "The no" */
             sr.ntail = 1;
-            sr.tail[0] = (pk_tok){ the, 0, 1 };
+            sr.tail[0] = (pk_ftok){ the, 0, 1 };
             sr.tail_end = ch.start + 4 * spf;
-            sr.t[0] = (pk_tok){ The, 1, 1 };
-            sr.t[1] = (pk_tok){ no, 3, 1 };
+            sr.t[0] = (pk_ftok){ The, 1, 1 };
+            sr.t[1] = (pk_ftok){ no, 3, 1 };
             k = repeat(&sr, &ch, 2);
             CHECK(k == 1 && sr.t[0].id == no, "seam: the word the cut fell in, written again, goes");
-            sr.t[0] = (pk_tok){ The, 5, 1 };
-            sr.t[1] = (pk_tok){ no, 7, 1 };
+            sr.t[0] = (pk_ftok){ The, 5, 1 };
+            sr.t[1] = (pk_ftok){ no, 7, 1 };
             k = repeat(&sr, &ch, 2);
             CHECK(k == 2 && sr.t[0].id == The, "seam: that word starting after the last chunk's copy stays");
-            sr.t[0] = (pk_tok){ was, 1, 1 };
+            sr.t[0] = (pk_ftok){ was, 1, 1 };
             k = repeat(&sr, &ch, 2);
             CHECK(k == 2 && sr.t[0].id == was, "seam: another word there stays");
             /* the edge: the last chunk, heard to its cut alone, ended "hand."
@@ -665,13 +705,13 @@ int main(int argc, char **argv) {
             CHECK(ha >= 0 && nd >= 0 && stop >= 0 && And >= 0 && sr.lock, "edge: the model has the test's pieces");
             if (ha >= 0 && nd >= 0 && stop >= 0 && And >= 0 && sr.lock) {
                 sr.nedge = 3;
-                sr.edge[0] = (pk_tok){ ha, 0, 1 }, sr.edge[1] = (pk_tok){ nd, 0, 1 }, sr.edge[2] = (pk_tok){ stop, 0, 1 };
+                sr.edge[0] = (pk_ftok){ ha, 0, 1 }, sr.edge[1] = (pk_ftok){ nd, 0, 1 }, sr.edge[2] = (pk_ftok){ stop, 0, 1 };
                 sr.edge_cut = ch.start;
                 /* a speech chunk after a pause, as AliceBench's chapter 5 has
                  * "with each hand. | And now, which is which?": "And" was said */
                 sr.cs = &said, sr.ncs = 1;
-                sr.t[0] = (pk_tok){ And, 2, 1 };
-                sr.t[1] = (pk_tok){ no, 4, 1 };
+                sr.t[0] = (pk_ftok){ And, 2, 1 };
+                sr.t[1] = (pk_ftok){ no, 4, 1 };
                 head = 0;
                 k = cut_word(&sr, &ch, 2, &head);
                 CHECK(k == 2 && sr.t[0].id == And && head == 0, "edge: a speech chunk's first word stays, whatever its letters");
@@ -680,22 +720,22 @@ int main(int argc, char **argv) {
                 sr.ncs = 0;
                 k = cut_word(&sr, &ch, 2, &head);
                 CHECK(k == 1 && sr.t[0].id == no && head == 3, "edge: a piece's first word, the end of the last word, goes");
-                sr.t[0] = (pk_tok){ And, EDGE_FRAMES, 1 };
-                sr.t[1] = (pk_tok){ no, EDGE_FRAMES + 2, 1 };
+                sr.t[0] = (pk_ftok){ And, EDGE_FRAMES, 1 };
+                sr.t[1] = (pk_ftok){ no, EDGE_FRAMES + 2, 1 };
                 head = 0;
                 k = cut_word(&sr, &ch, 2, &head);
                 CHECK(k == 2 && sr.t[0].id == And && head == 0, "edge: that word starting EDGE_FRAMES into the piece stays");
-                sr.t[0] = (pk_tok){ And, EDGE_FRAMES - 1, 1 };
+                sr.t[0] = (pk_ftok){ And, EDGE_FRAMES - 1, 1 };
                 sr.edge_cut = ch.start - 1;
                 k = cut_word(&sr, &ch, 2, &head);
                 CHECK(k == 2 && sr.t[0].id == And, "edge: and in a piece that starts past the last chunk's cut");
                 sr.edge_cut = ch.start;
                 sr.nedge = 1;
-                sr.edge[0] = (pk_tok){ And, 0, 1 };
+                sr.edge[0] = (pk_ftok){ And, 0, 1 };
                 k = cut_word(&sr, &ch, 2, &head);
                 CHECK(k == 2 && sr.t[0].id == And, "edge: the last word whole again stays");
                 sr.nedge = 3;
-                sr.edge[0] = (pk_tok){ ha, 0, 1 };
+                sr.edge[0] = (pk_ftok){ ha, 0, 1 };
                 k = cut_word(&sr, &ch, 2, &head);
                 CHECK(k == 1 && sr.t[0].id == no && head == EDGE_FRAMES, "edge: the end of the last word in the last of those frames goes");
             }
@@ -718,8 +758,8 @@ int main(int argc, char **argv) {
                 }
                 sr.x = pk_audio_floats(xs, (size_t)ch.end), sr.sp = &speech, sr.ns = 1;
                 sr.floor = 0.04 * RETRY_LEVEL;
-                sr.t[0] = (pk_tok){ the, 0, 100 };
-                sr.t[1] = (pk_tok){ no, 200, 50 };
+                sr.t[0] = (pk_ftok){ the, 0, 100 };
+                sr.t[1] = (pk_ftok){ no, 200, 50 };
                 const long ns = stretches(&sr, &ch, sr.t, 2, 0, 0, INT64_MAX);
                 if (q == 0)
                     CHECK(ns == 1 && sr.st[0][0] == 100 && sr.st[0][1] == 200,
@@ -771,7 +811,7 @@ int main(int argc, char **argv) {
             const pk_audio AU = pk_audio_floats(au, (size_t)N);
             const double secs[] = { 30.72, 12, 5, 2 };
             pk_transcribe_opts co;
-            pk_transcribe_defaults(&co);
+            pk_transcribe_defaults(m, &co);
             co.max_chunk_s = secs[RND() % 4];
             co.context = RND() % 4 != 0;
             run *c = run_new(a, &AU, &co);

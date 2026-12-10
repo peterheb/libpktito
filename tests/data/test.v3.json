@@ -1,9 +1,11 @@
 {
-  "format": "pktito/1",
+  "format": "pktito/2",
+  "models": {"recognizer": {"name": "parakeet-tdt-0.6b-v3", "id": "e1c7ee30df44fbb40ccff03a14808d92adc418d052ad948e40600ee9af05983e", "family": "parakeet-tdt"}},
   "file": "test.wav",
   "duration": 60,
-  "model": "parakeet-tdt-0.6b-v3",
+  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30.72, "retry": true, "context_cut": true, "fast": false},
   "language": "en",
+  "times": {"step": 0.08, "from": "recognizer"},
   "segments": [
     {"start": 0.081, "end": 2.481, "text": "And says, how do I get to Dublin?", "words": [
       {"word": "And", "start": 0.081, "end": 0.241},

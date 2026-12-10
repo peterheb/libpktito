@@ -1277,7 +1277,7 @@ diarizer's frames, which the word rule does not touch.
 - **--srt and --vtt**: the caption spec already has the rule
   (docs/caption-spec.md 4.3, `speaker_change_requires_cut`): a change
   between two known speakers is a cut. core/captions.c leaves speakers out
-  today; with them, `pk_capword` gains a speaker and every change is a
+  today; with them, `pk_tword` gains a speaker and every change is a
   required cut. Where the cut falls inside words said over each other, the
   spec stops for an editor; pktito's profile makes a forced cue instead, as
   it does with its other conflicts. WebVTT names the voice, `<v Speaker 1>`

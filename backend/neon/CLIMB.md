@@ -2173,3 +2173,50 @@ and its twelve 22.9, so the slow kind helps one and not the other, as it
 does the diarizer, whose race decides it there (core/diar.c). A phone of
 two kinds with two prime cores, and a Snapdragon 7c's two A76s, are not
 measured.
+
+## 2026-12-08 - Cohere nano's threads where the cores are of two kinds (a measurement, and a hypothesis)
+
+The M4 Pro (eight P, four E), neon-sme, e978b93, tests/data/test.wav (60 s,
+three chunks, 180 tokens), `pktito-c bench -t N`, best of 3, the machine
+otherwise idle at night:
+
+| threads         | whole   | encoder | tokens          | word times |
+| --------------- | ------- | ------- | --------------- | ---------- |
+| 1               | 1.106 s | 0.689   | 0.224 (1.24 ms) | 0.156      |
+| 4               | 0.519   | 0.315   | 0.126 (0.70)    | 0.054      |
+| 6               | 0.401   | 0.243   | 0.096 (0.54)    | 0.041      |
+| 8               | 0.349   | 0.205   | 0.092 (0.51)    | 0.034      |
+| 10              | 0.429   | 0.207   | 0.169 (0.94)    | 0.033      |
+| 12, the default | 0.543   | 0.219   | 0.270 (1.50)    | 0.033      |
+
+Three runs of the default: 0.550, 0.551, 0.540. The encoder gains nothing
+from the E cores and the tokens lose by them: a token's products are
+small and each waits for its slowest thread, so on twelve a token takes
+three times what it takes on eight, and longer than on one.
+
+Hypothesis: the transcriber's pool a thread a core of every kind but the
+slowest (pk_os_cores_but_slowest, the diarizer's and the embedder's
+count), where no -t says otherwise. The M4 Pro's default becomes its
+eight and test.wav 0.35 s for 0.54; a board of one kind (the 9950X, a
+Pi 5) is unchanged. To measure before keeping: the 12900HK (six P with
+two threads each, eight E), whose 20 against its P cores' 12 is the same
+question on x86, and a phone of three kinds is not measured here.
+
+## 2026-12-08 - Cohere nano's threads where the cores are of two kinds (result: kept)
+
+pk_cohere_new's pool is pk_os_cores_but_slowest's where no -t is given.
+The M4 Pro, test.wav, `pktito-c bench`, three runs of each default:
+
+| default    | whole, three runs     | encoder | tokens          |
+| ---------- | --------------------- | ------- | --------------- |
+| 12, before | 0.550, 0.551, 0.540 s | 0.219   | 0.270 (1.50 ms) |
+| 8 P, after | 0.372, 0.350, 0.350   | 0.205   | 0.092 (0.51)    |
+
+The document is ref's byte for byte on either count
+(tests/data/test.cohere-nano.json). The 12900HK's row is
+backend/avx2/CLIMB.md's of the same day. KEPT.
+
+Not done: the encoder on the P cores is no faster on eight than the
+twelve gave it and a fifth slower than on the 9950X's sixteen (0.127 s);
+a phone of three kinds, where the count is the prime and the big cores,
+is not measured for this model.

@@ -164,10 +164,14 @@ static inline __m512 z_exp(__m512 x) {
     return _mm512_mul_ps(p, _mm512_castsi512_ps(e));
 }
 
-static inline __m512 z_silu(__m512 x) {
+static inline __m512 z_sigmoid(__m512 x) {
     const __m512 one = _mm512_set1_ps(1.0f);
     __m512 nx = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(x), _mm512_set1_epi32((int)0x80000000)));
-    return _mm512_mul_ps(x, _mm512_div_ps(one, _mm512_add_ps(one, z_exp(nx))));
+    return _mm512_div_ps(one, _mm512_add_ps(one, z_exp(nx)));
+}
+
+static inline __m512 z_silu(__m512 x) {
+    return _mm512_mul_ps(x, z_sigmoid(x));
 }
 
 /* v_erf in zmm, the lanes chosen by mask registers. The sign's ands and
@@ -384,7 +388,11 @@ static void k_quantize(pk_act *a, const float *x, size_t xs) {
  * and the correction is each column's block sum of activations, 1/rows of
  * the product, where the weights' sums would have cost as much as the
  * product itself (CLIMB.md, H1). */
-#define PK_Q8_XOFF 16
+/* On avx2-vnni, the wsum pass scans a panel's weights once per column block,
+ * which costs more than the 2 XORs/group it saves until T >= 24 (at T=16,
+ * Cohere's default batch size, wsum dropped Zen 5 avx2-vnni from 239 to 151
+ * GMAC/s and Alder Lake from 195 to 188 GMAC/s). */
+#define PK_Q8_XOFF 25
 
 static void colsums(int32_t *cs, const pk_act *a) {
     const uint32_t n = a->n, qb = a->qb, nb = n / qb;
@@ -408,9 +416,11 @@ static void colsums(int32_t *cs, const pk_act *a) {
  * sums, and a group of four inputs for them the 64 weight bytes one zmm
  * load takes, so a group is one load and one VPDPBUSD a column where the
  * ymm tile below takes two of each. Every lane does what the ymm tile's
- * does, so the bits are the same. There are two tiles: below PK_Q8_XOFF
- * columns (the decoder) this one in C, PK_Q8_NC columns of one panel with
- * the weights offset; from PK_Q8_XOFF up the one in assembly after it. */
+ * does, so the bits are the same. There are two tiles: below PK_Q8_ZMM_XOFF
+ * columns (the decoder, up to B=16) two panels at a time by up to 8 columns
+ * with the weights offset (and a trailing single panel by PK_Q8_NC); from
+ * PK_Q8_ZMM_XOFF up the assembly pair/lone tiles after it. */
+#define PK_Q8_ZMM_XOFF 17
 #ifndef PK_Q8_NC
 #define PK_Q8_NC 8
 #endif
@@ -427,6 +437,126 @@ static void colsums(int32_t *cs, const pk_act *a) {
             s[c] = _mm512_dpbusd_epi32(s[c], wv, _mm512_set1_epi32(v));                  \
         }                                                                                \
     } while (0)
+
+#define PK_Q8_GROUP2(g0, g1, k)                                                             \
+    do {                                                                                    \
+        const __m512i wv0 = _mm512_xor_si512(_mm512_loadu_si512((const void *)(g0)), off);  \
+        const __m512i wv1 = _mm512_xor_si512(_mm512_loadu_si512((const void *)(g1)), off);  \
+        for (int c = 0; c < NC; c++) {                                                      \
+            int32_t v;                                                                      \
+            memcpy(&v, x[c] + (k), 4);                                                      \
+            const __m512i xb = _mm512_set1_epi32(v);                                        \
+            s0[c] = _mm512_dpbusd_epi32(s0[c], wv0, xb);                                    \
+            s1[c] = _mm512_dpbusd_epi32(s1[c], wv1, xb);                                    \
+        }                                                                                   \
+    } while (0)
+
+#define PK_Q8_BLOCK32_2(g0, g1, k)                           \
+    do {                                                     \
+        PK_Q8_GROUP2((g0), (g1), (k));                       \
+        PK_Q8_GROUP2((g0) + 64, (g1) + 64, (k) + 4);         \
+        PK_Q8_GROUP2((g0) + 128, (g1) + 128, (k) + 8);       \
+        PK_Q8_GROUP2((g0) + 192, (g1) + 192, (k) + 12);      \
+        PK_Q8_GROUP2((g0) + 256, (g1) + 256, (k) + 16);      \
+        PK_Q8_GROUP2((g0) + 320, (g1) + 320, (k) + 20);      \
+        PK_Q8_GROUP2((g0) + 384, (g1) + 384, (k) + 24);      \
+        PK_Q8_GROUP2((g0) + 448, (g1) + 448, (k) + 28);      \
+    } while (0)
+
+#define PK_Q8_BLOCK2(FAST, g0, g1, b)                                                             \
+    do {                                                                                          \
+        if (qb == 32) {                                                                           \
+            const size_t bo = (size_t)(b) * 32 * 16;                                              \
+            PK_Q8_BLOCK32_2((g0) + bo, (g1) + bo, (b) * 32);                                      \
+        } else if (FAST && qb == 64) {                                                            \
+            const size_t bo = (size_t)(b) * 64 * 16;                                              \
+            PK_Q8_BLOCK32_2((g0) + bo, (g1) + bo, (b) * 64);                                      \
+            PK_Q8_BLOCK32_2((g0) + bo + 32 * 16, (g1) + bo + 32 * 16, (b) * 64 + 32);             \
+        } else {                                                                                  \
+            for (uint32_t k = (b) * qb; k < ((b) + 1) * qb; k += 4)                               \
+                PK_Q8_GROUP2((g0) + (size_t)k * 16, (g1) + (size_t)k * 16, k);                    \
+        }                                                                                         \
+    } while (0)
+
+static inline __attribute__((always_inline))
+void q8_tile2(float *out, size_t os, const int8_t *w0, const int8_t *w1, uint32_t n,
+              const float *ws, const float *bias, const pk_act *a, uint32_t t0, int add,
+              const int32_t *cs, const int NC, const int FAST) {
+    const uint32_t qb = a->qb, nb = n / qb;
+    const __m512i off = _mm512_set1_epi8((char)0x80);
+    const uint8_t *x[8];
+    for (int c = 0; c < NC; c++)
+        x[c] = (const uint8_t *)(a->q + (size_t)(t0 + c) * n);
+    if (NC <= 6) {
+        __m512 f0[6], f1[6];
+        for (int c = 0; c < NC; c++) f0[c] = f1[c] = _mm512_setzero_ps();
+        for (uint32_t b = 0; b < nb; b++) {
+            __m512i s0[6], s1[6];
+            for (int c = 0; c < NC; c++) s0[c] = s1[c] = _mm512_setzero_si512();
+            PK_Q8_BLOCK2(FAST, w0, w1, b);
+            for (int c = 0; c < NC; c++) {
+                const __m512i cv = _mm512_set1_epi32(cs[(size_t)c * nb + b]);
+                const __m512 d = _mm512_set1_ps(a->d[(size_t)(t0 + c) * nb + b]);
+                f0[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(s0[c], cv)), d, f0[c]);
+                f1[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(s1[c], cv)), d, f1[c]);
+            }
+        }
+        const __m512 sc0 = _mm512_loadu_ps(ws), sc1 = _mm512_loadu_ps(ws + 16);
+        for (int c = 0; c < NC; c++) {
+            float *o = out + (size_t)(t0 + c) * os;
+            __m512 v0 = _mm512_mul_ps(f0[c], sc0), v1 = _mm512_mul_ps(f1[c], sc1);
+            if (bias) {
+                v0 = _mm512_add_ps(v0, _mm512_loadu_ps(bias));
+                v1 = _mm512_add_ps(v1, _mm512_loadu_ps(bias + 16));
+            }
+            if (add) {
+                v0 = _mm512_add_ps(_mm512_loadu_ps(o), v0);
+                v1 = _mm512_add_ps(_mm512_loadu_ps(o + 16), v1);
+                PK_HELD(v0);
+                PK_HELD(v1);
+            }
+            _mm512_storeu_ps(o, v0);
+            _mm512_storeu_ps(o + 16, v1);
+        }
+        return;
+    }
+    _Alignas(64) float f0b[8 * 16], f1b[8 * 16];
+    for (int c = 0; c < NC; c++) {
+        _mm512_store_ps(f0b + c * 16, _mm512_setzero_ps());
+        _mm512_store_ps(f1b + c * 16, _mm512_setzero_ps());
+    }
+    for (uint32_t b = 0; b < nb; b++) {
+        __m512i s0[8], s1[8];
+        for (int c = 0; c < NC; c++) s0[c] = s1[c] = _mm512_setzero_si512();
+        PK_Q8_BLOCK2(FAST, w0, w1, b);
+        for (int c = 0; c < NC; c++) {
+            const __m512i cv = _mm512_set1_epi32(cs[(size_t)c * nb + b]);
+            const __m512 d = _mm512_set1_ps(a->d[(size_t)(t0 + c) * nb + b]);
+            _mm512_store_ps(f0b + c * 16,
+                _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(s0[c], cv)), d, _mm512_load_ps(f0b + c * 16)));
+            _mm512_store_ps(f1b + c * 16,
+                _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(s1[c], cv)), d, _mm512_load_ps(f1b + c * 16)));
+        }
+    }
+    const __m512 sc0 = _mm512_loadu_ps(ws), sc1 = _mm512_loadu_ps(ws + 16);
+    for (int c = 0; c < NC; c++) {
+        float *o = out + (size_t)(t0 + c) * os;
+        __m512 v0 = _mm512_mul_ps(_mm512_load_ps(f0b + c * 16), sc0);
+        __m512 v1 = _mm512_mul_ps(_mm512_load_ps(f1b + c * 16), sc1);
+        if (bias) {
+            v0 = _mm512_add_ps(v0, _mm512_loadu_ps(bias));
+            v1 = _mm512_add_ps(v1, _mm512_loadu_ps(bias + 16));
+        }
+        if (add) {
+            v0 = _mm512_add_ps(_mm512_loadu_ps(o), v0);
+            v1 = _mm512_add_ps(_mm512_loadu_ps(o + 16), v1);
+            PK_HELD(v0);
+            PK_HELD(v1);
+        }
+        _mm512_storeu_ps(o, v0);
+        _mm512_storeu_ps(o + 16, v1);
+    }
+}
 
 static inline __attribute__((always_inline))
 void q8_tile(float *out, size_t os, const int8_t *w, uint32_t n, const float *ws,
@@ -460,6 +590,26 @@ void q8_tile(float *out, size_t os, const int8_t *w, uint32_t n, const float *ws
     }
 }
 
+/* the tiles of two panels over columns [0, c1), 8 at a time */
+#define PK_Q8_TILE2_N(N, FAST) \
+    q8_tile2(o, os, wp, wp + (size_t)16 * n, n, ws + r, b, a, t, add, cs + (size_t)t * nb, N, FAST)
+#define PK_Q8_TILES2(FAST)                               \
+    do {                                                 \
+        uint32_t t = 0;                                  \
+        for (; t + 8 <= c1; t += 8)                      \
+            PK_Q8_TILE2_N(8, FAST);                      \
+        switch (c1 - t) {                                \
+        case 7: PK_Q8_TILE2_N(7, FAST); break;           \
+        case 6: PK_Q8_TILE2_N(6, FAST); break;           \
+        case 5: PK_Q8_TILE2_N(5, FAST); break;           \
+        case 4: PK_Q8_TILE2_N(4, FAST); break;           \
+        case 3: PK_Q8_TILE2_N(3, FAST); break;           \
+        case 2: PK_Q8_TILE2_N(2, FAST); break;           \
+        case 1: PK_Q8_TILE2_N(1, FAST); break;           \
+        default: break;                                  \
+        }                                                \
+    } while (0)
+
 /* the tiles of one panel over columns [0, c1), PK_Q8_NC at a time */
 #define PK_Q8_TILE_N(N, FAST) q8_tile(o, os, wp, n, ws + r, b, a, t, add, cs + (size_t)t * nb, N, FAST)
 #define PK_Q8_TILES(FAST)                                \
@@ -483,14 +633,21 @@ void q8_tile(float *out, size_t os, const int8_t *w, uint32_t n, const float *ws
         }                                                \
     } while (0)
 
-/* fewer than PK_Q8_XOFF columns */
+/* fewer than PK_Q8_ZMM_XOFF columns */
 static inline __attribute__((always_inline))
 void q8_zmm_few(float *out, size_t os, const int8_t *w, const float *ws, const float *bias,
                 uint32_t rows, const pk_act *a, int add, const int FAST) {
     const uint32_t n = a->n, nb = n / a->qb, c1 = a->T;
-    int32_t cs[PK_Q8_XOFF * PK_MAX_BLOCKS];
+    int32_t cs[PK_Q8_ZMM_XOFF * PK_MAX_BLOCKS];
     colsums(cs, a);
-    for (uint32_t r = 0; r < rows; r += 16) {
+    uint32_t r = 0;
+    for (; r + 32 <= rows; r += 32) {
+        const int8_t *wp = w + (size_t)r * n;
+        float *o = out + r;
+        const float *b = bias ? bias + r : NULL;
+        PK_Q8_TILES2(FAST);
+    }
+    for (; r < rows; r += 16) {
         const int8_t *wp = w + (size_t)r * n;
         float *o = out + r;
         const float *b = bias ? bias + r : NULL;
@@ -826,7 +983,7 @@ static void q8_zmm_one(float *out, const int8_t *w, const float *ws, const float
 
 static void q8_zmm(float *out, size_t os, const int8_t *w, const float *ws, const float *bias,
                    uint32_t rows, const pk_act *a, int add) {
-    if (a->T >= PK_Q8_XOFF)
+    if (a->T >= PK_Q8_ZMM_XOFF)
         q8_zmm_wide(out, os, w, ws, bias, rows, a, add);
     else if (a->T == 1)
         q8_zmm_one(out, w, ws, bias, rows, a, add);
@@ -1256,66 +1413,282 @@ static void k_gemm_q8(float *out, size_t os, const int8_t *w, const float *ws, c
 
 #else /* VPMADDUBSW */
 
-/* one group of four inputs into the tile: g the half panel's 32 weight
- * bytes, k the group's first input. |w| once for every column, then each
- * column's x sign(w), so that VPMADDUBSW multiplies |w| by it: w x, with
- * both factors at most 127 and a pair at most 2 * 127^2 (CLIMB.md, H3).
- * The empty asm holds each column's sum in its register, a chain of adds:
- * without it gcc 11 to 15 kept every group's product on the stack and
- * summed a block's at its end, 40 stack references in a block of 32 and
- * 104 in one of 64, where clang has a chain and none (CLIMB.md,
- * 2026-10-28). The sums are int32, the same bits in any order. */
-#define PK_Q8_GROUP(g, k)                                                          \
-    do {                                                                           \
-        const __m256i wv = _mm256_loadu_si256((const __m256i *)(const void *)(g)); \
-        const __m256i wa = _mm256_abs_epi8(wv);                                    \
-        for (int c = 0; c < NC; c++) {                                             \
-            const __m256i xb = _mm256_set1_epi32(load32(x[c] + (k)));              \
-            const __m256i p = _mm256_maddubs_epi16(wa, _mm256_sign_epi8(xb, wv));  \
-            s[c] = _mm256_add_epi32(s[c], _mm256_madd_epi16(p, ones));             \
-            __asm__("" : "+x"(s[c]));                                              \
-        }                                                                          \
-    } while (0)
-
-/* One tile: 8 rows (half a panel, bytes 32h .. 32h+31 of each group) by NC
- * columns. Each block's integer sums go into the float accumulators by one
- * fused multiply-add, as ref's chain. */
-static inline __attribute__((always_inline))
-void q8_tile(float *out, size_t os, const int8_t *w, uint32_t n, uint32_t h, const float *ws,
-             const float *bias, const pk_act *a, uint32_t t0, int add, const int NC,
-             const uint32_t QB) {
-    const uint32_t qb = QB ? QB : a->qb, nb = n / qb;
-    __m256 f[4];
-    for (int c = 0; c < NC; c++) f[c] = _mm256_setzero_ps();
-    const int8_t *x[4];
-    for (int c = 0; c < NC; c++) x[c] = a->q + (size_t)(t0 + c) * n;
+/* One column, all 16 rows at once in two halves with two accumulators per half
+ * (4 chains total) and sequential 64-byte weight loads. */
+static void q8_avx2_one(float *out, const int8_t *w, const float *ws, const float *bias,
+                        uint32_t rows, const pk_act *a, int add) {
+    const uint32_t n = a->n, qb = a->qb, nb = n / qb;
     const __m256i ones = _mm256_set1_epi16(1);
-    const int8_t *wh = w + 32 * h;
-    for (uint32_t b = 0; b < nb; b++) {
-        __m256i s[4];
-        for (int c = 0; c < NC; c++) s[c] = _mm256_setzero_si256();
-        PK_Q8_BLOCK(QB == 64, wh, b);
-        for (int c = 0; c < NC; c++) {
-            __m256 d = _mm256_set1_ps(a->d[(size_t)(t0 + c) * nb + b]);
-            f[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s[c]), d, f[c]);
+    for (uint32_t r = 0; r < rows; r += 16) {
+        const int8_t *wp = w + (size_t)r * n;
+        __m256 f0 = _mm256_setzero_ps(), f1 = f0;
+        for (uint32_t b = 0; b < nb; b++) {
+            __m256i s0a = _mm256_setzero_si256(), s0b = s0a;
+            __m256i s1a = s0a, s1b = s0a;
+            for (uint32_t k = b * qb; k < (b + 1) * qb; k += 8) {
+                const int8_t *g0 = wp + (size_t)k * 16;
+                const int8_t *g1 = g0 + 64;
+                const __m256i xb0 = _mm256_set1_epi32(load32(a->q + k));
+                const __m256i w00 = _mm256_loadu_si256((const __m256i *)(const void *)g0);
+                const __m256i w01 = _mm256_loadu_si256((const __m256i *)(const void *)(g0 + 32));
+                s0a = _mm256_add_epi32(s0a, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w00), _mm256_sign_epi8(xb0, w00)), ones));
+                s1a = _mm256_add_epi32(s1a, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w01), _mm256_sign_epi8(xb0, w01)), ones));
+                const __m256i xb1 = _mm256_set1_epi32(load32(a->q + k + 4));
+                const __m256i w10 = _mm256_loadu_si256((const __m256i *)(const void *)g1);
+                const __m256i w11 = _mm256_loadu_si256((const __m256i *)(const void *)(g1 + 32));
+                s0b = _mm256_add_epi32(s0b, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w10), _mm256_sign_epi8(xb1, w10)), ones));
+                s1b = _mm256_add_epi32(s1b, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w11), _mm256_sign_epi8(xb1, w11)), ones));
+            }
+            const __m256 d = _mm256_set1_ps(a->d[b]);
+            f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(s0a, s0b)), d, f0);
+            f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(s1a, s1b)), d, f1);
         }
-    }
-    const __m256 sc = _mm256_loadu_ps(ws + 8 * h);
-    for (int c = 0; c < NC; c++) {
-        float *o = out + (size_t)(t0 + c) * os + 8 * h;
-        __m256 v = _mm256_mul_ps(f[c], sc);
-        if (bias) v = _mm256_add_ps(v, _mm256_loadu_ps(bias + 8 * h));
-        if (add) { v = _mm256_add_ps(_mm256_loadu_ps(o), v); PK_HELD(v); }
-        _mm256_storeu_ps(o, v);
+        __m256 v0 = _mm256_mul_ps(f0, _mm256_loadu_ps(ws + r));
+        __m256 v1 = _mm256_mul_ps(f1, _mm256_loadu_ps(ws + r + 8));
+        if (bias) {
+            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(bias + r));
+            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(bias + r + 8));
+        }
+        if (add) {
+            v0 = _mm256_add_ps(_mm256_loadu_ps(out + r), v0);
+            v1 = _mm256_add_ps(_mm256_loadu_ps(out + r + 8), v1);
+            PK_HELD(v0);
+            PK_HELD(v1);
+        }
+        _mm256_storeu_ps(out + r, v0);
+        _mm256_storeu_ps(out + r + 8, v1);
     }
 }
 
-/* Column blocks; in each, panel by panel, each in its two halves of 8 rows,
- * four columns at a time across the half. */
+/* Full panel (all 16 rows in two halves) by NC columns (2..4): broadcasts each
+ * column's 4 bytes once for both halves and reads each 64-byte weight group
+ * sequentially once. Float chains live on the 32-byte-aligned stack so all 2*NC
+ * int32 sums and NC broadcasts stay in YMM registers across the block. */
+#define PK_Q8_FGROUP(g, k)                                                                   \
+    do {                                                                                     \
+        __m256i xb[4];                                                                       \
+        for (int c = 0; c < NC; c++) xb[c] = _mm256_set1_epi32(load32(x[c] + (k)));          \
+        const __m256i w0 = _mm256_loadu_si256((const __m256i *)(const void *)(g));           \
+        const __m256i a0 = _mm256_abs_epi8(w0);                                              \
+        for (int c = 0; c < NC; c++) {                                                       \
+            const __m256i p = _mm256_maddubs_epi16(a0, _mm256_sign_epi8(xb[c], w0));         \
+            s0[c] = _mm256_add_epi32(s0[c], _mm256_madd_epi16(p, ones));                     \
+            __asm__("" : "+x"(s0[c]));                                                       \
+        }                                                                                    \
+        const __m256i w1 = _mm256_loadu_si256((const __m256i *)(const void *)((g) + 32));    \
+        const __m256i a1 = _mm256_abs_epi8(w1);                                              \
+        for (int c = 0; c < NC; c++) {                                                       \
+            const __m256i p = _mm256_maddubs_epi16(a1, _mm256_sign_epi8(xb[c], w1));         \
+            s1[c] = _mm256_add_epi32(s1[c], _mm256_madd_epi16(p, ones));                     \
+            __asm__("" : "+x"(s1[c]));                                                       \
+        }                                                                                    \
+    } while (0)
+
+#define PK_Q8_FBLOCK32(g, k)               \
+    do {                                   \
+        PK_Q8_FGROUP((g), (k));            \
+        PK_Q8_FGROUP((g) + 64, (k) + 4);   \
+        PK_Q8_FGROUP((g) + 128, (k) + 8);  \
+        PK_Q8_FGROUP((g) + 192, (k) + 12); \
+        PK_Q8_FGROUP((g) + 256, (k) + 16); \
+        PK_Q8_FGROUP((g) + 320, (k) + 20); \
+        PK_Q8_FGROUP((g) + 384, (k) + 24); \
+        PK_Q8_FGROUP((g) + 448, (k) + 28); \
+    } while (0)
+
+static inline __attribute__((always_inline))
+void q8_tile_full(float *out, size_t os, const int8_t *w, uint32_t n, const float *ws,
+                  const float *bias, const pk_act *a, uint32_t t0, int add, const int NC,
+                  const uint32_t QB) {
+    const uint32_t qb = QB ? QB : a->qb, nb = n / qb;
+    _Alignas(32) float fb0[4 * 8], fb1[4 * 8];
+    for (int c = 0; c < NC; c++) {
+        _mm256_store_ps(fb0 + c * 8, _mm256_setzero_ps());
+        _mm256_store_ps(fb1 + c * 8, _mm256_setzero_ps());
+    }
+    const int8_t *x[4];
+    for (int c = 0; c < NC; c++) x[c] = a->q + (size_t)(t0 + c) * n;
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (uint32_t b = 0; b < nb; b++) {
+        __m256i s0[4], s1[4];
+        for (int c = 0; c < NC; c++) s0[c] = s1[c] = _mm256_setzero_si256();
+        if (qb == 32) {
+            PK_Q8_FBLOCK32(w + (size_t)b * 32 * 16, b * 32);
+        } else if (QB == 64 && qb == 64) {
+            PK_Q8_FBLOCK32(w + (size_t)b * 64 * 16, b * 64);
+            PK_Q8_FBLOCK32(w + (size_t)b * 64 * 16 + 32 * 16, b * 64 + 32);
+        } else {
+            for (uint32_t k = b * qb; k < (b + 1) * qb; k += 4)
+                PK_Q8_FGROUP(w + (size_t)k * 16, k);
+        }
+        for (int c = 0; c < NC; c++) {
+            const __m256 d = _mm256_set1_ps(a->d[(size_t)(t0 + c) * nb + b]);
+            _mm256_store_ps(fb0 + c * 8,
+                            _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0[c]), d, _mm256_load_ps(fb0 + c * 8)));
+            _mm256_store_ps(fb1 + c * 8,
+                            _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1[c]), d, _mm256_load_ps(fb1 + c * 8)));
+        }
+    }
+    const __m256 sc0 = _mm256_loadu_ps(ws), sc1 = _mm256_loadu_ps(ws + 8);
+    for (int c = 0; c < NC; c++) {
+        float *o = out + (size_t)(t0 + c) * os;
+        __m256 v0 = _mm256_mul_ps(_mm256_load_ps(fb0 + c * 8), sc0);
+        __m256 v1 = _mm256_mul_ps(_mm256_load_ps(fb1 + c * 8), sc1);
+        if (bias) {
+            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(bias));
+            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(bias + 8));
+        }
+        if (add) {
+            v0 = _mm256_add_ps(_mm256_loadu_ps(o), v0);
+            v1 = _mm256_add_ps(_mm256_loadu_ps(o + 8), v1);
+            PK_HELD(v0);
+            PK_HELD(v1);
+        }
+        _mm256_storeu_ps(o, v0);
+        _mm256_storeu_ps(o + 8, v1);
+    }
+}
+
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Woverlength-strings"
+#endif
+
+/* Full panel (16 rows in two halves) by 4 columns, block loop in assembly so
+ * all 16 ymm registers stay live without spills under both gcc and clang:
+ *   ymm0-3    half 0's int32 sums (cols 0-3)
+ *   ymm4-7    half 1's int32 sums (cols 0-3)
+ *   ymm8      16x int16(1)
+ *   ymm9-12   four column broadcasts, reused across both halves
+ *   ymm13     weight vector (32 bytes)
+ *   ymm14     |w| (or block scale during finish)
+ *   ymm15     signed product / float accumulator reload */
+#define Q8A_STEP(X, S)                               \
+    "vpsignb %%ymm13, %%ymm" X ", %%ymm15\n\t"       \
+    "vpmaddubsw %%ymm15, %%ymm14, %%ymm15\n\t"       \
+    "vpmaddwd %%ymm8, %%ymm15, %%ymm15\n\t"          \
+    "vpaddd %%ymm15, %%ymm" S ", %%ymm" S "\n\t"
+
+#define Q8A_GROUP(W0, W1, X)                         \
+    "vpbroadcastd " X "(%[x0]), %%ymm9\n\t"          \
+    "vpbroadcastd " X "(%[x1]), %%ymm10\n\t"         \
+    "vpbroadcastd " X "(%[x2]), %%ymm11\n\t"         \
+    "vpbroadcastd " X "(%[x3]), %%ymm12\n\t"         \
+    "vmovdqu " W0 "(%[w]), %%ymm13\n\t"              \
+    "vpabsb %%ymm13, %%ymm14\n\t"                    \
+    Q8A_STEP("9", "0") Q8A_STEP("10", "1")           \
+    Q8A_STEP("11", "2") Q8A_STEP("12", "3")          \
+    "vmovdqu " W1 "(%[w]), %%ymm13\n\t"              \
+    "vpabsb %%ymm13, %%ymm14\n\t"                    \
+    Q8A_STEP("9", "4") Q8A_STEP("10", "5")           \
+    Q8A_STEP("11", "6") Q8A_STEP("12", "7")
+
+#define Q8A_FIN(D, S0, S1, O0, O1)                   \
+    "vbroadcastss " D ", %%ymm14\n\t"                \
+    "vcvtdq2ps %%ymm" S0 ", %%ymm" S0 "\n\t"         \
+    "vcvtdq2ps %%ymm" S1 ", %%ymm" S1 "\n\t"         \
+    "vfmadd213ps " O0 "(%[i]), %%ymm14, %%ymm" S0 "\n\t" \
+    "vmovaps %%ymm" S0 ", " O0 "(%[i])\n\t"          \
+    "vfmadd213ps " O1 "(%[i]), %%ymm14, %%ymm" S1 "\n\t" \
+    "vmovaps %%ymm" S1 ", " O1 "(%[i])\n\t"
+
+static inline __attribute__((always_inline))
+void q8a_full4(float *fb, const int8_t *w, const int8_t *x0, size_t n, const float *d,
+               size_t ds, size_t nb, size_t h) {
+    const int8_t *x1 = x0 + n, *x2 = x0 + 2 * n, *x3 = x0 + 3 * n;
+    static const _Alignas(32) int16_t ones_v[16] = {
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+    };
+    const int16_t *ones_p = ones_v;
+    size_t i;
+    __asm__ volatile(
+        "vmovdqa (%[ones]), %%ymm8\n\t"
+        "vxorps %%xmm15, %%xmm15, %%xmm15\n\t"
+        "mov %[fb], %[i]\n\t"
+        "vmovaps %%ymm15, 0(%[i])\n\t"   "vmovaps %%ymm15, 32(%[i])\n\t"
+        "vmovaps %%ymm15, 64(%[i])\n\t"  "vmovaps %%ymm15, 96(%[i])\n\t"
+        "vmovaps %%ymm15, 128(%[i])\n\t" "vmovaps %%ymm15, 160(%[i])\n\t"
+        "vmovaps %%ymm15, 192(%[i])\n\t" "vmovaps %%ymm15, 224(%[i])\n\t"
+        ".p2align 5\n"
+        "1:\n\t"
+        "vpxor %%xmm0, %%xmm0, %%xmm0\n\t" "vpxor %%xmm1, %%xmm1, %%xmm1\n\t"
+        "vpxor %%xmm2, %%xmm2, %%xmm2\n\t" "vpxor %%xmm3, %%xmm3, %%xmm3\n\t"
+        "vpxor %%xmm4, %%xmm4, %%xmm4\n\t" "vpxor %%xmm5, %%xmm5, %%xmm5\n\t"
+        "vpxor %%xmm6, %%xmm6, %%xmm6\n\t" "vpxor %%xmm7, %%xmm7, %%xmm7\n\t"
+        "mov %[h], %[i]\n"
+        "2:\n\t"
+        Q8A_GROUP("0", "32", "0")     Q8A_GROUP("64", "96", "4")
+        Q8A_GROUP("128", "160", "8")  Q8A_GROUP("192", "224", "12")
+        Q8A_GROUP("256", "288", "16") Q8A_GROUP("320", "352", "20")
+        Q8A_GROUP("384", "416", "24") Q8A_GROUP("448", "480", "28")
+        "add $512, %[w]\n\t"
+        "add $32, %[x0]\n\t"
+        "add $32, %[x1]\n\t"
+        "add $32, %[x2]\n\t"
+        "add $32, %[x3]\n\t"
+        "dec %[i]\n\t"
+        "jnz 2b\n\t"
+        "mov %[fb], %[i]\n\t"
+        Q8A_FIN("(%[d])", "0", "4", "0", "128")
+        Q8A_FIN("(%[d],%[ds])", "1", "5", "32", "160")
+        Q8A_FIN("(%[d],%[ds],2)", "2", "6", "64", "192")
+        "lea (%[d],%[ds],2), %[d]\n\t"
+        "vbroadcastss (%[d],%[ds]), %%ymm14\n\t"
+        "vcvtdq2ps %%ymm3, %%ymm3\n\t"
+        "vcvtdq2ps %%ymm7, %%ymm7\n\t"
+        "vfmadd213ps 96(%[i]), %%ymm14, %%ymm3\n\t"
+        "vmovaps %%ymm3, 96(%[i])\n\t"
+        "vfmadd213ps 224(%[i]), %%ymm14, %%ymm7\n\t"
+        "vmovaps %%ymm7, 224(%[i])\n\t"
+        "sub %[ds], %[d]\n\t"
+        "sub %[ds], %[d]\n\t"
+        "add $4, %[d]\n\t"
+        "dec %[nb]\n\t"
+        "jnz 1b\n\t"
+        : [w] "+r"(w), [x0] "+r"(x0), [x1] "+r"(x1), [x2] "+r"(x2), [x3] "+r"(x3),
+          [d] "+r"(d), [nb] "+r"(nb), [i] "=&r"(i)
+        : [ds] "r"(ds), [h] "m"(h), [fb] "m"(fb), [ones] "r"(ones_p)
+        : "cc", "memory", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7",
+          "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15");
+}
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+
+static inline __attribute__((always_inline))
+void q8_tile_full4_asm(float *out, size_t os, const int8_t *w, uint32_t n, const float *ws,
+                       const float *bias, const pk_act *a, uint32_t t0, int add, uint32_t qb) {
+    const uint32_t nb = n / qb;
+    _Alignas(32) float fb[8 * 8];
+    q8a_full4(fb, w, a->q + (size_t)t0 * n, n, a->d + (size_t)t0 * nb,
+              (size_t)nb * sizeof(float), nb, qb / 32);
+    const __m256 sc0 = _mm256_loadu_ps(ws), sc1 = _mm256_loadu_ps(ws + 8);
+    for (int c = 0; c < 4; c++) {
+        float *o = out + (size_t)(t0 + c) * os;
+        __m256 v0 = _mm256_mul_ps(_mm256_load_ps(fb + c * 8), sc0);
+        __m256 v1 = _mm256_mul_ps(_mm256_load_ps(fb + (4 + c) * 8), sc1);
+        if (bias) {
+            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(bias));
+            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(bias + 8));
+        }
+        if (add) {
+            v0 = _mm256_add_ps(_mm256_loadu_ps(o), v0);
+            v1 = _mm256_add_ps(_mm256_loadu_ps(o + 8), v1);
+            PK_HELD(v0);
+            PK_HELD(v1);
+        }
+        _mm256_storeu_ps(o, v0);
+        _mm256_storeu_ps(o + 8, v1);
+    }
+}
+
+/* Column blocks; in each, panel by panel, full-panel 16x4 assembly tiles for
+ * blocks of 32/64 and C tiles for remainders and other block sizes. */
 static inline __attribute__((always_inline))
 void k_gemm_q8_with(float *out, size_t os, const int8_t *w, const float *ws, const float *bias,
                     uint32_t rows, const pk_act *a, int add, const uint32_t QB) {
     const uint32_t n = a->n;
+    const uint32_t qb = QB ? QB : a->qb;
     uint32_t cb = PK_Q8_BLOCK_BYTES / n;
     cb = cb < 4 ? 4 : cb & ~3u;
     for (uint32_t c0 = 0; c0 < a->T; c0 += cb) {
@@ -1324,15 +1697,26 @@ void k_gemm_q8_with(float *out, size_t os, const int8_t *w, const float *ws, con
             const int8_t *wp = w + (size_t)r * n;
             float *o = out + r;
             const float *b = bias ? bias + r : NULL;
-            for (uint32_t h = 0; h < 2; h++) {
-                uint32_t t = c0;
-                for (; t + 4 <= c1; t += 4) q8_tile(o, os, wp, n, h, ws + r, b, a, t, add, 4, QB);
-                switch (c1 - t) {
-                case 3: q8_tile(o, os, wp, n, h, ws + r, b, a, t, add, 3, QB); break;
-                case 2: q8_tile(o, os, wp, n, h, ws + r, b, a, t, add, 2, QB); break;
-                case 1: q8_tile(o, os, wp, n, h, ws + r, b, a, t, add, 1, QB); break;
-                default: break;
+            uint32_t t = c0;
+            if (QB == 32 || QB == 64) {
+                for (; t + 4 <= c1; t += 4)
+                    q8_tile_full4_asm(o, os, wp, n, ws + r, b, a, t, add, qb);
+            } else {
+                for (; t + 3 <= c1; t += 3)
+                    q8_tile_full(o, os, wp, n, ws + r, b, a, t, add, 3, QB);
+            }
+            switch (c1 - t) {
+            case 3: q8_tile_full(o, os, wp, n, ws + r, b, a, t, add, 3, QB); break;
+            case 2: q8_tile_full(o, os, wp, n, ws + r, b, a, t, add, 2, QB); break;
+            case 1:
+                if (qb % 8 == 0) {
+                    const pk_act one = { a->q + (size_t)t * n, a->d + (size_t)t * (n / qb), n, qb, 1 };
+                    q8_avx2_one(o + (size_t)t * os, wp, ws + r, b, 16, &one, add);
+                } else {
+                    q8_tile_full(o, os, wp, n, ws + r, b, a, t, add, 1, QB);
                 }
+                break;
+            default: break;
             }
         }
     }
@@ -1353,7 +1737,9 @@ void k_gemm_q8_64(float *out, size_t os, const int8_t *w, const float *ws, const
 
 static void k_gemm_q8(float *out, size_t os, const int8_t *w, const float *ws, const float *bias,
                       uint32_t rows, const pk_act *a, int add) {
-    if (a->qb == 32)
+    if (a->T == 1 && a->qb % 8 == 0)
+        q8_avx2_one(out, w, ws, bias, rows, a, add);
+    else if (a->qb == 32)
         k_gemm_q8_32(out, os, w, ws, bias, rows, a, add);
     else if (a->qb == 64)
         k_gemm_q8_64(out, os, w, ws, bias, rows, a, add);
@@ -1534,6 +1920,45 @@ static void k_layernorm(float *out, size_t os, const float *x, size_t xs, uint32
     }
 }
 
+static void k_rmsnorm(float *out, size_t os, const float *x, size_t xs, uint32_t T, uint32_t n,
+                      const float *w, float eps) {
+#ifdef __AVX512F__
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        __m512 a = _mm512_setzero_ps();
+        for (uint32_t i = 0; i < n; i += 16) {
+            __m512 c = _mm512_loadu_ps(v + i);
+            a = _mm512_add_ps(a, _mm512_mul_ps(c, c));
+        }
+        float ms = lanes_sum(z_lo(a), z_hi(a)) / (float)n;
+        __m512 rv = _mm512_set1_ps(1.0f / sqrtf(ms + eps));
+        for (uint32_t i = 0; i < n; i += 16)
+            _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(v + i), rv),
+                                                  _mm512_loadu_ps(w + i)));
+    }
+    return;
+#endif
+    for (uint32_t t = 0; t < T; t++) {
+        const float *v = x + t * xs;
+        float *o = out + t * os;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0;
+        for (uint32_t i = 0; i < n; i += 16) {
+            __m256 c0 = _mm256_loadu_ps(v + i), c1 = _mm256_loadu_ps(v + i + 8);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(c0, c0));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(c1, c1));
+        }
+        float ms = lanes_sum(a0, a1) / (float)n;
+        __m256 rv = _mm256_set1_ps(1.0f / sqrtf(ms + eps));
+        for (uint32_t i = 0; i < n; i += 16) {
+            _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(v + i), rv),
+                                                  _mm256_loadu_ps(w + i)));
+            _mm256_storeu_ps(o + i + 8, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(v + i + 8), rv),
+                                                      _mm256_loadu_ps(w + i + 8)));
+        }
+    }
+}
+
 static void k_softmax(float *x, uint32_t n, float scale) {
     const __m256 sv = _mm256_set1_ps(scale);
     __m256 mv = _mm256_set1_ps(-INFINITY);
@@ -1627,7 +2052,12 @@ static void k_glu(float *out, size_t os, const float *x, size_t xs, uint32_t T, 
     for (uint32_t t = 0; t < T; t++) {
         const float *a = x + t * xs;
         float *o = out + t * os;
-        for (uint32_t i = 0; i < n; i += 8)
+        uint32_t i = 0;
+#ifdef __AVX512F__
+        for (; i + 16 <= n; i += 16)
+            _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_loadu_ps(a + i), z_sigmoid(_mm512_loadu_ps(a + n + i))));
+#endif
+        for (; i < n; i += 8)
             _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), v_sigmoid(_mm256_loadu_ps(a + n + i))));
     }
 }
@@ -2269,4 +2699,5 @@ const pk_kernels pk_kernels_avx2 = {
     .layernorm_div = k_layernorm_div,
     .gelu_tanh = k_gelu_tanh,
     .tanh = k_tanh,
+    .rmsnorm = k_rmsnorm,
 };

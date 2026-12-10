@@ -1,0 +1,84 @@
+#version 450
+
+/* Cohere Transcribe 2 fused per-head QK-RMSNorm + RoPE rotation in-place.
+ *
+ * Each workgroup (128 threads, supporting any even dk <= 256) processes one
+ * head of one frame for either Q (wg.x < H) or K (wg.x >= H), across up to
+ * B <= 4 batched chunks with per-slot real lengths T0..T3.
+ *
+ * Thread tid < dk/2 owns the exact RoPE pair (tid, tid + dk/2): one pass
+ * loads both halves, reduces sum-of-squares across the head, applies per-head
+ * RMSNorm weight qn/kn, rotates by (CosR, SinR), and stores back in-place.
+ *
+ * Dispatch: (2 * H, T_stride, B).
+ */
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0)           buffer BufQ      { float Q[];      };
+layout(set = 0, binding = 1)           buffer BufK      { float K[];      };
+layout(set = 0, binding = 2) readonly  buffer BufParams { float Params[]; };
+layout(set = 0, binding = 3) readonly  buffer BufCosR   { float CosR[];   }; /* [T_stride][dk/2] */
+layout(set = 0, binding = 4) readonly  buffer BufSinR   { float SinR[];   }; /* [T_stride][dk/2] */
+
+layout(push_constant) uniform PC {
+    uint  T_stride;
+    uint  D;
+    uint  H;
+    uint  dk;
+    uint  qn_off;
+    uint  kn_off;
+    float eps; /* rms_eps * qk_scale^2 (invariant to power-of-2 Q/K weight scaling) */
+    uint  T0, T1, T2, T3;
+};
+
+shared float s_red[128];
+
+void main() {
+    uint wg_x = gl_WorkGroupID.x;
+    uint t    = gl_WorkGroupID.y;
+    uint bi   = gl_WorkGroupID.z;
+    uint T    = (bi == 0u) ? T0 : (bi == 1u) ? T1 : (bi == 2u) ? T2 : T3;
+    if (t >= T) return;
+
+    bool is_k = wg_x >= H;
+    uint h    = is_k ? (wg_x - H) : wg_x;
+    uint h2   = dk >> 1u;
+    uint tid  = gl_LocalInvocationID.x;
+    uint base = (bi * T_stride + t) * D + h * dk;
+
+    float a = 0.0, b = 0.0;
+    if (tid < h2) {
+        if (is_k) {
+            a = K[base + tid];
+            b = K[base + tid + h2];
+        } else {
+            a = Q[base + tid];
+            b = Q[base + tid + h2];
+        }
+    }
+    s_red[tid] = (tid < h2) ? (a * a + b * b) : 0.0;
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    precise float inv = 1.0 / sqrt(s_red[0] / float(dk) + eps);
+
+    if (tid < h2) {
+        uint noff = is_k ? kn_off : qn_off;
+        a = a * inv * Params[noff + tid];
+        b = b * inv * Params[noff + tid + h2];
+        float c = CosR[t * h2 + tid];
+        float s = SinR[t * h2 + tid];
+        float ra = a * c - b * s;
+        float rb = b * c + a * s;
+        if (is_k) {
+            K[base + tid]      = ra;
+            K[base + tid + h2] = rb;
+        } else {
+            Q[base + tid]      = ra;
+            Q[base + tid + h2] = rb;
+        }
+    }
+}

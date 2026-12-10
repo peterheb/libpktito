@@ -216,13 +216,16 @@ API_AVAILABLE(macos(15.0), ios(18.0)) static pk_ane *open_model(const char *path
         a->n_mels = n_mels;
         a->d = d_model;
         a->url = (void *)CFBridgingRetain(url);
-        a->freq = malloc(d_model / 2 * sizeof *a->freq);
-        if (!a->freq) {
-            say(err, errlen, @"out of memory", nil);
-            pk_ane_free(a);
-            return NULL;
+        if (m->pos_freq) {
+            a->freq = malloc(d_model / 2 * sizeof *a->freq);
+            if (!a->freq) {
+                say(err, errlen, @"out of memory", nil);
+                pk_ane_free(a);
+                return NULL;
+            }
+            memcpy(a->freq, m->pos_freq, d_model / 2 * sizeof *a->freq);
         }
-        memcpy(a->freq, m->pos_freq, d_model / 2 * sizeof *a->freq);
+        int has_hc = 0, has_hb = 0;
         for (NSString *name in names) {
             __block MLModelDescription *desc = nil;
             void (^done)(MLModelDescription *, NSError *) = ^(MLModelDescription *d, NSError *x) {
@@ -272,6 +275,11 @@ API_AVAILABLE(macos(15.0), ios(18.0)) static pk_ane *open_model(const char *path
             }
             a->fn[a->nfn].tables = in[@"pe"] != nil;
             a->fn[a->nfn++].name = (void *)CFBridgingRetain(name);
+            NSDictionary<NSString *, MLFeatureDescription *> *outd = desc.outputDescriptionsByName;
+            if (outd[@"hc"])
+                has_hc = 1;
+            if (outd[@"hb"])
+                has_hb = 1;
             for (NSArray<NSNumber *> *shape in shapes) {
                 if (shape.count != 4) {
                     say(err, errlen, [NSString stringWithFormat:@"function %@ of the Core ML model isn't this model's encoder", name], nil);
@@ -310,6 +318,11 @@ API_AVAILABLE(macos(15.0), ios(18.0)) static pk_ane *open_model(const char *path
                     pk_ane_free(a);
                     return NULL;
                 }
+        if (m->co && m->co->has_align && (!has_hc || !has_hb)) {
+            say(err, errlen, @"the Core ML model lacks the alignment outputs (hc, hb) this model needs", nil);
+            pk_ane_free(a);
+            return NULL;
+        }
         return a;
     }
 }
@@ -325,12 +338,28 @@ pk_ane *pk_ane_open(const char *path, const pk_model *m, char *err, size_t errle
     return NULL;
 }
 
+static int copy_out(MLMultiArray *arr, uint32_t Te, uint32_t D, float *dst) {
+    if (!arr || arr.shape.count != 4 || arr.shape[1].unsignedIntValue != D || arr.shape[3].unsignedIntValue < Te)
+        return -1;
+    const size_t sd = arr.strides[1].unsignedLongValue, st = arr.strides[3].unsignedLongValue;
+    const BOOL half = arr.dataType == MLMultiArrayDataTypeFloat16;
+    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
+        (void)size;
+        for (uint32_t t = 0; t < Te; t++)
+            for (uint32_t d = 0; d < D; d++)
+                dst[(size_t)t * D + d] = half ? (float)((const _Float16 *)bytes)[d * sd + t * st]
+                                              : ((const float *)bytes)[d * sd + t * st];
+    }];
+    return 0;
+}
+
 /* feat [T0][n_mels] through length l, padded to it, in slot k's inputs:
  * x [Te][d], Te encoder frames, which it returns; 0 if Core ML failed, and
  * why in err if given. Calls in different slots run at once: Core ML's
  * predictions on one MLModel may, each with inputs and outputs of its own. */
 API_AVAILABLE(macos(15.0), ios(18.0)) static uint32_t len_run(pk_ane *a, ane_len *l, int k_slot, const float *feat,
-                                                               uint32_t T0, float *x, char *err, size_t errlen) {
+                                                               uint32_t T0, float *x, float *hc, float *hb,
+                                                               char *err, size_t errlen) {
     pthread_mutex_lock(&a->load);
     const int bad = !l->loaded && len_load(a, l, err, errlen);
     pthread_mutex_unlock(&a->load);
@@ -381,8 +410,24 @@ API_AVAILABLE(macos(15.0), ios(18.0)) static uint32_t len_run(pk_ane *a, ane_len
             MLModel *m = (__bridge MLModel *)a->fn[l->fn[k] - 1].model;
             id<MLFeatureProvider> out = p ? [m predictionFromFeatures:p error:&e] : nil;
             trace("predicted: %s", out ? "ok" : e.localizedDescription.UTF8String);
+            if (out && hc) {
+                MLMultiArray *hca = [out featureValueForName:@"hc"].multiArrayValue;
+                if (hca && copy_out(hca, Te, D, hc)) {
+                    say(err, errlen, @"the Core ML model's hc output has the wrong shape", nil);
+                    return 0;
+                }
+            }
+            if (out && hb) {
+                MLMultiArray *hba = [out featureValueForName:@"hb"].multiArrayValue;
+                if (hba && copy_out(hba, Te, D, hb)) {
+                    say(err, errlen, @"the Core ML model's hb output has the wrong shape", nil);
+                    return 0;
+                }
+            }
             if (k + 1 < l->nparts) {
-                MLMultiArray *xs = [out featureValueForName:@"x"].multiArrayValue;
+                MLMultiArray *xs = [out featureValueForName:@"y"].multiArrayValue;
+                if (!xs)
+                    xs = [out featureValueForName:@"x"].multiArrayValue;
                 if (!xs) {
                     say(err, errlen, @"the Core ML model's prediction failed", e);
                     return 0;
@@ -392,20 +437,11 @@ API_AVAILABLE(macos(15.0), ios(18.0)) static uint32_t len_run(pk_ane *a, ane_len
                 enc = [out featureValueForName:@"enc"].multiArrayValue;
             }
         }
-        if (!enc || enc.shape.count != 4 || enc.shape[1].unsignedIntValue != D || enc.shape[3].unsignedIntValue < Te) {
+        if (copy_out(enc, Te, D, x)) {
             say(err, errlen, enc ? @"the Core ML model's output isn't this model's encoder's"
                                  : @"the Core ML model's prediction failed", enc ? nil : e);
             return 0;
         }
-        const size_t sd = enc.strides[1].unsignedLongValue, st = enc.strides[3].unsignedLongValue;
-        const BOOL half = enc.dataType == MLMultiArrayDataTypeFloat16;
-        [enc getBytesWithHandler:^(const void *bytes, NSInteger size) {
-            (void)size;
-            for (uint32_t t = 0; t < Te; t++)
-                for (uint32_t d = 0; d < D; d++)
-                    x[(size_t)t * D + d] = half ? (float)((const _Float16 *)bytes)[d * sd + t * st]
-                                                : ((const float *)bytes)[d * sd + t * st];
-        }];
     }
     return Te;
 }
@@ -423,7 +459,7 @@ int pk_ane_warm(pk_ane *a, char *err, size_t errlen) {
         say(err, errlen, @"out of memory", nil);
     if (@available(macOS 15.0, iOS 18.0, *))    /* always: a pk_ane is open_model's */
         for (uint32_t i = 0; i < a->n && rc == 0; i++)
-            if (!len_run(a, &a->len[i], PK_ANE_SLOTS - 1, feat, a->len[i].frames, x, err, errlen))
+            if (!len_run(a, &a->len[i], PK_ANE_SLOTS - 1, feat, a->len[i].frames, x, NULL, NULL, err, errlen))
                 rc = -1;
     free(feat);
     free(x);
@@ -467,6 +503,11 @@ uint32_t pk_ane_encode(pk_ane *a, const float *feat, uint32_t T0, float *x) {
 }
 
 uint32_t pk_ane_encode_in(pk_ane *a, int slot, const float *feat, uint32_t T0, float *x) {
+    return pk_ane_encode_taps(a, slot, feat, T0, x, NULL, NULL);
+}
+
+uint32_t pk_ane_encode_taps(pk_ane *a, int slot, const float *feat, uint32_t T0, float *x,
+                            float *hc, float *hb) {
     /* the shortest length that holds T0; but the one run last while it
      * holds T0 too and is less than 1536 frames longer: running a length
      * after another costs the Neural Engine about 40 ms more, where 1536
@@ -484,6 +525,6 @@ uint32_t pk_ane_encode_in(pk_ane *a, int slot, const float *feat, uint32_t T0, f
     if (!l || !T0)
         return 0;
     if (@available(macOS 15.0, iOS 18.0, *))    /* always: a pk_ane is open_model's */
-        return len_run(a, l, slot, feat, T0, x, NULL, 0);
+        return len_run(a, l, slot, feat, T0, x, hc, hb, NULL, 0);
     return 0;
 }

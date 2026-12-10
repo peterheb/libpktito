@@ -1,10 +1,11 @@
 {
-  "format": "pktito/1",
+  "format": "pktito/2",
+  "models": {"recognizer": {"name": "parakeet-tdt-0.6b-v2", "id": "c5c98afb3510492a98ca8b9f5a311b65bfecb40857b6fd834df2eb0d872146ba", "family": "parakeet-tdt"}, "diarizer": {"name": "Nemotron-3-Diarization", "id": "7c8bfa4864041b5bc689e23fd8278c3982d206ad3ab98c16c52d7e8654deec5e", "family": "sortformer"}},
   "file": "conv2.wav",
   "duration": 60,
-  "model": "parakeet-tdt-0.6b-v2",
+  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30.72, "retry": true, "context_cut": true, "fast": false},
   "language": "en",
-  "diarizer": "Nemotron-3-Diarization",
+  "times": {"step": 0.08, "from": "recognizer"},
   "speakers": [
     {"id": 1, "name": "Speaker 1"},
     {"id": 2, "name": "Speaker 2"}

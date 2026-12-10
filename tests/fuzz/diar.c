@@ -116,8 +116,10 @@ static void engine_case(fz_input *f) {
 static void speakers_case(fz_input *f) {
     const size_t nrows = fz_u32(f) % (SPK_MAX_ROWS + 1);
     const size_t nw = fz_u8(f) % (SPK_MAX_WORDS + 1);
-    /* the recognizer's frame in samples: Parakeet's 1280, or any other */
-    const uint32_t frame = fz_u8(f) & 1 ? 1280 : 1 + fz_u32(f) % 100000;
+    /* bytes that once chose a frame's length, read so that the corpus's
+     * inputs mean what they did */
+    if (!(fz_u8(f) & 1))
+        (void)fz_u32(f);
     pk_seg *w = malloc((nw ? nw : 1) * sizeof *w);
     int32_t *who = malloc((nw ? nw : 1) * sizeof *who);
     float *p = malloc((nrows ? nrows * S : 1) * sizeof *p);
@@ -132,7 +134,7 @@ static void speakers_case(fz_input *f) {
     for (size_t i = 0; i < nrows * S; i++)
         p[i] = (float)fz_u8(f) / 255.0f;
 
-    pk_speakers(model, p, nrows, frame, w, nw, who);
+    pk_speakers(model, p, nrows, w, nw, who);
     for (size_t i = 0; i < nw; i++)
         FZ_ASSERT(who[i] >= 0 && (size_t)who[i] < S);
 

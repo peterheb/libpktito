@@ -112,17 +112,16 @@ static void check_run(pk_model *m, const float *x, size_t n) {
     pk_model_describe(m, &mi);
     pk_asr *a = pk_asr_new(m, 1);
     FZ_ASSERT(a);
-    const pk_tok *tok;
-    long nt = pk_asr_run(a, x, n, &tok);
-    FZ_ASSERT(nt >= 0);
+    pk_heard h;
+    long nt = pk_asr_run(a, x, n, NULL, &h);
+    FZ_ASSERT(nt >= 0 && nt == h.n_toks);
     for (long i = 0; i < nt; i++)
-        FZ_ASSERT(tok[i].id >= 0 && (uint32_t)tok[i].id < mi.vocab && tok[i].frame >= 0 && tok[i].dur >= 0);
-    size_t len = pk_text(m, tok, (size_t)nt, NULL, 0);
-    FZ_ASSERT(len < 16 * 1024 * 1024);
-    char *text = malloc(len + 1);
-    FZ_ASSERT(text);
-    FZ_ASSERT(pk_text(m, tok, (size_t)nt, text, len + 1) == len && strlen(text) == len && fz_utf8(text, len));
-    free(text);
+        FZ_ASSERT(h.toks[i].id >= 0 && (uint32_t)h.toks[i].id < mi.vocab && h.toks[i].start >= 0
+                  && h.toks[i].end >= h.toks[i].start);
+    FZ_ASSERT(h.text_len < 16 * 1024 * 1024 && strlen(h.text) == h.text_len && fz_utf8(h.text, h.text_len));
+    for (long i = 0; i < h.n_words; i++)
+        FZ_ASSERT(h.words[i].text >= 0 && h.words[i].len >= 0
+                  && (size_t)h.words[i].text + (size_t)h.words[i].len <= h.text_len);
 
     size_t frames = n / PK_VAD_SAMPLES;
     if (frames) {

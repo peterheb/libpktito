@@ -8,7 +8,13 @@
  * literal cases, which no catalog's entries go stale against. pktito-app's
  * cargo test reads the same files.
  *
- *     tests/editioncheck tests/editions.tsv */
+ * And ed_best, the transcriber for a language: tests/best.tsv's rows on
+ * models.json, tests/best-rules.tsv's on the made-up models, whose rates,
+ * sizes and languages hold each clause of the rule.
+ *
+ *     tests/editioncheck tests/editions.tsv
+ *     tests/editioncheck --best tests/best.tsv
+ *     tests/editioncheck --best-rules tests/best-rules.tsv */
 #include "editions.h"
 #include "pktito.h"
 
@@ -94,10 +100,56 @@ static int fields(char *line, char *f[MAX_COLS]) {
     return n;
 }
 
+/* a table of language, system, os, qnn and the model ed_best gives, over
+ * catalog's n models: 0, 1 having said which rows were wrong, or 2 */
+static int best(const char *path, const ed_model *catalog, int n) {
+    FILE *in = fopen(path, "r");
+    char line[1024], *f[MAX_COLS];
+    int rows = 0, bad = 0, head = 0;
+    while (in && fgets(line, sizeof line, in)) {
+        if (line[0] == '#' || line[0] == '\n')
+            continue;
+        if (fields(line, f) != 5) {
+            fprintf(stderr, "editioncheck: %s: a line of the wrong width: %s\n", path, f[0]);
+            return 2;
+        }
+        if (!head++)
+            continue;
+        ed_device d;
+        memset(&d, 0, sizeof d);
+        snprintf(d.system, sizeof d.system, "%s", f[1]);
+        if (sscanf(f[2], "%d.%d", &d.os[0], &d.os[1]) != 2) {
+            fprintf(stderr, "editioncheck: %s: os %s is not major.minor\n", path, f[2]);
+            return 2;
+        }
+        snprintf(d.qnn, sizeof d.qnn, "%s", strcmp(f[3], "-") ? f[3] : "");
+        const ed_model *m = ed_best(catalog, n, f[0], &d, NULL);
+        const char *got = m ? m->name : "-";
+        rows++;
+        if (strcmp(got, f[4])) {
+            printf("editioncheck: FAIL - %s on %s: %s, not %s\n", f[0], f[1], got, f[4]);
+            bad++;
+        }
+    }
+    if (in)
+        fclose(in);
+    if (!rows) {
+        fprintf(stderr, "editioncheck: %s: no rows\n", path);
+        return 2;
+    }
+    if (!bad)
+        printf("editioncheck: %d languages and devices, each one's transcriber as %s says\n", rows, path);
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--best"))
+        return best(argv[2], ed_catalog, ed_n_models);
+    if (argc == 3 && !strcmp(argv[1], "--best-rules"))
+        return best(argv[2], ed_rules_catalog, ed_rules_n_models);
     FILE *in = argc == 2 ? fopen(argv[1], "r") : NULL;
     if (!in) {
-        fprintf(stderr, "usage: editioncheck tests/editions.tsv\n");
+        fprintf(stderr, "usage: editioncheck tests/editions.tsv | --best tests/best.tsv | --best-rules tests/best-rules.tsv\n");
         return 2;
     }
     char line[1024], head[1024], *h[MAX_COLS] = { 0 }, *f[MAX_COLS];

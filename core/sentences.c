@@ -1,4 +1,4 @@
-/* Sentences from a transcript's tokens: where its lines end.
+/* Sentences from a transcript's words: where its lines end.
  *
  * The models write cased, punctuated text, so a sentence ends where they put
  * . ? ! or an ellipsis - at a word ending in one, before any closing quote
@@ -11,15 +11,21 @@
  *     Barnett", "M. Fogg"), a period inside it ("U.S."), letters and no
  *     vowel ("Dr.", "Mrs.", "św."), and in German a number, there an
  *     ordinal ("am 6. Oktober") - and nothing in the times says a sentence
- *     ended: TDT gives the period under PERIOD frames, and the next word
- *     starts within PAUSE of the end of the word's letters.
+ *     ended: the word's marks last under PERIOD (what follows its letters,
+ *     a word's end less its `said`), and the next word starts within
+ *     PAUSE of the end of the word's letters.
  *
  * Both read the words' letters and times, not a language's list of
- * abbreviations, so they hold in each alphabet the models write (Latin,
- * Greek, Cyrillic), all of whose letters have a case and whose words have
- * vowels. German's ordinals, and the small m of "mister" and "misses" that
- * the models write at a sentence's start in English, are the only rules of
- * one language's.
+ * abbreviations, so they hold in each alphabet the models write with
+ * capitals (Latin with Vietnamese's letters, Greek, Cyrillic), all of
+ * whose letters have a case and whose words have vowels. German's
+ * ordinals, and the small m of "mister" and "misses" that the models write
+ * at a sentence's start in English, are the only rules of one language's.
+ *
+ * Text with no capitals has neither exception: a sentence ends at 。 ？ ！
+ * in Japanese and Chinese (a word there is a character or a few, with the
+ * marks that close it: core/cohere_align.c), at . ? ! in Korean, at . ؟ in
+ * Arabic, wherever the model wrote one.
  *
  * The times are TDT's. A sentence's period is given the pause after it, up
  * to its 4 frames, so it is the period's duration that says a sentence
@@ -30,6 +36,11 @@
  * their texts, the 76 inside a sentence had a period of 1 or 2 frames but 4,
  * and a pause of 0.48 s at most; PERIOD and PAUSE get 5 of the 114 wrong, the
  * pause alone 10 at its best (README, "Sentences"; tests/sentcheck --eval).
+ * A word's marks are counted from the end of its letters here, where those
+ * figures took the duration of the token holding the last mark: the same
+ * sentence ends on long40 with both Parakeets (2.57 h, 1288 and 1316
+ * sentences) and on 120 of FLEURS's German and French recordings
+ * (sentcheck --eval against the tree before, 2026-12-07).
  *
  * And a sentence that runs past LONG is broken where it reads best:
  * pktito-app's rule, measured there on 10.3 h of LibriVox in seven
@@ -42,11 +53,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PERIOD   3      /* encoder frames, 0.24 s */
-#define PAUSE    7      /* 0.56 s */
-#define LONG     375    /* 30 s: a sentence longer than this is broken */
-#define PART_MIN 125    /* into a first part of 10 */
-#define PART_MAX 250    /* to 20 s */
+/* In milliseconds. The measurements were made in Parakeet's encoder frames
+ * of 80 ms, whose times every one of these is a multiple of. A model that
+ * gives a word's marks no time of their own (Cohere's: core/cohere_align.c
+ * gives a word's span to its letters) leaves the pause to say whether an
+ * abbreviation ended a sentence. */
+#define PERIOD   240    /* 3 frames */
+#define PAUSE    560    /* 7 */
+#define LONG     30000  /* a sentence longer than this is broken */
+#define PART_MIN 10000  /* into a first part of 10 */
+#define PART_MAX 20000  /* to 20 s */
 
 /* ----------------------------------------------------------------- letters --- */
 
@@ -88,6 +104,12 @@ static int letter_case(uint32_t c) {
         return c <= 0x42F ? 1 : -1;
     if (c >= 0x490 && c <= 0x4BF)                           /* Ґ ґ and their block's pairs */
         return c & 1 ? -1 : 1;
+    if (c == 0x1A0 || c == 0x1AF)                           /* Vietnamese's Ơ Ư, */
+        return 1;
+    if (c == 0x1A1 || c == 0x1B0)
+        return -1;
+    if (c >= 0x1EA0 && c <= 0x1EF9)                         /* and its vowels with their tones */
+        return c & 1 ? -1 : 1;
     return 0;
 }
 
@@ -127,6 +149,8 @@ static const uint32_t VOWELS[] = {
 
 static int vowel(uint32_t c) {
     c = fold(c);
+    if ((c >= 0x1EA0 && c <= 0x1EF9) || c == 0x1A1 || c == 0x1B0)   /* Vietnamese's: every one a vowel */
+        return 1;
     for (size_t k = 0; k < sizeof VOWELS / sizeof *VOWELS; k++)
         if (VOWELS[k] == c)
             return 1;
@@ -136,30 +160,43 @@ static int vowel(uint32_t c) {
 /* a closing quote or bracket, which may follow a word's mark */
 static int closer(uint32_t c) {
     return c == '"' || c == '\'' || c == ')' || c == ']' || c == '}' || c == 0x2019 || c == 0x201D
-           || c == 0x201C || c == 0xBB || c == 0x203A;   /* ’ ” “ (German's) » › */
+           || c == 0x201C || c == 0xBB || c == 0x203A    /* ’ ” “ (German's) » › */
+           || c == 0x300D || c == 0x300F || c == 0x3009 || c == 0x300B || c == 0x3011 || c == 0x3015
+           || c == 0xFF09 || c == 0xFF3D || c == 0xFF5D; /* 」 』 〉 》 】 〕 ） ］ ｝ */
 }
 
 /* an opening one, or Spanish's ¿ ¡, which may come before a word's letters */
 static int opener(uint32_t c) {
     return c == '"' || c == '\'' || c == '(' || c == '[' || c == '{' || c == 0x2018 || c == 0x201C
-           || c == 0x201E || c == 0xAB || c == 0x2039 || c == 0xBF || c == 0xA1;
+           || c == 0x201E || c == 0xAB || c == 0x2039 || c == 0xBF || c == 0xA1
+           || c == 0x300C || c == 0x300E || c == 0x3008 || c == 0x300A || c == 0x3010 || c == 0x3014
+           || c == 0xFF08 || c == 0xFF3B || c == 0xFF5B; /* 「 『 〈 《 【 〔 （ ［ ｛ */
+}
+
+/* what ends a sentence where . ? ! do not: Japanese's and Chinese's 。 and
+ * its full-width forms, Arabic's ؟ and ۔ */
+static int full_stop(uint32_t c) { return c == 0x3002 || c == 0xFF0E || c == 0x6D4; }
+static int full_query(uint32_t c) { return c == 0xFF1F || c == 0xFF01 || c == 0x61F; }
+
+/* and what ends a part of one: 、 ， ； ： and Arabic's ، ؛ */
+static int full_part(uint32_t c) {
+    return c == 0x3001 || c == 0xFF0C || c == 0xFF1B || c == 0xFF1A || c == 0x60C || c == 0x61B;
 }
 
 /* punctuation of the kinds the models write, which a piece may be alone */
 static int punct(uint32_t c) {
     return (c < 0x80 && c > ' ' && !(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z'))
            || closer(c) || opener(c) || c == 0x2026 || c == 0x2013 || c == 0x2014 || c == 0xB7
-           || c == 0x37E;
+           || c == 0x37E || full_stop(c) || full_query(c) || full_part(c)
+           || c == 0x30FB || c == 0xFF5E || c == 0x2025;   /* ・ ～ ‥ */
 }
 
 /* ------------------------------------------------------------------- words --- */
 
 typedef struct {
-    const pk_model *m;
-    const pk_tok   *t;
+    const pk_tword *w;
     size_t          n;
     int             english, ordinals;
-    char           *text;
     uint32_t       *cp;
     size_t          cap;
 } sent;
@@ -167,9 +204,9 @@ typedef struct {
 enum { PLAIN, INITIAL, DOTTED, NO_VOWEL, NUMBER };
 
 typedef struct {
-    size_t  a, b;                   /* its tokens, [a, b) */
-    int32_t start, end, said;       /* frames: its first token's, its last's end, its letters' end */
-    int32_t period;                 /* the duration of the token holding its last period */
+    size_t  a, b;                   /* itself, a, and the word after it, b = a + 1 */
+    int64_t start, end, said;       /* ms: pk_tword's */
+    int64_t period;                 /* what its closing marks were given: end - said */
     int     mark;                   /* what it ends in: 0, '.', '?' for ? ! and an ellipsis */
     int     shape;                  /* a period's word: PLAIN or one of an abbreviation's shapes */
     int     part;                   /* it ends in , ; : or a dash */
@@ -177,24 +214,26 @@ typedef struct {
     int     title;                  /* English's "mister" or "misses" */
 } word;
 
-static int starts(const pk_model *m, int32_t id) {
-    size_t len;
-    const char *s = pk_piece(m, id, &len);
-    return len >= 3 && !memcmp(s, "\xE2\x96\x81", 3);
-}
-
-/* a piece with no letter or digit in it, past its space */
-static int punct_piece(const pk_model *m, int32_t id) {
-    size_t len;
-    const char *s = pk_piece(m, id, &len), *e = s + len;
+int pk_punct_piece(const char *s, size_t len) {
+    const char *e = s + len;
     if (len >= 3 && !memcmp(s, "\xE2\x96\x81", 3))
         s += 3;
     if (s == e)
         return 0;
-    while (s < e)
-        if (!punct(utf8(&s, e)))
+    int opens = 1;
+    while (s < e) {
+        /* a byte piece's one byte, a part of a character, is no mark,
+         * though read alone 0xBB is "»" */
+        const unsigned char b = (unsigned char)*s;
+        const int more = b < 0x80 ? 0 : b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : b >= 0xC0 ? 1 : -1;
+        if (more < 0 || more >= e - s)
             return 0;
-    return 1;
+        const uint32_t c = utf8(&s, e);
+        if (!punct(c))
+            return 0;
+        opens &= opener(c) && c != '"' && c != '\'';   /* " and ' close as often */
+    }
+    return opens ? 2 : 1;
 }
 
 /* What word w's text, its code points c[0, nc), ends in, and the case its
@@ -220,9 +259,14 @@ static void marks(const uint32_t *c, size_t nc, int english, word *w) {
     if (e == o)
         return;
     const uint32_t last = c[e - 1];
-    w->part = last == ',' || last == ';' || last == ':' || last == 0x2014 || last == 0x2013;
-    if (last == '?' || last == '!' || last == 0x2026 || (last == '.' && e - o >= 2 && c[e - 2] == '.')) {
+    w->part = last == ',' || last == ';' || last == ':' || last == 0x2014 || last == 0x2013 || full_part(last);
+    if (last == '?' || last == '!' || last == 0x2026 || full_query(last)
+        || (last == '.' && e - o >= 2 && c[e - 2] == '.')) {
         w->mark = '?';
+        return;
+    }
+    if (full_stop(last)) {          /* no abbreviation is written with one */
+        w->mark = '.';
         return;
     }
     if (last != '.')
@@ -247,44 +291,28 @@ static void marks(const uint32_t *c, size_t nc, int english, word *w) {
         w->shape = NO_VOWEL;
 }
 
-/* The word whose first token is a: its tokens, times and text's marks.
- * 0, or -1 if memory runs out. */
+/* Word a: its times and its text's marks. 0, or -1 if memory runs out. */
 static int describe(sent *s, size_t a, word *w) {
-    const pk_tok *t = s->t;
-    size_t b = a + 1;
-    while (b < s->n && !starts(s->m, t[b].id))
-        b++;
+    const pk_tword *t = &s->w[a];
     memset(w, 0, sizeof *w);
-    w->a = a, w->b = b;
-    w->start = t[a].frame;
-    w->end = w->said = t[b - 1].frame + t[b - 1].dur;
-    for (size_t k = b; k-- > a;)
-        if (!punct_piece(s->m, t[k].id)) {
-            w->said = t[k].frame + t[k].dur;
-            break;
-        }
-    for (size_t k = b; k-- > a;) {
-        size_t len;
-        const char *p = pk_piece(s->m, t[k].id, &len);
-        if (memchr(p, '.', len)) {
-            w->period = t[k].dur;
-            break;
-        }
-    }
-    size_t len;
-    while ((len = pk_text(s->m, t + a, b - a, s->text, s->cap)) >= s->cap) {
-        size_t cap = 2 * s->cap;
-        char *text = realloc(s->text, cap);
-        if (!text)
-            return -1;
-        s->text = text;
+    w->a = a, w->b = a + 1;
+    w->start = t->start;
+    w->end = t->end;
+    w->said = t->said;
+    w->period = t->end - t->said;
+    const char *text = t->text ? t->text : "";
+    const size_t len = strlen(text);
+    if (len + 1 > s->cap) {
+        size_t cap = s->cap;
+        while (cap < len + 1)
+            cap *= 2;
         uint32_t *cp = realloc(s->cp, cap * sizeof *cp);
         if (!cp)
             return -1;
         s->cp = cp, s->cap = cap;
     }
     size_t nc = 0;
-    for (const char *p = s->text, *e = s->text + len; p < e;)
+    for (const char *p = text, *e = text + len; p < e;)
         s->cp[nc++] = utf8(&p, e);
     marks(s->cp, nc, s->english, w);
     return 0;
@@ -302,24 +330,25 @@ static int ends(const sent *s, const word *w, const word *x) {
     return 1;
 }
 
-/* A sentence from token a0 on, which ran past LONG at the word ending at
- * token b, from frame start: the token its second part starts at, in *at -
- * after the last word ending in , ; : or a dash whose part runs PART_MIN to
- * PART_MAX, else after the word before the longest pause in that span, the
- * later of two the same (pktito-app's Open::part_end, whose first word's
- * pause is a candidate wherever it lies). 0, or -1 if memory runs out. */
-static int part_end(sent *s, size_t a0, size_t b, int32_t start, size_t *at) {
+/* A sentence from word a0 on, which ran past LONG at the word before b,
+ * from `start`: the word its second part starts at, in *at -
+ * after the last word ending in , ; : or a dash that leaves a first part
+ * of PART_MIN to PART_MAX, else after the word before the longest pause in
+ * that span, the last of equals; with no word ending in the span, the
+ * longest pause of all (a first word alone is a candidate wherever its
+ * pause lies). 0, or -1 if memory runs out. */
+static int part_end(sent *s, size_t a0, size_t b, int64_t start, size_t *at) {
     word w, x;
     if (describe(s, a0, &w))
         return -1;
     size_t marked = 0, best = w.b, best_all = w.b;
-    int32_t pause_best = INT32_MIN, pause_all = INT32_MIN;
+    int64_t pause_best = INT64_MIN, pause_all = INT64_MIN;
     int spans = 0;
     for (size_t i = 0; w.b < b; i++, w = x) {
         if (describe(s, w.b, &x))
             return -1;
         const int span = w.end - start >= PART_MIN && w.end - start <= PART_MAX;
-        const int32_t pause = x.start - w.end;
+        const int64_t pause = x.start - w.end;
         if (span && w.part)
             marked = w.b;
         if ((span || i == 0) && pause >= pause_best)
@@ -332,18 +361,18 @@ static int part_end(sent *s, size_t a0, size_t b, int32_t start, size_t *at) {
     return 0;
 }
 
-long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *speaker, const char *lang,
-                  int done, pk_sentence *out) {
-    sent s = { .m = m, .t = t, .n = n, .english = lang && !strcmp(lang, "en"),
+long pk_sentences(const pk_tword *t, size_t n, const int32_t *speaker, const char *lang, int done,
+                  pk_sentence *out) {
+    sent s = { .w = t, .n = n, .english = lang && !strcmp(lang, "en"),
                .ordinals = lang && !strcmp(lang, "de"), .cap = 64 };
     long k = 0;
     word w, x;
     if (!n)
         return 0;
-    if (!(s.text = malloc(s.cap)) || !(s.cp = malloc(s.cap * sizeof *s.cp)) || describe(&s, 0, &w))
+    if (!(s.cp = malloc(s.cap * sizeof *s.cp)) || describe(&s, 0, &w))
         goto oom;
-    size_t s0 = 0;              /* the open sentence's first token */
-    int32_t start = w.start;
+    size_t s0 = 0;              /* the open sentence's first word */
+    int64_t start = w.start;
     for (;;) {
         if (w.end - start > LONG && s0 < w.a) {
             size_t at;
@@ -351,7 +380,7 @@ long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *s
                 goto oom;
             out[k++] = (pk_sentence){ (int32_t)s0, (int32_t)(at - s0), PK_SENTENCE_LONG };
             s0 = at;
-            start = t[at].frame;
+            start = t[at].start;
         }
         if (w.b == n) {
             if (done)
@@ -367,11 +396,9 @@ long pk_sentences(const pk_model *m, const pk_tok *t, size_t n, const int32_t *s
         }
         w = x;
     }
-    free(s.text);
     free(s.cp);
     return k;
 oom:
-    free(s.text);
     free(s.cp);
     return -1;
 }

@@ -12,6 +12,7 @@
  * no such check: every byte is a valid one.
  */
 #include "model.h"
+#include "cohere.h"
 #include "env.h"
 #include "gpu.h"
 #include "kernels.h"
@@ -19,6 +20,7 @@
 #include "pkf.h"
 #include "vmath.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -97,7 +99,63 @@ static uint32_t rd32(const unsigned char *p) {
 
 /* ------------------------------------------------------------ validate --- */
 
-static int validate_vocab(const unsigned char *v, uint64_t size, char *err, size_t errlen) {
+/* "1.2.3" as 1002003, each part 999 at most, and "1.2.3-rc.1" the same;
+ * -1 for anything else */
+static long version_of(const char *s) {
+    long v = 0;
+    for (int part = 0; part < 3; part++) {
+        if (*s < '0' || *s > '9')
+            return -1;
+        long n = 0;
+        for (int d = 0; *s >= '0' && *s <= '9'; s++, d++)
+            if (d == 3)
+                return -1;
+            else
+                n = 10 * n + (*s - '0');
+        if (part < 2 ? *s != '.' : *s && *s != '-')   /* -beta.N, -rc.N: PKTITO_VERSION */
+            return -1;
+        s += part < 2;
+        v = 1000 * v + n;
+    }
+    return v;
+}
+
+/* What the metadata says that the engine acts on. `pktito_min` is the
+ * first release that reads the file as its converter meant: an older one
+ * says so and stops, where it would otherwise bind a file whose numbers
+ * mean something it does not know. And a file of an architecture made
+ * since the rule (whole: 1) says what a catalog and a transcript's record
+ * name it by: its languages, its licence, its source's SHA-256 and
+ * `pktito_min` itself (docs/API-1.0.md, "The model file"). Parakeet's,
+ * the diarizer's and the embedders' files were published before it, and
+ * are read as they are. */
+static int validate_meta(const char *meta, size_t size, int whole, char *err, size_t errlen) {
+    static const char *NEED[] = { "languages", "license", "source_sha256", "pktito_min" };
+    int have[4] = { 0 };
+    for (size_t at = 0; at < size;) {
+        const char *k = meta + at, *v = k + strlen(k) + 1;
+        at += strlen(k) + strlen(v) + 2;
+        for (int i = 0; i < 4; i++)
+            have[i] |= !strcmp(k, NEED[i]) && *v;
+        if (!strcmp(k, "pktito_min")) {
+            const long min = version_of(v);
+            if (min < 0)
+                return fail(err, errlen, "pktito_min is not a version, a.b.c: %.20s", v);
+            if (min > version_of(PKTITO_VERSION))
+                return fail(err, errlen, "the file needs pktito %s or later: this is %s", v, PKTITO_VERSION);
+        }
+        if (!strcmp(k, "source_sha256") && whole
+            && (strlen(v) != 64 || strspn(v, "0123456789abcdef") != 64))
+            return fail(err, errlen, "source_sha256 is not 64 hex digits");
+    }
+    for (int i = 0; whole && i < 4; i++)
+        if (!have[i])
+            return fail(err, errlen, "the file does not say its %s", NEED[i]);
+    return 0;
+}
+
+/* bytes: the file may have byte pieces (PK_PIECE_BYTE), each one byte, any byte */
+static int validate_vocab(const unsigned char *v, uint64_t size, int bytes, char *err, size_t errlen) {
     if (size < 4)
         return fail(err, errlen, "the vocabulary is shorter than its count");
     uint32_t n = rd32(v);
@@ -117,9 +175,14 @@ static int validate_vocab(const unsigned char *v, uint64_t size, char *err, size
         return fail(err, errlen, "the vocabulary's text runs past its end");
     const unsigned char *types = v + 4 + 4 * ((uint64_t)n + 1), *t0 = types + n;
     for (uint32_t i = 0; i < n; i++) {
-        if (types[i] < PK_PIECE_NORMAL || types[i] > PK_PIECE_UNUSED)
+        if (types[i] < PK_PIECE_NORMAL || types[i] > (bytes ? PK_PIECE_BYTE : PK_PIECE_UNUSED))
             return fail(err, errlen, "piece %u has type %u", (unsigned)i, types[i]);
         uint32_t a = rd32(v + 4 + 4 * (uint64_t)i), b = rd32(v + 4 + 4 * ((uint64_t)i + 1));
+        if (types[i] == PK_PIECE_BYTE) {
+            if (b - a != 1)
+                return fail(err, errlen, "byte piece %u is %u bytes", (unsigned)i, (unsigned)(b - a));
+            continue;                       /* part of a character, or none: any byte */
+        }
         if (!utf8_ok(t0 + a, b - a) || memchr(t0 + a, 0, b - a))
             return fail(err, errlen, "piece %u is not UTF-8 text", (unsigned)i);
     }
@@ -150,8 +213,9 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
         return fail(err, errlen, "the header says %llu bytes and there are %zu",
                     (unsigned long long)h.file_bytes, n);
     if (!name_ok(h.arch, sizeof h.arch)
-        || (strcmp(h.arch, "parakeet-tdt") && strcmp(h.arch, "sortformer") && strcmp(h.arch, "redimnet2")))
-        return fail(err, errlen, "the architecture is none of parakeet-tdt, sortformer and redimnet2");
+        || (strcmp(h.arch, "parakeet-tdt") && strcmp(h.arch, "sortformer") && strcmp(h.arch, "redimnet2")
+            && strcmp(h.arch, "cohere-asr")))
+        return fail(err, errlen, "the architecture is none of parakeet-tdt, sortformer, redimnet2 and cohere-asr");
     /* a diarizer's file and an embedder's have no vocabulary */
     const int diar = !strcmp(h.arch, "sortformer") || !strcmp(h.arch, "redimnet2");
     if (!name_ok(h.name, sizeof h.name))
@@ -202,7 +266,8 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
     }
 
     /* a recognizer's vocabulary; a diarizer has none */
-    if (diar ? h.vocab_size != 0 : validate_vocab(p + h.vocab_off, h.vocab_size, err, errlen))
+    if (diar ? h.vocab_size != 0
+             : validate_vocab(p + h.vocab_off, h.vocab_size, !strcmp(h.arch, "cohere-asr"), err, errlen))
         return diar ? fail(err, errlen, "a %s file with a vocabulary", h.arch) : -1;
 
     /* key\0value\0 ...: whole strings, in pairs, no empty key */
@@ -220,6 +285,8 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
     }
     if (strings % 2)
         return fail(err, errlen, "a metadata key with no value");
+    if (validate_meta((const char *)p + h.meta_off, (size_t)h.meta_size, !strcmp(h.arch, "cohere-asr"), err, errlen))
+        return -1;
 
     pk_tensor *d = malloc((size_t)h.n_tensors * sizeof *d);
     uint32_t *order = malloc((size_t)h.n_tensors * sizeof *order);
@@ -234,7 +301,7 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
         const pk_tensor *t = &d[i];
         if (!name_ok(t->name, PK_NAME))
             rc = fail(err, errlen, "tensor %u: the name is empty or not terminated", (unsigned)i);
-        else if (t->type >= PK_NTYPES)
+        else if (t->type >= PK_NTYPES || (t->type == PK_I32 && strcmp(h.arch, "cohere-asr")))
             rc = fail(err, errlen, "tensor %s: type %u", t->name, (unsigned)t->type);
         else if (t->ndim < 1 || t->ndim > 2 || t->dims[0] == 0 || t->dims[1] == 0
                  || (t->ndim == 1 && t->dims[1] != 1))
@@ -246,7 +313,7 @@ int pk_pkf_validate(const unsigned char *p, size_t n, char *err, size_t errlen) 
         else if (t->offset > n || t->bytes > n - t->offset)
             rc = fail(err, errlen, "tensor %s runs past the end of the file", t->name);
         /* both dims are u32, so their product times 4 fits a u64 */
-        else if ((uint64_t)t->dims[0] * t->dims[1] * (t->type == PK_F32 ? 4 : 1) != t->bytes)
+        else if ((uint64_t)t->dims[0] * t->dims[1] * (t->type == PK_Q8 ? 1 : 4) != t->bytes)
             rc = fail(err, errlen, "tensor %s: %llu bytes for %ux%u", t->name,
                       (unsigned long long)t->bytes, (unsigned)t->dims[0], (unsigned)t->dims[1]);
         else if (t->reserved[0] || t->reserved[1])
@@ -1090,7 +1157,347 @@ static int bind_redimnet2(pk_file *f, pk_model *m) {
     return all_used(f);
 }
 
+/* ------------------------------------------------- Cohere Transcribe 2 --- */
+
+/* The type of the file's tensor `name`, leaving it unbound, or -1: none */
+static int type_of(pk_file *f, const char *name) {
+    pk_tensor t;
+    for (uint32_t i = 0; i < f->h.n_tensors; i++) {
+        memcpy(&t, f->buf + f->h.tensors_off + (size_t)i * sizeof t, sizeof t);
+        if (!strcmp(t.name, name))
+            return (int)t.type;
+    }
+    return -1;
+}
+
+/* The matrix `name`, rows x cols, as the file holds it: q8, q8 with its
+ * second plane "<name>.lo", or float32 panels (core/pkf.h, "cohere-asr") */
+static int matt(pk_file *f, const char *name, uint32_t rows, uint32_t cols, pk_mat *out) {
+    char lo[PK_NAME + 8];
+    memset(out, 0, sizeof *out);
+    out->rows = rows;
+    out->cols = cols;
+    snprintf(lo, sizeof lo, "%s.lo", name);
+    if (type_of(f, name) == PK_F32) {
+        if (rows % 16 || type_of(f, lo) >= 0)
+            return fail(f->err, f->errlen, "tensor %s: float32 panels are 16 rows at a time, with no second plane",
+                        name);
+        return f32t(f, name, rows, cols, &out->f);
+    }
+    if (q8t(f, name, rows, cols, &out->q))
+        return -1;
+    return type_of(f, lo) >= 0 ? q8t(f, lo, rows, cols, &out->lo) : 0;
+}
+
+/* The i32 table `name`, cols wide and at most max_rows long: its rows */
+static int i32t(pk_file *f, const char *name, uint32_t cols, uint32_t max_rows, const int32_t **out,
+                uint32_t *rows) {
+    pk_tensor t;
+    if (find(f, name, &t))
+        return -1;
+    if (t.type != PK_I32 || t.dims[1] != cols || t.ndim != (cols == 1 ? 1u : 2u) || t.dims[0] > max_rows)
+        return fail(f->err, f->errlen, "tensor %s is not an i32 table %u wide of at most %u rows", name,
+                    (unsigned)cols, (unsigned)max_rows);
+    *out = (const int32_t *)(f->buf + t.offset);
+    *rows = t.dims[0];
+    return 0;
+}
+
+#define PK_UNICODE_MAX 0x10FFFF
+
+/* The alignment's heads and tables (core/pkf.h): every index a table
+ * holds is checked here, so that core/cohere_align.c follows them without
+ * looking. */
+static int bind_co_align(pk_file *f, pk_model *m, pk_coherew *w) {
+    pk_co_align *a = &w->al;
+    const uint32_t D = m->d_model, V = m->vocab;
+    uint32_t n;
+    if (u32p(f, "align_labels", 2, PK_MAX_PIECES, &a->labels)
+        || u32p(f, "align_ctc_layer", 0, m->n_layers - 1, &a->ctc_layer)
+        || u32p(f, "align_boundary_layer", 0, m->n_layers - 1, &a->boundary_layer)
+        || u32p(f, "align_hidden", 32, 512, &a->A)
+        || u32p(f, "align_kernel", 1, 9, &a->K)
+        || u32p(f, "align_blocks", 1, PK_CO_ALIGN_BLOCKS, &a->blocks)
+        || f32p(f, "align_gn_eps", PK_EPS_MIN, 1, &a->gn_eps)
+        || u32p(f, "align_window", 1, 1024, &a->window)
+        || f32p(f, "align_penalty", 0, 1e6f, &a->penalty)
+        || u32p(f, "align_min_frames", 0, 1024, &a->min_frames))
+        return -1;
+    const uint32_t A = a->A;
+    if (A % 16 || a->K % 2 == 0)
+        return fail(f->err, f->errlen, "the alignment head's shapes are not ones pktito's kernels take");
+    a->rows = (a->labels + 15) & ~15u;
+    const int32_t *dil;
+    if (matt(f, "align.ctc", a->rows, D, &a->ctc) || f32t(f, "align.ctc.b", a->rows, 1, &a->ctc_b)
+        || f32t(f, "align.enc", A, D, &a->enc) || f32t(f, "align.enc.b", A, 1, &a->enc_b)
+        || f32t(f, "align.sub", 8, A, &a->sub)
+        || f32t(f, "align.mel", A, 5 * m->n_mels, &a->mel) || f32t(f, "align.mel.b", A, 1, &a->mel_b)
+        || f32t(f, "align.out.w", 2, A, &a->out_w) || f32t(f, "align.out.b", 2, 1, &a->out_b)
+        || i32t(f, "align.dil", 1, a->blocks, &dil, &n))
+        return -1;
+    if (n != a->blocks)
+        return fail(f->err, f->errlen, "align.dil has %u dilations for %u blocks", (unsigned)n, (unsigned)a->blocks);
+    char nm[PK_NAME];
+    for (uint32_t i = 0; i < a->blocks; i++) {
+#define NM(s) (snprintf(nm, sizeof nm, "align.b%u." s, (unsigned)i), nm)
+        if (dil[i] < 1 || dil[i] > 64)
+            return fail(f->err, f->errlen, "align.dil: block %u's dilation is %d", (unsigned)i, (int)dil[i]);
+        a->b[i].dil = (uint32_t)dil[i];
+        if (f32t(f, NM("norm.w"), A, 1, &a->b[i].nw) || f32t(f, NM("norm.b"), A, 1, &a->b[i].nb)
+            || f32t(f, NM("conv"), A, a->K * A, &a->b[i].conv) || f32t(f, NM("conv.b"), A, 1, &a->b[i].conv_b)
+            || f32t(f, NM("pw"), A, A, &a->b[i].pw) || f32t(f, NM("pw.b"), A, 1, &a->b[i].pw_b))
+            return -1;
+#undef NM
+    }
+    if (i32t(f, "align.piece", 1, V, &a->piece, &n))
+        return -1;
+    if (n != V)
+        return fail(f->err, f->errlen, "align.piece has %u pieces of %u", (unsigned)n, (unsigned)V);
+    for (uint32_t i = 0; i < V; i++)
+        if (a->piece[i] < -1 || a->piece[i] >= (int32_t)a->labels)
+            return fail(f->err, f->errlen, "align.piece: piece %u's label is %d", (unsigned)i, (int)a->piece[i]);
+    if (i32t(f, "align.merge", 4, 1u << 20, &a->merge, &a->n_merge)
+        || i32t(f, "align.char", 4, 1u << 20, &a->chr, &a->n_char)
+        || i32t(f, "align.fold", 1, 1u << 22, &a->fold, &a->n_fold)
+        || i32t(f, "align.class", 3, 1u << 20, &a->klass, &a->n_class)
+        || i32t(f, "align.compose", 3, 1u << 20, &a->compose, &a->n_compose))
+        return -1;
+    for (uint32_t i = 0; i < a->n_merge; i++) {
+        const int32_t *r = a->merge + 4 * (size_t)i;
+        if (r[0] < 0 || r[1] < 0 || r[2] < 0 || r[3] < 0 || r[0] >= (int32_t)V || r[1] >= (int32_t)V
+            || r[2] >= (int32_t)V || (i && (r[-4] > r[0] || (r[-4] == r[0] && r[-3] >= r[1]))))
+            return fail(f->err, f->errlen, "align.merge: row %u is out of range or out of order", (unsigned)i);
+    }
+    for (uint32_t i = 0; i < a->n_fold; i++)
+        if (a->fold[i] < 0 || a->fold[i] > PK_UNICODE_MAX)
+            return fail(f->err, f->errlen, "align.fold: element %u is no code point", (unsigned)i);
+    for (uint32_t i = 0; i < a->n_char; i++) {
+        const int32_t *r = a->chr + 4 * (size_t)i;
+        if (r[0] < 0 || r[0] > PK_UNICODE_MAX || (i && r[-4] >= r[0]) || r[1] < -1 || r[1] >= (int32_t)V
+            || r[2] < 0 || r[3] < 0 || r[3] > 32 || (uint32_t)r[2] > a->n_fold
+            || (uint32_t)r[3] > a->n_fold - (uint32_t)r[2])
+            return fail(f->err, f->errlen, "align.char: row %u is out of range or out of order", (unsigned)i);
+    }
+    for (uint32_t i = 0; i < a->n_class; i++) {
+        const int32_t *r = a->klass + 3 * (size_t)i;
+        if (r[0] < 0 || r[1] < r[0] || r[1] > PK_UNICODE_MAX || (i && r[-2] >= r[0]) || r[2] < 1
+            || (r[2] & ~8) > 5)
+            return fail(f->err, f->errlen, "align.class: row %u is out of range or out of order", (unsigned)i);
+    }
+    for (uint32_t i = 0; i < a->n_compose; i++) {
+        const int32_t *r = a->compose + 3 * (size_t)i;
+        const int last = i + 1 == a->n_compose;
+        if (last ? (r[0] || r[1] || r[2])
+                 : (r[0] <= 0 || r[1] <= 0 || r[2] <= 0 || r[0] > PK_UNICODE_MAX || r[1] > PK_UNICODE_MAX
+                    || r[2] > PK_UNICODE_MAX || (i && (r[-3] > r[0] || (r[-3] == r[0] && r[-2] >= r[1])))))
+            return fail(f->err, f->errlen, "align.compose: row %u is out of range or out of order", (unsigned)i);
+    }
+    if (!a->n_compose)
+        return fail(f->err, f->errlen, "align.compose has no end");
+    a->n_compose--;
+    /* the pieces that are a byte, by the byte (validate_vocab saw each is one) */
+    for (int b = 0; b < 256; b++)
+        a->byte_piece[b] = -1;
+    for (uint32_t i = 0; i < V; i++)
+        if (m->piece_type[i] == PK_PIECE_BYTE)
+            a->byte_piece[(unsigned char)m->piece_text[m->piece_off[i]]] = (int32_t)i;
+    /* the alignment tokenizer's word mark is the piece the decoder starts
+     * from, U+2581 alone, and its label the head's blank */
+    const uint32_t mark = w->tok_start;
+    if (m->piece_off[mark + 1] - m->piece_off[mark] != 3 || memcmp(m->piece_text + m->piece_off[mark], "\xE2\x96\x81", 3)
+        || a->piece[mark] != (int32_t)a->labels - 1)
+        return fail(f->err, f->errlen, "the start token is not the word mark, or its label not the blank");
+    w->has_align = 1;
+    return 0;
+}
+
+static int bind_co_ff(pk_file *f, const char *pre, uint32_t D, uint32_t F, pk_co_ff *ff) {
+    char n[PK_NAME + 16];
+#define NM(s) (snprintf(n, sizeof n, "%s." s, pre), n)
+    return f32t(f, NM("norm"), D, 1, &ff->norm)
+        || matt(f, NM("gate"), F, D, &ff->gate) || f32t(f, NM("gate.b"), F, 1, &ff->gate_b)
+        || matt(f, NM("up"), F, D, &ff->up) || f32t(f, NM("up.b"), F, 1, &ff->up_b)
+        || matt(f, NM("down"), D, F, &ff->down) || f32t(f, NM("down.b"), D, 1, &ff->down_b);
+#undef NM
+}
+
+static int bind_co_att(pk_file *f, const char *pre, uint32_t H, uint32_t Q, uint32_t KV, uint32_t kin,
+                       uint32_t HD, pk_co_att *a) {
+    char n[PK_NAME + 16];
+#define NM(s) (snprintf(n, sizeof n, "%s." s, pre), n)
+    return f32t(f, NM("norm"), H, 1, &a->norm)
+        || matt(f, NM("q"), Q, H, &a->q) || matt(f, NM("k"), KV, kin, &a->k)
+        || matt(f, NM("v"), KV, kin, &a->v) || matt(f, NM("o"), H, Q, &a->o)
+        || f32t(f, NM("qn"), HD, 1, &a->qn) || f32t(f, NM("kn"), HD, 1, &a->kn);
+#undef NM
+}
+
+/* The id of the prompt's token `key` names: a control piece */
+static int tokp(pk_file *f, const pk_model *m, const char *key, uint32_t *v) {
+    if (u32p(f, key, 0, m->vocab - 1, v))
+        return -1;
+    if (strcmp(key, "tok_start") && m->piece_type[*v] != PK_PIECE_CONTROL)
+        return fail(f->err, f->errlen, "param %s names a piece that is not a prompt's", key);
+    return 0;
+}
+
+/* A Cohere Transcribe 2 file, "cohere-asr" (core/pkf.h; core/cohere.h runs
+ * it). The shapes are the engine's own from the params; max_tokens bounds
+ * the decoder's cache, and with the 35 s a chunk may be (core/cohere.c)
+ * its working memory. */
+static int bind_cohere(pk_file *f, pk_model *m) {
+    pk_coherew *w = calloc(1, sizeof *w);
+    if (!w)
+        return fail(f->err, f->errlen, "out of memory");
+    m->co = w;
+    if (u32p(f, "sample_rate", 16000, 16000, &m->sample_rate)
+        || u32p(f, "n_fft", 64, 4096, &m->n_fft)
+        || u32p(f, "win_length", 1, m->n_fft, &m->win_length)
+        || u32p(f, "hop_length", 1, 4096, &m->hop)
+        || u32p(f, "n_mels", 8, 1024, &m->n_mels)
+        || f32p(f, "preemph", 0, 1, &m->preemph)
+        || f32p(f, "log_guard", PK_EPS_MIN, 1, &m->log_guard)
+        || f32p(f, "norm_eps", PK_EPS_MIN, 1, &m->norm_eps)
+        || u32p(f, "n_layers", 1, 256, &m->n_layers)
+        || u32p(f, "d_model", 32, 16384, &m->d_model)
+        || u32p(f, "n_heads", 1, 256, &m->n_heads)
+        || u32p(f, "ff_dim", 32, 16384, &m->ff_dim)
+        || u32p(f, "conv_kernel", 1, 63, &m->conv_kernel)
+        || u32p(f, "sub_channels", 32, 4096, &m->sub_channels)
+        || f32p(f, "rms_eps", PK_EPS_MIN, 1, &w->rms_eps)
+        || f32p(f, "rope_theta", 2, 1e9f, &w->rope_theta)
+        || u32p(f, "vocab", 16, PK_MAX_PIECES, &m->vocab)
+        || u32p(f, "dec_layers", 1, 64, &w->dec_layers)
+        || u32p(f, "dec_hidden", 32, 16384, &w->H)
+        || u32p(f, "dec_mlp", 32, 16384, &w->P)
+        || u32p(f, "dec_heads", 1, 256, &w->QH)
+        || u32p(f, "dec_kv_heads", 1, 256, &w->KH)
+        || u32p(f, "dec_head_dim", 16, 1024, &w->HD)
+        || f32p(f, "dec_rms_eps", PK_EPS_MIN, 1, &w->dec_rms_eps)
+        || f32p(f, "dec_rope_theta", 2, 1e9f, &w->dec_rope_theta)
+        || u32p(f, "max_tokens", 16, 4096, &w->max_tokens))
+        return -1;
+    const uint32_t D = m->d_model, F = m->ff_dim, C = m->sub_channels, K = m->conv_kernel;
+    const uint32_t dk = D % m->n_heads ? 0 : D / m->n_heads;
+    const uint32_t H = w->H, P = w->P, HD = w->HD, V = m->vocab;
+    w->V = V;
+    /* the shapes the kernels take: 16-row panels and 32-input blocks, a
+     * head's dimensions whole panels and in pairs for the rotation, and
+     * each key head read by a whole number of query heads */
+    if ((m->n_fft & (m->n_fft - 1)) || m->n_mels % 8 || D % 32 || F % 32 || C % 32 || !dk || dk % 16
+        || K % 2 == 0 || H % 32 || P % 32 || HD % 16 || V % 16 || w->QH % w->KH
+        || (uint64_t)w->QH * HD > 16384 || (C * (m->n_mels / 8)) % 32 || C * (m->n_mels / 8) > 16384)
+        return fail(f->err, f->errlen, "the model's shapes are not ones pktito's kernels take");
+    const uint32_t Q = w->QH * HD, KV = w->KH * HD;
+
+    /* the vocabulary, as a recognizer's (bind_tdt), with no punctuation */
+    {
+        const unsigned char *v = f->buf + f->h.vocab_off;
+        m->n_pieces = rd32(v);
+        if (m->n_pieces != V)
+            return fail(f->err, f->errlen, "%u pieces for a vocabulary of %u", (unsigned)m->n_pieces, (unsigned)V);
+        m->piece_off = (const uint32_t *)(v + 4);
+        m->piece_type = v + 4 + 4 * ((size_t)V + 1);
+        m->piece_text = (const char *)m->piece_type + V;
+        m->punct_len = 0;
+        m->punct = m->piece_text + m->piece_off[V] + 4;
+    }
+    if (tokp(f, m, "tok_start", &w->tok_start) || tokp(f, m, "tok_eos", &w->tok_eos)
+        || tokp(f, m, "tok_context", &w->tok_context) || tokp(f, m, "tok_transcript", &w->tok_transcript)
+        || tokp(f, m, "tok_pnc", &w->tok_pnc) || tokp(f, m, "tok_verbatim", &w->tok_verbatim)
+        || tokp(f, m, "tok_clean", &w->tok_clean) || tokp(f, m, "tok_unklang", &w->tok_unklang))
+        return -1;
+
+#if defined(PK_ANE) || defined(PK_QNN)
+    pk_param q;
+    if (param(f, "encoder_coreml", &q)) {
+        if (q.kind != PK_PARAM_U32 || q.v.u != 1)
+            return fail(f->err, f->errlen, "param encoder_coreml is not 1");
+        m->encoder_coreml = 1;
+    }
+#else
+    pk_param q;
+    if (param(f, "encoder_coreml", &q))
+        return fail(f->err, f->errlen,
+                    "a slim model file, whose encoder is an NPU's: it loads in a build with ANE=1 or QNN=1");
+#endif
+
+    if (bind_mel(f, m) || bind_vad(f, &m->vad)
+        || (!m->encoder_coreml
+            && (f32t(f, "sub.conv0.w", C, 9, &w->conv0_w) || f32t(f, "sub.conv0.b", C, 1, &w->conv0_b)
+                || f32t(f, "sub.dw1.w", C, 9, &w->dw1_w) || f32t(f, "sub.dw1.b", C, 1, &w->dw1_b)
+                || matt(f, "sub.pw1.w", C, C, &w->sub_pw1) || f32t(f, "sub.pw1.b", C, 1, &w->pw1_b)
+                || f32t(f, "sub.dw2.w", C, 9, &w->dw2_w) || f32t(f, "sub.dw2.b", C, 1, &w->dw2_b)
+                || matt(f, "sub.pw2.w", C, C, &w->sub_pw2) || f32t(f, "sub.pw2.b", C, 1, &w->pw2_b)
+                || matt(f, "sub.out.w", D, C * (m->n_mels / 8), &w->sub_out)
+                || f32t(f, "sub.out.b", D, 1, &w->out_b)))
+        || f32t(f, "enc.rope", dk / 2, 1, &w->rope) || check_rope(f, w->rope, dk / 2, w->rope_theta))
+        return -1;
+    w->el = m->encoder_coreml ? NULL : calloc(m->n_layers, sizeof *w->el);
+    w->dl = calloc(w->dec_layers, sizeof *w->dl);
+    if ((!w->el && !m->encoder_coreml) || !w->dl)
+        return fail(f->err, f->errlen, "out of memory");
+    char n[PK_NAME], pre[PK_NAME];
+    for (uint32_t i = 0; i < m->n_layers && !m->encoder_coreml; i++) {
+        pk_co_enc *L = &w->el[i];
+#define NM(s) (snprintf(n, sizeof n, "l%u." s, (unsigned)i), n)
+        if ((snprintf(pre, sizeof pre, "l%u.ff1", (unsigned)i), bind_co_ff(f, pre, D, F, &L->ff1))
+            || (snprintf(pre, sizeof pre, "l%u.ff2", (unsigned)i), bind_co_ff(f, pre, D, F, &L->ff2))
+            || f32t(f, NM("att.norm"), D, 1, &L->att_n)
+            || matt(f, NM("att.q"), D, D, &L->q) || matt(f, NM("att.k"), D, D, &L->k)
+            || matt(f, NM("att.v"), D, D, &L->v)
+            || f32t(f, NM("att.qn"), dk, 1, &L->qn) || f32t(f, NM("att.kn"), dk, 1, &L->kn)
+            || matt(f, NM("att.o"), D, D, &L->o) || f32t(f, NM("att.o.b"), D, 1, &L->o_b)
+            || f32t(f, NM("conv.norm"), D, 1, &L->conv_n)
+            || matt(f, NM("conv.pw1"), 2 * D, D, &L->pw1) || f32t(f, NM("conv.pw1.b"), 2 * D, 1, &L->pw1_b)
+            || f32t(f, NM("conv.dw"), D, K, &L->dw) || f32t(f, NM("conv.dw.b"), D, 1, &L->dw_b)
+            || matt(f, NM("conv.pw2"), D, D, &L->pw2) || f32t(f, NM("conv.pw2.b"), D, 1, &L->pw2_b))
+            return -1;
+#undef NM
+    }
+    if (f32t(f, "enc.norm", D, 1, &w->enc_norm) || matt(f, "bridge", H, D, &w->bridge)
+        || f32t(f, "dec.rope", HD / 2, 1, &w->dec_rope) || check_rope(f, w->dec_rope, HD / 2, w->dec_rope_theta)
+        || f32t(f, "dec.norm", H, 1, &w->dec_norm))
+        return -1;
+    /* the embedding: int8, which is the head too unless the file has a
+     * dec.head, or float32 rows with the head a matrix of its own */
+    if (type_of(f, "dec.embed") == PK_F32) {
+        if (f32t(f, "dec.embed", V, H, &w->embedf) || matt(f, "dec.head", V, H, &w->head))
+            return -1;
+    } else {
+        if (q8t(f, "dec.embed", V, H, &w->embed))
+            return -1;
+        w->head.q = w->embed;
+        w->head.rows = V;
+        w->head.cols = H;
+        if (type_of(f, "dec.head") >= 0 && matt(f, "dec.head", V, H, &w->head))
+            return -1;
+    }
+    for (uint32_t i = 0; i < w->dec_layers; i++) {
+        pk_co_dec *L = &w->dl[i];
+#define NM(s) (snprintf(n, sizeof n, "dec.l%u." s, (unsigned)i), n)
+        if ((snprintf(pre, sizeof pre, "dec.l%u.self", (unsigned)i), bind_co_att(f, pre, H, Q, KV, H, HD, &L->self))
+            || (snprintf(pre, sizeof pre, "dec.l%u.cross", (unsigned)i), bind_co_att(f, pre, H, Q, Q, H, HD, &L->cross))
+            || f32t(f, NM("mlp.norm"), H, 1, &L->mlp_n)
+            || matt(f, NM("mlp.gate"), P, H, &L->gate) || matt(f, NM("mlp.up"), P, H, &L->up)
+            || matt(f, NM("mlp.down"), H, P, &L->down))
+            return -1;
+#undef NM
+    }
+    if (type_of(f, "align.piece") >= 0 && bind_co_align(f, m, w))
+        return -1;
+    memcpy(m->name, f->h.name, sizeof m->name);
+    m->meta = (const char *)f->buf + f->h.meta_off;
+    m->meta_size = (size_t)f->h.meta_size;
+    return all_used(f);
+}
+
 static int bind(pk_file *f, pk_model *m) {
+    memcpy(m->arch, f->h.arch, sizeof m->arch);
+    for (size_t i = 0; i < sizeof f->h.digest; i++)
+        snprintf(m->id + 2 * i, 3, "%02x", f->h.digest[i]);
+    if (!strcmp(f->h.arch, "cohere-asr"))
+        return bind_cohere(f, m);
     if (!strcmp(f->h.arch, "sortformer"))
         return bind_sortformer(f, m);
     if (!strcmp(f->h.arch, "redimnet2"))
@@ -1224,6 +1631,11 @@ void pk_model_free(pk_model *m) {
     free(m->layers);
     free(m->lstm);
     free(m->dw.layers);
+    if (m->co) {
+        free(m->co->el);
+        free(m->co->dl);
+        free(m->co);
+    }
     for (size_t i = 0; i < m->ew.n_mem; i++) free(m->ew.mem[i]);
     free(m->ew.mem);
     if (m->raw)
@@ -1234,6 +1646,82 @@ void pk_model_free(pk_model *m) {
 }
 
 const char *pk_model_name(const pk_model *m) { return m->name; }
+
+/* What a model is and can do. Each family's answers are here, in one
+ * place, until a file says them itself (docs/API-1.0.md, "The model
+ * file"); Cohere's from docs/COHERE.md, Parakeet's from the README. */
+void pk_model_caps_get(const pk_model *m, pk_model_caps *out) {
+    memset(out, 0, sizeof *out);
+    out->family = m->arch;
+    out->id = m->id;
+    if (m->embedder) {
+        out->task = PK_TASK_EMBED;
+        return;
+    }
+    if (m->diar) {
+        out->task = PK_TASK_DIAR;
+        out->time_step_s = pk_model_frame_seconds(m);
+        return;
+    }
+    out->task = PK_TASK_ASR;
+    out->languages = pk_model_meta(m, "languages");
+    out->time_step_s = pk_model_frame_seconds(m);
+    if (m->co) {
+        out->takes_language = 1;
+        out->styles = 1 << PK_STYLE_VERBATIM | 1 << PK_STYLE_CLEAN;
+        out->word_times = m->co->has_align ? 1 : 0;
+        out->streams = 1;
+        out->chunk_s = 30;
+        out->max_chunk_s = 35;          /* the checkpoint's max_audio_clip_s */
+        return;
+    }
+    out->styles = 1 << PK_STYLE_VERBATIM;
+    out->word_times = 1;
+    out->streams = 1;
+    out->fast_mode = 1;
+    out->chunk_s = 30.72;
+    out->retry = 1;
+    out->context = 1;
+}
+
+static int no(char *err, size_t errlen, const pk_model *m, const char *what) {
+    if (err && errlen)
+        snprintf(err, errlen, "%s %s", m->name, what);
+    return -1;
+}
+
+/* A language as the file's `languages` lists them, by commas or spaces */
+static int has_language(const char *list, const char *code) {
+    const size_t n = strlen(code);
+    for (const char *p = list; p && *p;) {
+        const size_t len = strcspn(p, ", ");
+        if (len == n && !memcmp(p, code, n))
+            return 1;
+        p += len;
+        p += strspn(p, ", ");
+    }
+    return 0;
+}
+
+int pk_asr_check(const pk_model *m, const pk_ask *ask, char *err, size_t errlen) {
+    pk_model_caps c;
+    pk_model_caps_get(m, &c);
+    if (c.task != PK_TASK_ASR)
+        return no(err, errlen, m, "is not a recognizer's model");
+    if (!ask)
+        return 0;
+    if (ask->language && !c.takes_language)
+        return no(err, errlen, m, "is not told a language: it writes the one it hears");
+    if (ask->language && (!*ask->language || strlen(ask->language) > 15 || !has_language(c.languages, ask->language)))
+        return no(err, errlen, m, "has no such language (pktito-c info lists them)");
+    if (ask->language && m->co && !pk_cohere_language(m, ask->language))    /* listed, with no token to say it by */
+        return no(err, errlen, m, "has no such language (pktito-c info lists them)");
+    if (ask->context && !c.takes_context)
+        return no(err, errlen, m, "takes no words to expect");
+    if (ask->style < 0 || ask->style > PK_STYLE_CLEAN || (ask->style && !(c.styles >> ask->style & 1)))
+        return no(err, errlen, m, "does not write in that style");
+    return 0;
+}
 int pk_model_has_encoder(const pk_model *m) { return !m->encoder_coreml; }
 
 void pk_model_describe(const pk_model *m, pk_model_info *out) {
@@ -1259,6 +1747,8 @@ double pk_model_frame_seconds(const pk_model *m) {
         return (double)m->hop / m->sample_rate;
     if (m->diar)                   /* a row of a diarizer's probabilities */
         return (double)m->dw.stack / m->dw.upsample * m->hop / m->sample_rate;
+    if (m->co)                     /* a feature frame: what the alignment's times are in */
+        return (double)m->hop / m->sample_rate;
     return 8.0 * m->hop / m->sample_rate;
 }
 

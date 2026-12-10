@@ -10,6 +10,8 @@
 /tests/q8check
 /tests/mathcheck
 /tests/pkfcheck
+/tests/cocheck
+/tests/cocheck-san
 /tests/pkfcheck-san
 /tests/*.tmp
 /tests/pkfcheck.wav
