@@ -124,23 +124,29 @@ const ed_edition *ed_choose(const ed_model *m, const ed_device *d, int (*can_run
  * First the measured pick: where models.json's picks name a model for the
  * language and d's class (ED_COMPUTER, ED_PHONE), and that model is one
  * of the n and has an edition ed_choose gives unnamed, that model. The
- * picks are PickBench's (~/pktito-share/pickbench, REPORT-phase1.md's
- * revision; Peter, 2026-12-10): each model run on every kind of recording
- * a language has (English nine: read, second-language, meetings, noise,
- * long, phone, songs, numbers, podcasts), its errors the mean over them of
- * its rate over the best one's, and a larger, slower model taken over a
- * smaller only for 20% fewer errors by that mean, or clearly fewer bad
- * failures (the 95% ranges apart).
+ * picks are PickBench's (~/pktito-share/pickbench, REPORT-phase1.md and
+ * REPORT-phase2.md; Peter, 2026-12-10): each model run on every kind of
+ * recording a language has (English nine: read, second-language,
+ * meetings, noise, long, phone, songs, numbers, podcasts; German read and
+ * parliament), its errors the mean over them, each kind counting equally;
+ * the smallest download first, and a model 1.5x larger or more taken over
+ * it only for 20% fewer errors, or clearly fewer bad failures (the 95%
+ * ranges apart). The mean of each model's rate over the best one's was
+ * tried and dropped: one easy read cell decided Japanese with it, the
+ * conversation cell a tie.
  *
- * English, the means: Cohere 2B 1.01, nano 1.12, Parakeet Ultra 1.24, v3
- * 1.32, v2 1.37; nano on every device, the 2B's 10% fewer under the bar.
- * Greek: the 2B on a computer (1.00 against nano's 1.43, 30% fewer), nano
- * on a phone, where the 2B runs under 20x real time. Parakeet v3 and Ultra
- * are out, at ~35% errors and a bad failure in half the recordings, and
- * that is the model's own: NeMo's v3 drops word-final ς as pktito's does,
- * word for word (checked 2026-12-10). Arabic: the 2B on a computer by bad
- * failures (12.76% of recordings against nano's 16.04%), nano on a phone.
- * Vietnamese: nano, the 2B's 17% fewer under the bar.
+ * On a phone the 2B runs under 20x real time, so nano for every language
+ * it lists. On a computer, the 2B for Greek (6.98% against nano's 9.12%,
+ * 23% fewer), Polish (4.58% against 6.38%), Chinese (8.46% CER against
+ * 14.52%), and by bad failures Arabic (12.76% of recordings against
+ * 16.04%) and Portuguese (11.77% against 17.83%); nano for English (the
+ * 2B's 8% fewer under the bar), German, Spanish, French, Italian, Dutch,
+ * Japanese, Korean and Vietnamese (4-15% fewer). Parakeet v3 and Ultra
+ * are out for Greek, at ~35% errors and a bad failure in half the
+ * recordings, and that is the model's own: NeMo's v3 drops word-final ς
+ * as pktito's does, word for word (checked 2026-12-10). The fifteen other
+ * European languages only Parakeet lists (bg cs da et fi hr hu lt lv mt
+ * ro ru sk sl sv): Ultra everywhere, 0.8-5.5 points under v3 in each.
  *
  * Every other language, and one whose pick cannot run here (not among the
  * n, as pktito-c's models found; too new; no edition for d), keeps the

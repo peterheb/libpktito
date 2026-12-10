@@ -278,12 +278,15 @@ added; the rows it would be made from do not.
 Since 2026-12-10 (Peter) a measured table comes first: models.json's
 `picks` names, for each language PickBench has measured
 (~/pktito-share/pickbench: every kind of recording a language has, a
-larger model only for 20% fewer errors or clearly fewer bad failures),
+much larger model only for 20% fewer errors or clearly fewer bad
+failures),
 the model a computer and a phone start on. It is written by PickBench's
 tools/export_picks.py from its best.proposed.tsv, not by hand, and
 tools/catalog.py checks each named model is a stable transcriber listing
-the language. Phase 1: English nano everywhere; Greek and Arabic the 2B
-on a computer, nano on a phone; Vietnamese nano. `ed_best` takes the pick
+the language. Phases 1 and 2: on a phone, nano for every language it
+lists; on a computer, the 2B for Greek, Arabic, Polish, Portuguese and
+Chinese and nano for the other nine; Parakeet Ultra everywhere for the
+fifteen European languages only Parakeet lists. `ed_best` takes the pick
 for the device's class (a phone is Android or iOS) where that model can
 run there and, in pktito-c, is in models/; any other language, or a pick
 that cannot run, falls back to the rule above unchanged.

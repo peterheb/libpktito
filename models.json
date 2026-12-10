@@ -5,25 +5,175 @@
       "computer": "cohere-transcribe-2.0",
       "phone": "cohere-transcribe-2.0-nano",
       "measured": "2026-12-10",
-      "by": "PickBench phase 1"
+      "by": "PickBench phases 1 and 2"
+    },
+    "bg": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "cs": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "da": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "de": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
     },
     "el": {
       "computer": "cohere-transcribe-2.0",
       "phone": "cohere-transcribe-2.0-nano",
       "measured": "2026-12-10",
-      "by": "PickBench phase 1"
+      "by": "PickBench phases 1 and 2"
     },
     "en": {
       "computer": "cohere-transcribe-2.0-nano",
       "phone": "cohere-transcribe-2.0-nano",
       "measured": "2026-12-10",
-      "by": "PickBench phase 1"
+      "by": "PickBench phases 1 and 2"
+    },
+    "es": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "et": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "fi": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "fr": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "hr": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "hu": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "it": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "ja": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "ko": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "lt": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "lv": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "mt": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "nl": {
+      "computer": "cohere-transcribe-2.0-nano",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "pl": {
+      "computer": "cohere-transcribe-2.0",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "pt": {
+      "computer": "cohere-transcribe-2.0",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "ro": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "ru": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "sk": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "sl": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
+    },
+    "sv": {
+      "computer": "parakeet-ultra",
+      "phone": "parakeet-ultra",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
     },
     "vi": {
       "computer": "cohere-transcribe-2.0-nano",
       "phone": "cohere-transcribe-2.0-nano",
       "measured": "2026-12-10",
-      "by": "PickBench phase 1"
+      "by": "PickBench phases 1 and 2"
+    },
+    "zh": {
+      "computer": "cohere-transcribe-2.0",
+      "phone": "cohere-transcribe-2.0-nano",
+      "measured": "2026-12-10",
+      "by": "PickBench phases 1 and 2"
     }
   },
   "models": [

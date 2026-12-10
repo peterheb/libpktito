@@ -397,6 +397,8 @@ static const ed_measured measured1[] = {
     { "pt", 0.0481, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages2[] = { "en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et", "fi", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "sv", "ru", "uk", NULL };
+static const char *const computer2[] = { "bg", "cs", "da", "et", "fi", "hr", "hu", "lt", "lv", "mt", "ro", "ru", "sk", "sl", "sv", NULL };
+static const char *const phone2[] = { "bg", "cs", "da", "et", "fi", "hr", "hu", "lt", "lv", "mt", "ro", "ru", "sk", "sl", "sv", NULL };
 static const ed_measured measured2[] = {
     { "de", 0.0471, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
     { "el", 0.335, 0, "FLEURS dev, 271 recordings", "2026-12-08", "cpu" },
@@ -409,8 +411,8 @@ static const ed_measured measured2[] = {
     { "pt", 0.0386, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages3[] = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", NULL };
-static const char *const computer3[] = { "en", "vi", NULL };
-static const char *const phone3[] = { "ar", "el", "en", "vi", NULL };
+static const char *const computer3[] = { "de", "en", "es", "fr", "it", "ja", "ko", "nl", "vi", NULL };
+static const char *const phone3[] = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", NULL };
 static const ed_measured measured3[] = {
     { "ar", 0.1166, 0, "FLEURS dev, 295 recordings", "2026-12-08", "cpu" },
     { "de", 0.0435, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
@@ -428,7 +430,7 @@ static const ed_measured measured3[] = {
     { "zh", 0.0803, 1, "FLEURS dev, 409 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages4[] = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", NULL };
-static const char *const computer4[] = { "ar", "el", NULL };
+static const char *const computer4[] = { "ar", "el", "pl", "pt", "zh", NULL };
 static const ed_measured measured4[] = {
     { "ar", 0.1059, 0, "FLEURS dev, 295 recordings", "2026-12-08", "cpu" },
     { "de", 0.0316, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
@@ -492,6 +494,7 @@ const ed_model ed_catalog[] = {
         .released = "2026-09-23",
         .family = "parakeet-tdt",
         .languages = languages2,
+        .picked = { computer2, phone2 },
         .measured = measured2,
         .n_measured = 9,
     },
