@@ -53,15 +53,35 @@ def main():
     for s in samples:
         for style, theirs in s["outputs"].items():
             name = "%s %s" % (s["sample_id"], style)
-            cmd = [cli, "-m", pkf, "--language", s["language"], "--json", "--max-chunk", "35"]
-            cmd += ["--no-retry", "--no-context"] + (["--clean"] if style == "clean" else [])
-            run = subprocess.run(cmd + [os.path.join(tests, s["audio"])], capture_output=True, text=True)
+            cmd = [
+                cli,
+                "-m",
+                pkf,
+                "--language",
+                s["language"],
+                "--json",
+                "--max-chunk",
+                "35",
+            ]
+            cmd += ["--no-retry", "--no-context"] + (
+                ["--clean"] if style == "clean" else []
+            )
+            run = subprocess.run(
+                cmd + [os.path.join(tests, s["audio"])], capture_output=True, text=True
+            )
             if run.returncode:
-                sys.exit("%s: pktito-c ended %d: %s" % (name, run.returncode, run.stderr.strip()))
+                sys.exit(
+                    "%s: pktito-c ended %d: %s"
+                    % (name, run.returncode, run.stderr.strip())
+                )
             segments = json.loads(run.stdout)["segments"]
             pieces = s["language"] in ("zh", "ja")
             text = ("" if pieces else " ").join(x["text"] for x in segments)
-            words = [(w["word"], w["start"], w["end"]) for x in segments for w in x.get("words", [])]
+            words = [
+                (w["word"], w["start"], w["end"])
+                for x in segments
+                for w in x.get("words", [])
+            ]
             if pieces:
                 words = [(bare(w), a, b) for w, a, b in words]
             row = table[s["language"]]
@@ -70,8 +90,15 @@ def main():
             if text == theirs["transcript"]:
                 row[1] += 1
             else:
-                notes.append("%s:\n  theirs %s\n  ours   %s" % (name, theirs["transcript"], text))
-            match = difflib.SequenceMatcher(None, [w[0] for w in words], [w[0] for w in theirs["words"]], autojunk=False)
+                notes.append(
+                    "%s:\n  theirs %s\n  ours   %s" % (name, theirs["transcript"], text)
+                )
+            match = difflib.SequenceMatcher(
+                None,
+                [w[0] for w in words],
+                [w[0] for w in theirs["words"]],
+                autojunk=False,
+            )
             for a, b, n in match.get_matching_blocks():
                 for i in range(n):
                     w, t0, t1 = words[a + i]
@@ -81,8 +108,13 @@ def main():
                     row[4] += off < 0.005
                     row[5] += off < 0.015
                     if off >= 0.015:
-                        notes.append("%s: %s ours (%.2f, %.2f) theirs (%.2f, %.2f)" % (name, w, t0, t1, r0, r1))
-    print("language  clips  exact  their words  the same word  same times  within 10 ms")
+                        notes.append(
+                            "%s: %s ours (%.2f, %.2f) theirs (%.2f, %.2f)"
+                            % (name, w, t0, t1, r0, r1)
+                        )
+    print(
+        "language  clips  exact  their words  the same word  same times  within 10 ms"
+    )
     total = [0] * 6
     for language in sorted(table):
         print("%-8s  %5d  %5d  %11d  %13d  %10d  %12d" % (language, *table[language]))

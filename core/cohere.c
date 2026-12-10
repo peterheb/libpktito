@@ -32,7 +32,12 @@
 void *co_alloc(size_t bytes) { return _aligned_malloc(bytes ? ((bytes + 63) & ~(size_t)63) : 64, 64); }
 void  co_free(void *p) { _aligned_free(p); }
 #else
-void *co_alloc(size_t bytes) { return aligned_alloc(64, bytes ? ((bytes + 63) & ~(size_t)63) : 64); }
+/* posix_memalign, not C11's aligned_alloc: Android's C library has
+ * aligned_alloc only from API 28, and tests/adb.sh builds for API 24 */
+void *co_alloc(size_t bytes) {
+    void *p = NULL;
+    return posix_memalign(&p, 64, bytes ? bytes : 64) ? NULL : p;
+}
 void  co_free(void *p) { free(p); }
 #endif
 

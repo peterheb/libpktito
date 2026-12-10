@@ -529,6 +529,15 @@ static void model_cases(const char *path, uint32_t qb) {
         g_bad++;
         return;
     }
+    /* the cases below read a Parakeet's layers, which no other file has */
+    pk_model_caps caps;
+    pk_model_caps_get(m, &caps);
+    if (strcmp(caps.family, "parakeet-tdt")) {
+        printf("kcheck: %s is a %s model: its matrices are taken from a Parakeet's\n", path, caps.family);
+        g_bad++;
+        pk_model_free(m);
+        return;
+    }
     const pk_layer *L = &m->layers[m->n_layers / 2];
     const pk_q8 *mats[] = { &L->ff1_up, &L->ff1_down, &L->q, &L->o, &L->pw1, &m->jout, &m->lstm[0].wx };
     for (size_t i = 0; i < sizeof mats / sizeof mats[0]; i++) {

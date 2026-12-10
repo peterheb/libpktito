@@ -296,8 +296,8 @@ struct pk_cohere {
     int n_slots;
 };
 
-/* bytes of memory, 64-byte aligned, or NULL: aligned_alloc (_aligned_malloc on
- * Windows) with the size made the whole lines C11 asks of it; free with co_free */
+/* bytes of memory, 64-byte aligned, or NULL: posix_memalign (_aligned_malloc
+ * on Windows); free with co_free */
 void *co_alloc(size_t bytes);
 void  co_free(void *p);
 
