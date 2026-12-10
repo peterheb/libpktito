@@ -1,9 +1,10 @@
 # ed_best on models.json: the transcriber for a language, "-" for none.
 # English is Parakeet v2's, 1.92% on LibriSpeech test-clean against
 # Ultra's 2.04%, v3's 2.16% and Cohere nano's 1.96%: nano is a fill model
-# (PKT-59) and 1.92% is not twice its rate. German is Ultra's by its row
-# (FLEURS dev: 4.71% against v3's 5.74%; nano's 4.35% is not half of it).
-# Greek is nano's: Ultra's 33.50% is four times its 8.40%. Ukrainian has
+# (PKT-59) and takes a language only where its row is lower. German is
+# nano's (FLEURS dev: 4.35% against Ultra's 4.71%, the best of the
+# defaults), and so are Greek (8.40% against 33.50%) and Polish (5.61%
+# against 5.71%), as are the other five both list. Ukrainian has
 # no row: Ultra and v3 list 25 languages each, and Ultra is the later
 # released. Japanese, Chinese, Korean, Arabic and Vietnamese: no default
 # model lists them, so nano, never Cohere's 2B, a manual model. A row here
@@ -13,8 +14,15 @@ language	system	os	qnn	model
 en	linux	0.0	-	parakeet-tdt-0.6b-v2
 en	macos	15.0	-	parakeet-tdt-0.6b-v2
 en	android	36.0	69,79,8,1,0	parakeet-tdt-0.6b-v2
-de	linux	0.0	-	parakeet-ultra
+de	linux	0.0	-	cohere-transcribe-2.0-nano
+de	android	36.0	69,79,8,1,0	cohere-transcribe-2.0-nano
 el	windows	0.0	-	cohere-transcribe-2.0-nano
+es	macos	15.0	-	cohere-transcribe-2.0-nano
+fr	linux	0.0	-	cohere-transcribe-2.0-nano
+it	windows	0.0	-	cohere-transcribe-2.0-nano
+nl	linux	0.0	-	cohere-transcribe-2.0-nano
+pl	linux	0.0	-	cohere-transcribe-2.0-nano
+pt	macos	15.0	-	cohere-transcribe-2.0-nano
 uk	linux	0.0	-	parakeet-ultra
 ja	linux	0.0	-	cohere-transcribe-2.0-nano
 zh	macos	15.0	-	cohere-transcribe-2.0-nano

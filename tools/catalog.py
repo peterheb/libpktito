@@ -22,8 +22,8 @@ A model has:
 - its status: stable, offered by default, or preview, which pktito-c
   models --all lists and pktito-c runs only when it is named;
 - a transcriber's pick, how a first run may choose it for a language
-  (core/editions.h, ed_best): default (absent), fill, only where no default
-  model lists the language or does it well, or manual, only when named
+  (core/editions.h, ed_best): default (absent), fill, where no default model
+  lists the language or the fill measures lower than it, or manual, only when named
   (Manage models, -m);
 - what it needs: the lowest pktito that loads its files (absent: any);
 - an about line;
@@ -94,8 +94,9 @@ PKF_MAGIC = b"PKF\x01"
 
 
 def version(v):
-    """ "0.9.10" as (0, 9, 10), which orders as versions do"""
-    return tuple(int(x) for x in v.split("."))
+    """ "0.9.10" as (0, 9, 10), which orders as versions do; a pre-release,
+    "1.0.0-rc.1", as its release (core/pktito.h, PKTITO_VERSION)"""
+    return tuple(int(x) for x in v.split("-")[0].split("."))
 
 
 def languages_core():

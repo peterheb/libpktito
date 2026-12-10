@@ -71,7 +71,7 @@ int ed_version_cmp(const char *a, const char *b) {
         const unsigned long x = strtoul(a, &ea, 10), y = strtoul(b, &eb, 10);
         if (x != y)
             return x < y ? -1 : 1;
-        a = *ea == '.' ? ea + 1 : ea + strlen(ea);   /* "0.9" is "0.9.0" */
+        a = *ea == '.' ? ea + 1 : ea + strlen(ea);   /* "0.9" is "0.9.0", "1.0.0-rc.1" "1.0.0" */
         b = *eb == '.' ? eb + 1 : eb + strlen(eb);
     }
     return 0;
@@ -177,7 +177,7 @@ const ed_model *ed_best(const ed_model *catalog, int n, const char *language, co
     if (!def)
         return fill ? fill : best_of(catalog, n, ED_PICK_MANUAL, language, d, can_run);
     const ed_measured *rd = ed_row(def, language), *rf = fill ? ed_row(fill, language) : NULL;
-    return rd && rf && rd->rate >= ED_FILL_RATIO * rf->rate ? fill : def;
+    return rd && rf && rf->rate < rd->rate ? fill : def;
 }
 
 const ed_edition *ed_cpu(const ed_model *m) {

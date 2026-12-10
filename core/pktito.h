@@ -60,7 +60,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PKTITO_VERSION "0.9.9"
+/* a.b.c, and before a release a.b.c-beta.N, then a.b.c-rc.N (the
+ * candidates), as SemVer writes them. A pre-release is its release to
+ * what a file or edition needs (pktito_min, models.json's needs): main
+ * carries the formats it is to ship with. */
+#define PKTITO_VERSION "1.0.0-beta.1"
 
 /* ---------------------------------------------------------------- model --- */
 

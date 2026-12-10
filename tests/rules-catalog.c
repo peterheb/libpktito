@@ -198,7 +198,7 @@ static const ed_measured measured9[] = {
 static const char *const languages10[] = { "en", "de", "ja", "ko", NULL };
 static const ed_measured measured10[] = {
     { "de", 0.025, 0, "a made-up set", "2026-12-08", "cpu" },
-    { "en", 0.01, 0, "a made-up set", "2026-12-08", "cpu" },
+    { "en", 0.0199, 0, "a made-up set", "2026-12-08", "cpu" },
 };
 static const char *const languages11[] = { "ja", "ru", NULL };
 static const ed_measured measured11[] = {

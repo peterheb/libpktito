@@ -9,9 +9,8 @@
 # larger download of the two. pl: one model lists it. sv
 # and fi: only models that may not be chosen list them. The pick:
 # rules-best-fill is a fill model and rules-best-manual a manual one. en:
-# the default models' 1.99% is under twice the fill's 1.00%
-# (ED_FILL_RATIO), so the default stays; de: their 5.00% is twice its
-# 2.50%, so the fill. ja: no default model lists it, so the fill, over the
+# the fill's 1.99% is the default models' best rate, not under it, so the
+# default stays; de: its 2.50% is under their 5.00%, so the fill. ja: no default model lists it, so the fill, over the
 # manual model's lower 0.10%; ko the same, by the fill's word alone. ru:
 # the manual model lists it and no other does. uk: none does.
 # Both test suites read this file.

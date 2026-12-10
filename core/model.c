@@ -99,7 +99,8 @@ static uint32_t rd32(const unsigned char *p) {
 
 /* ------------------------------------------------------------ validate --- */
 
-/* "1.2.3" as 1002003, each part 999 at most; -1 for anything else */
+/* "1.2.3" as 1002003, each part 999 at most, and "1.2.3-rc.1" the same;
+ * -1 for anything else */
 static long version_of(const char *s) {
     long v = 0;
     for (int part = 0; part < 3; part++) {
@@ -111,7 +112,7 @@ static long version_of(const char *s) {
                 return -1;
             else
                 n = 10 * n + (*s - '0');
-        if (*s != (part < 2 ? '.' : 0))
+        if (part < 2 ? *s != '.' : *s && *s != '-')   /* -beta.N, -rc.N: PKTITO_VERSION */
             return -1;
         s += part < 2;
         v = 1000 * v + n;

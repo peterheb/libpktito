@@ -434,7 +434,7 @@
       "family": "parakeet-tdt",
       "measured": {
         "en": {
-          "wer": 0.01,
+          "wer": 0.0199,
           "set": "a made-up set",
           "at": "2026-12-08",
           "edition": "cpu"

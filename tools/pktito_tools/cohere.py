@@ -612,8 +612,9 @@ def convert(src, vad_src, dst, f32=(), log=print):
     sha = git_sha()
     meta["converter"] = "pktito-tools %s%s" % (__version__, " " + sha if sha else "")
     meta["converted"] = datetime.date.today().isoformat()
-    # the first release that reads the file as it is written here: this one
-    meta["pktito_min"] = __version__
+    # the first release that reads the file as it is written here: this
+    # one, a pre-release as its release (core/pktito.h, PKTITO_VERSION)
+    meta["pktito_min"] = __version__.split("-")[0]
 
     vocab = pkf.vocab_blob(file_pieces(pcs, types), types, "")
     size = pkf.write(dst, ARCH, name, params, tensors, vocab, meta)

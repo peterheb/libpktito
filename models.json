@@ -798,6 +798,7 @@
       "task": "transcribe",
       "status": "stable",
       "pick": "fill",
+      "needs": "1.0.0",
       "about": "14 languages, Chinese, Japanese, Korean and Arabic among them",
       "languages": [
         "ar",
@@ -1110,6 +1111,7 @@
       "task": "transcribe",
       "status": "stable",
       "pick": "manual",
+      "needs": "1.0.0",
       "about": "14 languages, larger and more accurate than nano",
       "languages": [
         "ar",
