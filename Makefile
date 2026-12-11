@@ -24,7 +24,7 @@
 #   make models                   models/*.pkf from the checkpoints (Python with numpy)
 #   make check                    the C half and, where it can run, the Python half
 #   make check-c                  what needs only a compiler and a model: runs on any board
-#   make check-sanitize           the two file parsers under ASan and UBSan
+#   make check-sanitize           the two file parsers, and pktito-c down a pipe, under ASan and UBSan
 #   make check-math               every float through exp, sigmoid, tanh and log
 #   make check-ffi                the examples in other languages, where they are installed;
 #                                 ENCODER=<an NPU's>, on it
@@ -456,6 +456,12 @@ check-sanitize: $(if $(filter 1,$(ANE)),tests/ane-san.o)
 	ASAN_OPTIONS=detect_leaks=0 ./tests/pkfcheck-san $(TINY_EMBED)
 	ASAN_OPTIONS=detect_leaks=0 ./tests/pkfcheck-san $(TINY_COHERE)
 	ASAN_OPTIONS=detect_leaks=0 ./tests/wavcheck-san tests/wavcheck.tmp
+	# pktito-c down a pipe, transcribed as it is read: a chunk's speech and
+	# words are kept past pk_asr_transcribe's fn there (core/cli.c, keep_late)
+	$(CC) $(SAN) -std=c11 -ffp-contract=off -Wall -Wextra $(PLATFLAGS) $(INC) -o tests/pktito-c-san \
+	  core/cli.c core/editions.c core/catalog.c $(LIB_SRC) backend/ref/kernels.c backend/kernels.c $(LDLIBS)
+	ASAN_OPTIONS=detect_leaks=0 ./tests/pktito-c-san --cpu --json -m $(TINY) - < tests/data/test.wav > /dev/null
+	cat tests/data/test.wav | ASAN_OPTIONS=detect_leaks=0 ./tests/pktito-c-san --cpu --json -m $(TINY) - > /dev/null
 
 # The thread pool and every pass split over it, under ThreadSanitizer: a
 # transcription and a stream on six threads, and a transcription in chunks

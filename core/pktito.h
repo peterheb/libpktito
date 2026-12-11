@@ -361,7 +361,9 @@ typedef struct {
                                    where this chunk comes again at the end */
     const pk_seg *speech;       /* Silero's speech segments that meet the chunk, in the
                                    recording's samples, for pk_marks; NULL from
-                                   pk_asr_run_chunks, which is given none */
+                                   pk_asr_run_chunks, which is given none. Like
+                                   heard, good until fn returns: a caller that
+                                   keeps the chunk copies them */
     size_t        n_speech;
 } pk_chunk_out;
 

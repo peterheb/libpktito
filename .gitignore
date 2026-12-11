@@ -18,6 +18,7 @@
 /tests/pkfcheck.json
 /tests/wavcheck
 /tests/wavcheck-san
+/tests/pktito-c-san
 /tests/capcheck
 /tests/langcheck
 /tests/markcheck

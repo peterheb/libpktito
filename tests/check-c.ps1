@@ -155,6 +155,26 @@ foreach ($t in '', '-t 1 ') {
 }
 "pktito-c: the tiny Cohere model's words and times are ref's"
 Remove-Item tests\c.out
+# nano's document, ref's bytes on every thread and on one, and the words of
+# text without spaces its own tokens make (check-c.sh's, the tokens in
+# tests\data\cocheck.in and the words in cocheck.words)
+$nano = 'models\cohere-transcribe-2.0-nano.pkf'
+if (-not (Test-Path $nano)) { "test.wav: no $nano - skipped" }
+else {
+    foreach ($t in '', '-t 1 ') {
+        cmd /c "pktito-c.exe --cpu $t-m $nano --json tests\data\test.wav > tests\c.out"
+        if (-not (samedoc tests\c.out tests\data\test.cohere-nano.json)) {
+            "test.wav: FAIL - Cohere nano's document differs from tests\data\test.cohere-nano.json"; exit 1
+        }
+    }
+    "test.wav: Cohere nano's document is ref's, every word and time"
+    cmd /c "tests\cocheck.exe $nano --words < tests\data\cocheck.in > tests\c.out"
+    if ($LASTEXITCODE -or -not (same tests\c.out tests\data\cocheck.words)) {
+        "cocheck: FAIL - nano's Chinese and Japanese words differ from tests\data\cocheck.words"; exit 1
+    }
+    "cocheck: Chinese and Japanese tokens make whole words, their marks with them"
+    Remove-Item tests\c.out
+}
 
 cmd /c "pktito-c.exe probs -m `"$Model`" tests\data\test.wav > tests\probs.out"
 if (-not (same tests\probs.out tests\data\test.probs.txt)) {
@@ -207,6 +227,32 @@ $env:PKTITO_GPU = '0'
 rc 1 "pktito-c.exe --gpu -m `"$Model`" tests\data\test.wav"
 $env:PKTITO_GPU = $wasGpuEnv
 'pktito-c: ends 2 for a command line it cannot act on and 1 for a run that failed; PKTITO_GPU=0 keeps --gpu off the GPU'
+
+# check-c.sh's --language picks: with both of NVIDIA's recognizers in models\
+# and no -m, the catalog's best for the language of the files found (Cohere
+# nano for English where it is there, else v2; nano for Japanese and
+# German where it is there, else Ultra for German, v3 without Ultra, and
+# no model for Japanese), and nothing else does
+if ((Test-Path 'models\parakeet-tdt-0.6b-v2.pkf') -and (Test-Path 'models\parakeet-tdt-0.6b-v3.pkf') -and -not $env:PKTITO_MODEL) {
+    $english = 'parakeet-tdt-0.6b-v2'
+    $german = if (Test-Path 'models\parakeet-ultra.pkf') { 'parakeet-ultra' } else { 'parakeet-tdt-0.6b-v3' }
+    $japanese = ''
+    if (Test-Path 'models\cohere-transcribe-2.0-nano.pkf') {
+        $english = $german = $japanese = 'cohere-transcribe-2.0-nano'
+    }
+    function picked([string]$lang) {
+        $o = cmd /c "pktito-c.exe info $lang 2>nul"
+        foreach ($l in $o) { if ($l -match '^model +([^,]*),') { return $Matches[1] } }
+        ''
+    }
+    if ((picked '--language en') -ne $english -or (picked '--language de') -ne $german -or
+        (picked '') -ne '' -or (picked '--language ja') -ne $japanese) {
+        "pktito-c: FAIL - --language does not pick the model tests\best.tsv says"; exit 1
+    }
+    cmd /c "pktito-c.exe --language en tests\data\test.wav > nul 2>&1"
+    if ($LASTEXITCODE) { "pktito-c: FAIL - --language en, with two models: the run failed"; exit 1 }
+    'pktito-c: with two models and no -m, --language picks the one measured best for it'
+}
 # the speaker embedder has the CPU's path alone: embed, and bench with its model, take --cpu
 # and refuse --gpu and --npu, and every option that is a transcript's; --at and --seconds are
 # its own, refused of a transcript and of bench with a recognizer's model; a model of the

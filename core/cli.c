@@ -1897,25 +1897,32 @@ static int keep_late(void *arg, const pk_chunk_out *ch) {
         memset(l->c + l->cap, 0, (cap - l->cap) * sizeof *l->c);
         l->cap = cap;
     }
-    /* what was heard, copied into one block: its text, words and tokens */
+    /* what was heard, copied into one block: its text, words, tokens and
+     * the speech that meets it, all of which pk_asr_transcribe frees or
+     * writes over before print_late */
     const pk_heard *h = &ch->heard;
-    const size_t nw = (size_t)h->n_words, nt = (size_t)h->n_toks;
+    const size_t nw = (size_t)h->n_words, nt = (size_t)h->n_toks, ns = ch->n_speech;
     const size_t tb = (h->text_len + 8) & ~(size_t)7;
-    char *blk = malloc(tb + (nw + 1) * sizeof(pk_word) + (nt + 1) * sizeof(pk_tok));
+    const size_t wb = ((nw + 1) * sizeof(pk_word) + 7) & ~(size_t)7, kb = ((nt + 1) * sizeof(pk_tok) + 7) & ~(size_t)7;
+    char *blk = malloc(tb + wb + kb + (ns + 1) * sizeof(pk_seg));
     if (!blk)
         die("out of memory");
     pk_word *w = (pk_word *)(void *)(blk + tb);
-    pk_tok *t = (pk_tok *)(void *)(blk + tb + (nw + 1) * sizeof(pk_word));
+    pk_tok *t = (pk_tok *)(void *)(blk + tb + wb);
+    pk_seg *sp = (pk_seg *)(void *)(blk + tb + wb + kb);
     memcpy(blk, h->text, h->text_len + 1);
     if (nw)
         memcpy(w, h->words, nw * sizeof *w);
     if (nt)
         memcpy(t, h->toks, nt * sizeof *t);
+    if (ns)
+        memcpy(sp, ch->speech, ns * sizeof *sp);
     free((void *)(uintptr_t)l->c[ch->i].heard.text);
     l->c[ch->i] = *ch;
     l->c[ch->i].heard.text = blk;
     l->c[ch->i].heard.words = w;
     l->c[ch->i].heard.toks = t;
+    l->c[ch->i].speech = ns ? sp : NULL;
     l->n = ch->i + 1 > l->n ? ch->i + 1 : l->n;
     return 0;
 }
