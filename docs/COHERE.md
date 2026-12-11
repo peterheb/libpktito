@@ -352,6 +352,33 @@ needs: an app need not ask. The guess is of one sentence of about ten
 seconds here. English is not in the table
 (the corpus here has no FLEURS English set), nor is the 2B model.
 
+Told the wrong language, neither model translates: it writes the
+language spoken. PickBench's read cells (LibriSpeech for English, FLEURS
+for Spanish and Chinese), the first 30 recordings of each, the int8
+files, pktito-c on the M4 Pro, 2026-12-10; WER, CER for Chinese, through
+PickBench's normalizer:
+
+| spoken | told | nano  | 2B    |
+| ------ | ---- | ----- | ----- |
+| en     | none | 2.50% | 1.61% |
+| en     | en   | 2.50% | 1.61% |
+| en     | es   | 2.50% | 2.15% |
+| en     | zh   | 2.33% | 1.43% |
+| es     | none | 4.13% | 3.07% |
+| es     | es   | 4.13% | 3.07% |
+| es     | en   | 4.00% | 3.07% |
+| zh     | none | 4.71% | 2.41% |
+| zh     | zh   | 4.82% | 2.30% |
+| zh     | en   | 4.82% | 4.13% |
+
+No transcript in the 600 is more than half wrong. The cost of a wrong
+language is the 2B's Chinese told English, 2.30% to 4.13%, and its
+English told Spanish, 1.61% to 2.15%; nano's moves are within a
+recording or two. So the apps tell the model nothing by default and
+the transcript carries the language core/language.c reads from it; a
+language the person chooses is told, and a wrong choice costs a little
+accuracy, not a translation.
+
 ## Verbatim or clean
 
 The prompt's other place is the style: `<|verbatim|>`, pktito-c's

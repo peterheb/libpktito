@@ -113,11 +113,21 @@ const ed_measured *ed_row(const ed_model *m, const char *language) {
     return NULL;
 }
 
+int ed_withholds(const ed_model *m, const char *language) {
+    for (const char *const *w = m->withheld; w && *w; w++)
+        if (!strcmp(*w, language))
+            return 1;
+    return 0;
+}
+
+/* how many languages m is offered for, where language is one of them; 0
+ * where it is not */
 static int lists(const ed_model *m, const char *language) {
     int n = 0, has = 0;
-    for (; m->languages && m->languages[n]; n++)
-        has |= !strcmp(m->languages[n], language);
-    return has ? n : 0;              /* how many it lists, where this is one */
+    for (const char *const *l = m->languages; l && *l; l++)
+        if (!ed_withholds(m, *l))
+            n++, has |= !strcmp(*l, language);
+    return has ? n : 0;
 }
 
 static uint64_t download(const ed_edition *e) { return e->model.bytes + (e->encoder.file ? e->encoder.bytes : 0); }

@@ -27,7 +27,10 @@ A model has:
   (Manage models, -m);
 - what it needs: the lowest pktito that loads its files (absent: any);
 - an about line;
-- the languages a transcriber writes (absent: any);
+- the languages a transcriber writes (absent: any), as its files list them;
+- withheld, those of them it is not offered for, each with the measurement
+  that says why: a first run never starts on it there and Manage models
+  does not list it for them, but it runs on them when named (absent: none);
 - released, the day or month its vendor published the checkpoint
   (2025-08 or 2025-08-14; absent: not written), which a converter cannot
   know and a person writes once;
@@ -213,6 +216,15 @@ def check(d, src, langs):
             fail(f"{name}: no about")
         if "languages" in m and (not m["languages"] or set(m["languages"]) - langs):
             fail(f"{name}: languages {m['languages']!r}, not core/langwords.h's")
+        withheld = m.get("withheld", {})
+        if not isinstance(withheld, dict) or set(withheld) - set(
+            m.get("languages", [])
+        ):
+            fail(f"{name}: withheld {withheld!r}, not some of its languages")
+        if any(not isinstance(why, str) or not why for why in withheld.values()):
+            fail(f"{name}: a withheld language says why")
+        if withheld and set(withheld) == set(m["languages"]):
+            fail(f"{name}: every language withheld")
         if m["task"] in VOICES and "languages" in m:
             fail(f"{name}: {VOICES[m['task']]} hears voices, not words: no languages")
         if "released" in m and not re.fullmatch(
@@ -322,6 +334,8 @@ def check(d, src, langs):
                 fail(f"{where}: {cls} {m['name']} isn't a stable transcriber")
             if lang not in m.get("languages", []):
                 fail(f"{where}: {cls} {m['name']} doesn't list {lang}")
+            if lang in m.get("withheld", {}):
+                fail(f"{where}: {cls} {m['name']} withholds {lang}")
 
 
 def check_files(d, src):
@@ -441,6 +455,10 @@ def write(d, src, prefix):
             out.append(
                 f"static const char *const languages{i}[] = {{ {', '.join(c_str(x) for x in m['languages'])}, NULL }};"
             )
+        if m.get("withheld"):
+            out.append(
+                f"static const char *const withheld{i}[] = {{ {', '.join(c_str(x) for x in sorted(m['withheld']))}, NULL }};"
+            )
         for cls in CLASSES:
             mine = picked(d, m, cls)
             if mine:
@@ -475,6 +493,8 @@ def write(d, src, prefix):
         ]
         if "languages" in m:
             out.append(f"        .languages = languages{i},")
+        if m.get("withheld"):
+            out.append(f"        .withheld = withheld{i},")
         mine = [f"{cls}{i}" if picked(d, m, cls) else "NULL" for cls in CLASSES]
         if mine != ["NULL", "NULL"]:
             out.append(f"        .picked = {{ {', '.join(mine)} }},")

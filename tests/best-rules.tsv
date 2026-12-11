@@ -12,7 +12,9 @@
 # the fill's 1.99% is the default models' best rate, not under it, so the
 # default stays; de: its 2.50% is under their 5.00%, so the fill. ja: no default model lists it, so the fill, over the
 # manual model's lower 0.10%; ko the same, by the fill's word alone. ru:
-# the manual model lists it and no other does. uk: none does.
+# the manual model lists it and no other does. uk: none does. et:
+# rules-best-norows lists the most languages but withholds et, so
+# rules-pick-other.
 # The picks: da's computer pick is rules-pick-measured, so a computer
 # takes it over rules-pick-other, which lists more languages, and a phone,
 # with no pick, takes rules-pick-other by the rule; hu's pick is a
@@ -28,6 +30,7 @@ cs	linux	0.0	-	-	-	rules-best-small
 pl	linux	0.0	-	-	-	rules-best-norows-small
 sv	linux	0.0	-	-	-	-
 fi	linux	0.0	-	-	-	-
+et	linux	0.0	-	-	-	rules-pick-other
 ja	linux	0.0	-	-	-	rules-best-fill
 ko	linux	0.0	-	-	-	rules-best-fill
 ru	linux	0.0	-	-	-	rules-best-manual

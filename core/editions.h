@@ -74,6 +74,9 @@ typedef struct {
     const char *family;               /* its files' architecture, as pk_model_caps.family:
                                          what it can be asked, without loading it; NULL: not written */
     const char *const *languages;     /* a transcriber's, NULL-ended; NULL: not said */
+    const char *const *withheld;      /* those of languages it is not offered for: ed_best
+                                         never starts on it there (models.json's withheld
+                                         says why); NULL-ended, NULL: none */
     const char *const *picked[2];     /* the languages models.json's picks start a computer
                                          ([ED_COMPUTER]) and a phone ([ED_PHONE]) on it in,
                                          NULL-ended; NULL: none */
@@ -197,6 +200,10 @@ const ed_model *ed_best(const ed_model *catalog, int n, const char *language, co
 
 /* m's row for a language, or NULL */
 const ed_measured *ed_row(const ed_model *m, const char *language);
+
+/* Whether m lists language but is not offered for it (models.json's
+ * withheld): 1 or 0 */
+int ed_withholds(const ed_model *m, const char *language);
 
 /* m's CPU edition: every model has one (tools/catalog.py) */
 const ed_edition *ed_cpu(const ed_model *m);

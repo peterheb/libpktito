@@ -321,7 +321,10 @@
       "task": "transcribe",
       "status": "stable",
       "about": "a made-up model for ed_best's rules",
-      "languages": ["en", "de", "fr", "it"],
+      "languages": ["en", "de", "fr", "it", "et"],
+      "withheld": {
+        "et": "a made-up reason: the rule passes over it"
+      },
       "by": "nobody",
       "license": "MIT",
       "license_url": "https://example.invalid/license",
@@ -547,7 +550,7 @@
       "task": "transcribe",
       "status": "stable",
       "about": "a made-up model for ed_best's picks",
-      "languages": ["da", "hu", "ro"],
+      "languages": ["da", "hu", "ro", "et"],
       "by": "nobody",
       "license": "MIT",
       "license_url": "https://example.invalid/license",

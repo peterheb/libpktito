@@ -205,7 +205,8 @@ static const ed_measured measured5[] = {
     { "de", 0.05, 0, "a made-up set", "2026-12-08", "cpu" },
     { "en", 0.0199, 0, "a made-up set", "2026-12-08", "cpu" },
 };
-static const char *const languages6[] = { "en", "de", "fr", "it", NULL };
+static const char *const languages6[] = { "en", "de", "fr", "it", "et", NULL };
+static const char *const withheld6[] = { "et", NULL };
 static const char *const languages7[] = { "it", "pl", "cs", NULL };
 static const char *const languages8[] = { "de", "it", "pl", "sv", NULL };
 static const ed_measured measured8[] = {
@@ -228,7 +229,7 @@ static const ed_measured measured11[] = {
 static const char *const languages12[] = { "da", "hu", NULL };
 static const char *const computer12[] = { "da", NULL };
 static const char *const phone12[] = { "hu", NULL };
-static const char *const languages13[] = { "da", "hu", "ro", NULL };
+static const char *const languages13[] = { "da", "hu", "ro", "et", NULL };
 
 const ed_model ed_rules_catalog[] = {
     {
@@ -331,6 +332,7 @@ const ed_model ed_rules_catalog[] = {
         .released = NULL,
         .family = "parakeet-tdt",
         .languages = languages6,
+        .withheld = withheld6,
     },
     {
         .name = "rules-best-norows-small",

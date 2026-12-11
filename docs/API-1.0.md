@@ -291,6 +291,13 @@ for the device's class (a phone is Android or iOS) where that model can
 run there and, in pktito-c, is in models/; any other language, or a pick
 that cannot run, falls back to the rule above unchanged.
 
+A model may withhold some of the languages its file lists (models.json's
+`withheld`, each with the measurement that says why): ed_best and the
+app's best_for pass over it for them, Manage models does not list it
+under them, and it still runs on them when named. Since 2026-12-10
+Parakeet v3 and Ultra withhold Greek, where they measure 33.5-36.9% on
+FLEURS against Cohere's 4.9-8.4%.
+
 ### What of it is built (2026-12-08)
 
 - models.json takes `released`, `family` and `measured`, and

@@ -385,6 +385,7 @@ static const ed_measured measured0[] = {
     { "en", 0.0192, 0, "LibriSpeech test-clean, 2620 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages1[] = { "en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et", "fi", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "sv", "ru", "uk", NULL };
+static const char *const withheld1[] = { "el", NULL };
 static const ed_measured measured1[] = {
     { "de", 0.0574, 0, "FLEURS dev, 363 recordings", "2026-12-08", "cpu" },
     { "el", 0.369, 0, "FLEURS dev, 271 recordings", "2026-12-08", "cpu" },
@@ -397,6 +398,7 @@ static const ed_measured measured1[] = {
     { "pt", 0.0481, 0, "FLEURS dev, 386 recordings", "2026-12-08", "cpu" },
 };
 static const char *const languages2[] = { "en", "es", "fr", "de", "bg", "hr", "cs", "da", "nl", "et", "fi", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "sv", "ru", "uk", NULL };
+static const char *const withheld2[] = { "el", NULL };
 static const char *const computer2[] = { "bg", "cs", "da", "et", "fi", "hr", "hu", "lt", "lv", "mt", "ro", "ru", "sk", "sl", "sv", NULL };
 static const char *const phone2[] = { "bg", "cs", "da", "et", "fi", "hr", "hu", "lt", "lv", "mt", "ro", "ru", "sk", "sl", "sv", NULL };
 static const ed_measured measured2[] = {
@@ -478,6 +480,7 @@ const ed_model ed_catalog[] = {
         .released = "2025-08-14",
         .family = "parakeet-tdt",
         .languages = languages1,
+        .withheld = withheld1,
         .measured = measured1,
         .n_measured = 9,
     },
@@ -494,6 +497,7 @@ const ed_model ed_catalog[] = {
         .released = "2026-09-23",
         .family = "parakeet-tdt",
         .languages = languages2,
+        .withheld = withheld2,
         .picked = { computer2, phone2 },
         .measured = measured2,
         .n_measured = 9,

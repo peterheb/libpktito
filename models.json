@@ -422,6 +422,9 @@
         "ru",
         "uk"
       ],
+      "withheld": {
+        "el": "33.5% of words wrong on FLEURS's Greek (Ultra; v3 36.9%) against Cohere's 4.9-8.4%, and 33.8-35.4% in PickBench where nano and the 2B are 7-9%"
+      },
       "by": "NVIDIA",
       "license": "CC-BY-4.0",
       "license_url": "https://creativecommons.org/licenses/by/4.0/",
@@ -709,6 +712,9 @@
         "ru",
         "uk"
       ],
+      "withheld": {
+        "el": "33.5% of words wrong on FLEURS's Greek (Ultra; v3 36.9%) against Cohere's 4.9-8.4%, and 33.8-35.4% in PickBench where nano and the 2B are 7-9%"
+      },
       "by": "Moondream",
       "license": "CC-BY-4.0",
       "license_url": "https://creativecommons.org/licenses/by/4.0/",
