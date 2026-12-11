@@ -1673,6 +1673,7 @@ void pk_model_caps_get(const pk_model *m, pk_model_caps *out) {
         out->streams = 1;
         out->chunk_s = 30;
         out->max_chunk_s = 35;          /* the checkpoint's max_audio_clip_s */
+        out->retry = m->co->has_align ? 1 : 0;
         return;
     }
     out->styles = 1 << PK_STYLE_VERBATIM;

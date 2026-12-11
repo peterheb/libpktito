@@ -356,19 +356,32 @@ size_t co_tok_words(const pk_model *m, const pk_ftok *t, size_t n, pk_fword *out
     size_t k = 0;
     int text = 0;                           /* the open word has a byte written, */
     int opens = 0;                          /* all of them marks that open, */
+    int last_cjk = 0;                       /* previous non-punct token was CJK/kana */
     unsigned char last = 0;                 /* and this its last one */
     for (size_t i = 0; i < n; i++) {
         const unsigned char *s;
         int is_byte, mark;
         const size_t pn = piece_bytes(m, (uint32_t)t[i].id, &s, &is_byte, &mark);
         const int punct = pn && !is_byte ? pk_punct_piece((const char *)s, pn) : 0;
+        int cur_cjk = 0;
+        if (pn && !is_byte) {
+            size_t pos = 0;
+            int bad = 0;
+            const int32_t cp = utf8_next(s, pn, &pos, &bad);
+            cur_cjk = !bad && is_cjk(cp);
+        } else if (pn && is_byte) {
+            cur_cjk = s[0] >= 0xE3 && s[0] <= 0xE9;
+        }
 #define ALNUM(c) (((c) >= '0' && (c) <= '9') || (((c) | 32) >= 'a' && ((c) | 32) <= 'z'))
         const int joins = pn && !mark && (is_byte ? (s[0] & 0xC0) == 0x80
                                                   : punct == 1 || opens || (ALNUM(last) && ALNUM(s[0])));
 #undef ALNUM
         /* a word with nothing written yet, a mark alone or tokens that
-         * write nothing, takes what follows it */
-        if (k == 0 || (text && (mark || (each && pn && !joins)))) {
+         * write nothing, takes what follows it; in mixed CJK/Latin chunks
+         * (e.g. after a language-switch retry), CJK tokens keep word breaks
+         * even when Latin letters outnumber CJK across the chunk */
+        const int cjk_break = cur_cjk || last_cjk;
+        if (k == 0 || (text && (mark || ((each || cjk_break) && pn && !joins)))) {
             out[k++] = (pk_fword){ (int32_t)i, 0, t[i].frame, t[i].frame };
             text = 0;
         }
@@ -380,6 +393,12 @@ size_t co_tok_words(const pk_model *m, const pk_ftok *t, size_t n, pk_fword *out
         if (pn) {
             opens &= punct == 2;
             last = s[pn - 1];
+            if (is_byte) {
+                if ((s[0] & 0xC0) != 0x80)
+                    last_cjk = s[0] >= 0xE3 && s[0] <= 0xE9;
+            } else if (!punct) {
+                last_cjk = cur_cjk;
+            }
         }
         out[k - 1].ntok++;
         out[k - 1].end = t[i].frame + t[i].dur;

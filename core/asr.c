@@ -1337,9 +1337,16 @@ int pk_asr_run_chunks(pk_asr *a, const pk_audio *x, const pk_seg *c, size_t n, c
     return rc;
 }
 
-long pk_retry_run(pk_asr *a, const float *x, size_t n, float *spare) {
+long pk_retry_run(pk_asr *a, const float *x, size_t n, float *spare, const pk_ftok **toks) {
+    if (a->co) {
+        if (a->co->gpu_pool)
+            pk_pool_join(a->co->gpu_pool);
+        return co_run(a, x, n, toks);
+    }
     const long Te = encode(a, x, n, spare);
-    return Te < 0 ? -1 : pk_decode(a, (uint32_t)Te, spare, 1);
+    const long nt = Te < 0 ? -1 : pk_decode(a, (uint32_t)Te, spare, 1);
+    *toks = a->toks;
+    return nt;
 }
 
 const char *pk_backend(void) { return pk_k_name(); }

@@ -3,7 +3,7 @@
   "models": {"recognizer": {"name": "cohere-transcribe-2.0-nano", "id": "b565626ad5f760cefe2dc47e5679a7efaa8422504c7f32a65a663206c1519b0e", "family": "cohere-asr"}},
   "file": "test.wav",
   "duration": 60,
-  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30, "retry": false, "context_cut": false, "fast": false},
+  "asked": {"language": null, "style": null, "context": null, "max_chunk": 30, "retry": true, "context_cut": false, "fast": false},
   "language": "en",
   "times": {"step": 0.01, "from": "recognizer"},
   "segments": [

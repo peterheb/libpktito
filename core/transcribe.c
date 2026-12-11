@@ -114,6 +114,21 @@
  * a chunk that gave no words has no chunk's speech of its own to go by.
  * 10^(-3/10). */
 #define RETRY_NEAR 0.5011872336272722
+/* Cohere Transcribe 2 (core/cohere.c) writes each chunk in one language and
+ * drops 4.3 to 11.4 s of the minority language when a recording switches
+ * mid-chunk. Those drops fail Parakeet's level gate when the spliced speech
+ * is louder (en-long-0000 with Arabic or Greek: -10 to -13 dB vs recording
+ * mean, -20 dB vs chunk; alice-02 with Arabic: -22 dB), while Parakeet's
+ * 1 and 2 s rules duplicate words around Cohere's aligner gaps (AliceBench
+ * nano 1.24% to 1.26%, +5 errors; long40 5 dB 3-speaker babble 5.59% to
+ * 6.90%, +90 errors). A per-chunk floor of 4 s of Silero speech with no
+ * energy gate (still bounded by RETRY_SHARE) recovers all 7 nano and 4 2B
+ * pk_marks splice gaps (whose chunk-local spans start at 4.79 s) plus the
+ * 4.27-4.45 s drops, while firing 0 times across 5.5 h of plain nano audio
+ * (en-long, en-meetings, en-podcasts, en-songs, AliceBench 12 ch), long40,
+ * long300, and 5-10 dB babble, and once across 5.5 h of plain 2B
+ * (en-meetings-0001, 18.90% to 18.88%; 2026-12-11). */
+#define CO_RETRY_SPEECH_S 4.0
 
 /* The pause a chunk may be cut in, as Silero's min_silence_ms for the
  * segments the chunks are cut between: two of its 32 ms frames, 64 ms.
@@ -445,6 +460,20 @@ static int ends_sentence(run *r, const pk_ftok *t, const pk_fword *w) {
     return len && strchr(".?!", r->text[len - 1]) != NULL;
 }
 
+/* Samples of Silero speech in [from, to) without reading audio samples
+ * (for Cohere's ungated stretch test); past `open` every sample counts. */
+static int64_t speech_in(const pk_seg *sp, size_t ns, int64_t from, int64_t to, int64_t open) {
+    int64_t h = 0;
+    for (size_t k = 0; k < ns; k++) {
+        const int64_t s0 = sp[k].start > from ? sp[k].start : from;
+        const int64_t s1 = sp[k].end < to ? sp[k].end : to;
+        h += s1 > s0 ? s1 - s0 : 0;
+    }
+    if (open < to)
+        h += to - (open > from ? open : from);
+    return h;
+}
+
 /* Chunk i's stretches to hear again, into r->st, none in its first head
  * frames, which the last chunk's words cover: their count, or -1 if memory
  * runs out. Each is charged to the budget as it is heard, if it gives
@@ -461,23 +490,34 @@ static long stretches(run *r, const pk_seg *ch, const pk_ftok *t, long nt, int64
     const int64_t spf = llround(pk_model_frame_seconds(m) * rate);
     const int64_t frames = (ch->end - ch->start + spf - 1) / spf;
     const int64_t inside = (int64_t)(RETRY_SPEECH_S * rate), at_break = (int64_t)(RETRY_BREAK_S * rate);
+    const int64_t co_min = (int64_t)(CO_RETRY_SPEECH_S * rate);
     const int64_t len = ch->end - ch->start;
-    if (room(r, (size_t)len) || pk_audio_read(&r->x, ch->start, r->buf, (size_t)len))
+    if ((!m->co || nt == 0) && (room(r, (size_t)len) || pk_audio_read(&r->x, ch->start, r->buf, (size_t)len)))
         return -1;
     if (nt == 0) {
         int64_t heard;
-        const double e = power(r->buf, ch->start, r->sp, r->ns, ch->start, ch->end, open, &heard);
-        if (heard < at_break || e < all * (double)heard)
-            return 0;
+        if (m->co) {
+            heard = speech_in(r->sp, r->ns, ch->start, ch->end, open);
+            if (heard < co_min)
+                return 0;
+        } else {
+            const double e = power(r->buf, ch->start, r->sp, r->ns, ch->start, ch->end, open, &heard);
+            if (heard < at_break || e < all * (double)heard)
+                return 0;
+        }
         const int64_t mid = (int64_t)quietest(r->buf, (size_t)len, rate) / spf;
         r->st[0][0] = (int32_t)(head < mid ? head : mid), r->st[0][1] = (int32_t)mid;
         r->st[1][0] = (int32_t)mid, r->st[1][1] = (int32_t)frames;
         return 2;
     }
     size_t nw = pk_fwords(m, t, (size_t)nt, r->w);
-    int64_t near;           /* the chunk's speech, for a passage read softly */
-    const double ce = power(r->buf, ch->start, r->sp, r->ns, ch->start, ch->end, open, &near);
-    const double floor = near && ce / (double)near * RETRY_NEAR < all ? ce / (double)near * RETRY_NEAR : all;
+    double floor = all;
+    if (!m->co) {
+        int64_t near;           /* the chunk's speech, for a passage read softly */
+        const double ce = power(r->buf, ch->start, r->sp, r->ns, ch->start, ch->end, open, &near);
+        if (near && ce / (double)near * RETRY_NEAR < all)
+            floor = ce / (double)near * RETRY_NEAR;
+    }
     long k = 0;
     int64_t at = head;
     int after_break = 1;        /* a chunk's start follows a break */
@@ -486,10 +526,16 @@ static long stretches(run *r, const pk_seg *ch, const pk_ftok *t, long nt, int64
         if (f1 > f0) {
             const int64_t s0 = ch->start + f0 * spf;
             const int64_t s1 = ch->start + f1 * spf < ch->end ? ch->start + f1 * spf : ch->end;
-            const int64_t enough = after_break || f1 == frames ? at_break : inside;
-            int64_t heard;
-            const double e = power(r->buf, ch->start, r->sp, r->ns, s0, s1, open, &heard);
-            if (heard >= enough && e >= floor * (double)heard) {
+            int ok;
+            if (m->co) {
+                ok = speech_in(r->sp, r->ns, s0, s1, open) >= co_min;
+            } else {
+                const int64_t enough = after_break || f1 == frames ? at_break : inside;
+                int64_t heard;
+                const double e = power(r->buf, ch->start, r->sp, r->ns, s0, s1, open, &heard);
+                ok = heard >= enough && e >= floor * (double)heard;
+            }
+            if (ok) {
                 r->st[k][0] = (int32_t)f0, r->st[k][1] = (int32_t)f1;
                 k++;
             }
@@ -837,9 +883,15 @@ static int heard_again(run *r, const pk_seg *at, const pk_ftok *toks, long count
         return -1;
     if (count == 0)
         r->budget -= at->end - at->start;
+    const int32_t f0 = r->st[r->k][0], f1 = r->st[r->k][1];
     for (long q = 0; q < count; q++) {
-        r->t[r->n] = toks[q];
-        r->t[r->n++].frame += r->st[r->k][0];
+        pk_ftok v = toks[q];
+        v.frame += f0;
+        if (r->m->co && f1 > f0 && v.frame >= f1) {
+            v.frame = f1 - 1;
+            v.dur = 0;
+        }
+        r->t[r->n++] = v;
     }
     r->retried++;
     r->k++;
@@ -1109,14 +1161,16 @@ static int levels(run *r) {
     int64_t heard = 0;
     r->total = 0;
     for (size_t i = 0; i < r->nc; i++) {
-        int64_t h;
         const pk_seg *ch = &r->c[i];
+        r->total += ch->end - ch->start;
+        if (r->m->co)                   /* Cohere's retry has no energy floor */
+            continue;
+        int64_t h;
         const size_t len = (size_t)(ch->end - ch->start);
         if (room(r, len) || pk_audio_read(&r->x, ch->start, r->buf, len))
             return -1;
         e += power(r->buf, ch->start, r->sp, r->ns, ch->start, ch->end, INT64_MAX, &h);
         heard += h;
-        r->total += ch->end - ch->start;
     }
     r->floor = heard ? e / (double)heard * RETRY_LEVEL : 0;
     r->budget = (int64_t)((double)r->total * RETRY_SHARE);
@@ -1334,8 +1388,9 @@ static int each(void *arg, size_t i, const pk_ftok *toks, long nt, float *spare)
         const size_t len = (size_t)(j.at.end - j.at.start);
         if (room(w->r, len) || pk_audio_read(&w->r->x, j.at.start, w->r->buf, len))
             return -1;
-        const long more = pk_retry_run(w->a, w->r->buf, len, spare);
-        if (more < 0 || steps_put(w->r, &j, w->a->toks, more))
+        const pk_ftok *rt = NULL;
+        const long more = pk_retry_run(w->a, w->r->buf, len, spare, &rt);
+        if (more < 0 || steps_put(w->r, &j, rt, more))
             return -1;
     }
     if (rc < 0 || pk_steps_take(w->r, &out) != 1)
@@ -1395,10 +1450,11 @@ static int late(own *w) {
         pk_seg at;
         while (rc == 0 && stretch(r, &at)) {
             const size_t len = (size_t)(at.end - at.start);
+            const pk_ftok *rt = NULL;
             long more = -1;
             if (!room(r, len) && !pk_audio_read(&r->x, at.start, r->buf, len))
-                more = pk_retry_run(w->a, r->buf, len, w->a->fproj[0]);
-            if (more < 0 || heard_again(r, &at, w->a->toks, more))
+                more = pk_retry_run(w->a, r->buf, len, w->a->fproj[0], &rt);
+            if (more < 0 || heard_again(r, &at, rt, more))
                 rc = -1;
         }
         if (rc == 0) {

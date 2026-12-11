@@ -115,12 +115,16 @@ else
     || { echo "test.wav: FAIL - Cohere nano's subtitles differ from tests/data/test.cohere-nano.json"; exit 1; }
   # Words of text without spaces, from nano's own tokens for two of FLEURS's
   # recordings: a Chinese one with characters in byte pieces (采 阻 宗 增), a
-  # Japanese one with marks inside a name (・); "+" joins two with no space
+  # Japanese one with marks inside a name (・), and a mixed Chinese/English
+  # chunk (where Latin outnumbers CJK, as after a language-switch retry); "+"
+  # joins two with no space
   zh="13764 15625 14996 15510 14996 16068 13784 10075 14052 14304 14774 15984 14365 14251 14188 15883 15846 15997 488 390 390 14493 13977 15036 14345 14220 15028 14304 15487 488 407 442 14981 484 429 406 15647 15739 15458 13895 14097 15162 484 417 413 14977 13977 15937 14465 15237 14818 14681 15769 15895 13859"
   ja="13764 14379 14247 2125 14923 13909 1992 14160 14652 13904 15088 14246 8157 13916 13895 14227 14508 9056 14580 14227 14402 14391 13867 14951 14820 13906 14357 14298 14402 13998 14580 487 384 405 14984 13944 485 396 422 14463 2443 13859"
+  mix="13764 14989 488 409 403 14206 13859 714 13784 573 753 13784 563 13789 576 1854 13784 4416 548 512 4995 538 5245 10142 13785 488 409 403 14206 13859"
   want="报+告+总+告+称,+没有+人+能+保+证+目+前+在+伊+拉+克+采+取+的+任+何+行+动+能+够+阻+止+宗+派+战+争、+不+断+增+长+的+暴+力+或+走+向+混+乱。
-全+国+から+集+ま+った+有+名+な+歌+手+たち+が、+シ+ュ+リー・+シ+ャ+ム+の+足+元+に+バ+ジ+ャ+ン・+聖+火+を+捧+げ+ました。"
-  [ "$(printf '%s\n%s\n' "$zh" "$ja" | ./tests/cocheck $f --words)" = "$want" ] \
+全+国+から+集+ま+った+有+名+な+歌+手+たち+が、+シ+ュ+リー・+シ+ャ+ム+の+足+元+に+バ+ジ+ャ+ン・+聖+火+を+捧+げ+ました。
+间+隔+年。 And, you know, I've thought, living in a science fiction movie.+隔+年。"
+  [ "$(printf '%s\n%s\n%s\n' "$zh" "$ja" "$mix" | ./tests/cocheck $f --words)" = "$want" ] \
     && echo "cocheck: Chinese and Japanese tokens make whole words, their marks with them" \
     || { echo "cocheck: FAIL - nano's Chinese and Japanese words differ"; exit 1; }
 fi

@@ -231,8 +231,8 @@ int  pk_audio_turns(pk_turns *t, const pk_audio *x, pk_audio *out);
 void pk_audio_turns_free(pk_turns *t);
 
 /* pk_asr_run on n samples no longer than the longest chunk of the run in
- * progress, its joint half in spare: a->toks, the count, or -1. */
-long pk_retry_run(pk_asr *a, const float *x, size_t n, float *spare);
+ * progress, its joint half in spare: its tokens in *toks, the count, or -1. */
+long pk_retry_run(pk_asr *a, const float *x, size_t n, float *spare, const pk_ftok **toks);
 
 /* pk_vad_probs with Silero's encoder over the pool's active threads, a run
  * of blocks at a time, and the LSTM on the calling thread after each run:
