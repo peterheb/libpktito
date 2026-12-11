@@ -27,6 +27,7 @@
  */
 #include "asr.h"
 #include "cohere.h"
+#include "os.h"
 #include "pktito.h"
 #include "wav.h"
 #ifdef PK_ANE
@@ -44,6 +45,7 @@ double pk_os_now(void);
 
 int main(int argc, char **argv) {
     char err[256];
+    pk_os_stdio();      /* lines that end \n on Windows too, as tests/data/cocheck.words's */
     if (argc < 2) {
         fprintf(stderr, "usage: cocheck MODEL.pkf [THREADS] < manifest\n");
         return 2;

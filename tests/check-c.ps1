@@ -252,7 +252,7 @@ if ((Test-Path 'models\parakeet-tdt-0.6b-v2.pkf') -and (Test-Path 'models\parake
     cmd /c "pktito-c.exe --language en tests\data\test.wav > nul 2>&1"
     if ($LASTEXITCODE) { "pktito-c: FAIL - --language en, with two models: the run failed"; exit 1 }
     'pktito-c: with two models and no -m, --language picks the one measured best for it'
-}
+} else { "pktito-c: --language's picks need v2 and v3 in models\ and no PKTITO_MODEL - skipped" }
 # the speaker embedder has the CPU's path alone: embed, and bench with its model, take --cpu
 # and refuse --gpu and --npu, and every option that is a transcript's; --at and --seconds are
 # its own, refused of a transcript and of bench with a recognizer's model; a model of the

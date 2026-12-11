@@ -200,6 +200,7 @@ if [ -f models/parakeet-tdt-0.6b-v2.pkf ] && [ -f models/parakeet-tdt-0.6b-v3.pk
   ./pktito-c --language en tests/data/test.wav > /dev/null 2>&1 \
     || { echo "pktito-c: --language en, with two models: the run failed"; exit 1; }
   echo "pktito-c: with two models and no -m, --language picks the one measured best for it"
+else echo "pktito-c: --language's picks need v2 and v3 in models/ and no PKTITO_MODEL - skipped"
 fi
 # the speaker embedder has the CPU's path alone: embed, and bench with its model, take --cpu
 # and refuse --gpu and --npu, and every option that is a transcript's; --at and --seconds are

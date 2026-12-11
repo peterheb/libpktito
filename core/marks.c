@@ -204,7 +204,8 @@ long pk_marks(const pk_tword *w, size_t n, const pk_seg *speech, size_t ns, int 
     /* the three kinds were found one after another: in time order, and those
      * that meet or are under GAP_MS apart joined */
     const size_t kept = (size_t)found < cap ? (size_t)found : cap;
-    qsort(out, kept, sizeof *out, by_start);
+    if (kept)                           /* out may be NULL, for the count alone */
+        qsort(out, kept, sizeof *out, by_start);
     long m = 0;
     for (size_t i = 0; i < kept; i++) {
         if (m && out[i].start <= out[m - 1].end + GAP_MS) {   /* a passage, not pieces of one */
