@@ -887,6 +887,9 @@ static int heard_again(run *r, const pk_seg *at, const pk_ftok *toks, long count
     for (long q = 0; q < count; q++) {
         pk_ftok v = toks[q];
         v.frame += f0;
+        /* Cohere's aligner can put a stretch's last mark past the stretch,
+         * where it would sort after the chunk's next word: it stays at the
+         * stretch's last frame */
         if (r->m->co && f1 > f0 && v.frame >= f1) {
             v.frame = f1 - 1;
             v.dur = 0;

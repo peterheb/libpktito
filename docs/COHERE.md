@@ -379,6 +379,47 @@ the transcript carries the language core/language.c reads from it; a
 language the person chooses is told, and a wrong choice costs a little
 accuracy, not a translation.
 
+## A language that changes mid-chunk
+
+The model writes a chunk in one language. Where a recording changes
+language inside a chunk, it writes the language most of the chunk is in
+and drops the rest. PickBench's splices (a minute of FLEURS Arabic,
+Greek or Chinese put in the middle of an English recording, ~/pktito-share
+/pickbench/markers, 2026-12-10) lost 4.3 to 11.4 s of English beside the
+inserted minute, with both models, and the minute itself was written in
+its own language: on splice-en-long-0000-ar nano's last English word
+before the Arabic ends at 634.9 s and the Arabic starts at 647.4 s, with
+11.4 s of speech between.
+
+Heard alone, such a stretch is one language, and the model writes it, so
+pk_asr_transcribe's retry (README, "Transcribing a recording") hears it
+again. Its rule for Cohere is its own: a stretch with 4 s or more of
+Silero's speech and no word, with no test of its level, inside the same
+budget of a fifth of the recording. Parakeet's level test missed these
+stretches, which lay 10 to 22 dB under their recordings' speech beside a
+louder inserted minute, and its 1 and 2 s stretches had the model repeat
+words its aligner had left a gap around (AliceBench nano 1.24% to 1.26%;
+long40 under 5 dB of three-speaker babble 5.59% to 6.90%). Nano and the
+2B, the M4 Pro, 2026-12-11, retry off and on:
+
+- 12 splices, 3.57 hours: pk_marks' gaps 7 to 0 (nano) and 4 to 0 (2B),
+  in 8 and 6 stretches heard again, 0.50% and 0.37% more audio. With
+  the retry on and off the transcripts differ only by the words put back
+  (splice-en-long-0000-ar: 74 words for nano and 76 for the 2B, the
+  speaker's own repetitions in them; splice-en-podcasts-0000-zh nano 20).
+- PickBench's English en-long, en-meetings, en-podcasts and en-songs, and
+  AliceBench's 12 chapters, 5.5 hours: nano heard nothing again and every
+  WER is as without it (en-long 12.40%, en-meetings 17.77%, AliceBench
+  1.24%), nor did it on long40, long300 and long40 under 10 and 5 dB of
+  babble. The 2B heard one stretch again, 10.97 s of en-meetings-0001,
+  18.90% to 18.88%.
+
+A chunk that now holds Chinese and English words, a retry's or the
+speaker's own, keeps a word to each Chinese character or kana even where
+its Latin letters are more (core/cohere_align.c, co_tok_words); before,
+the chunk's count of the two decided, and 27 to 58 Chinese characters ran
+together as one word on the -zh splices.
+
 ## Verbatim or clean
 
 The prompt's other place is the style: `<|verbatim|>`, pktito-c's

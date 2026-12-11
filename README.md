@@ -910,6 +910,16 @@ The rules and their numbers were found in pktito-app, which shipped them
 first (2026-10-26), and are core/transcribe.c's now, with the same
 measurements in its comments.
 
+Cohere Transcribe 2 has a rule of its own. It drops speech where the
+recording changes language inside a chunk, 4 to 11 s at a time, and
+that speech can be far under the recording's level, so a stretch of 4 s
+or more of Silero's speech with no word is heard again whatever its
+level, inside the same budget. On 5.5 hours of English (PickBench's long
+recordings and AliceBench) nano heard nothing again and the 2B one
+stretch; on 12 recordings with another language spliced in, every gap
+pk_marks found was heard again and written (docs/COHERE.md, "A language
+that changes mid-chunk").
+
 ### While the file is still being read
 
 A recording does not have to be whole before its transcription starts. A
