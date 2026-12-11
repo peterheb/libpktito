@@ -312,6 +312,8 @@ typedef struct pk_steps {
     pk_pads pad_sp, pad_cut;
     pk_seg *sp, *cs;            /* each one's segments so far, final */
     size_t ns, spcap, ncs, cscap;
+    pk_seg *spo;                /* the speech that meets the chunk fn has, a copy */
+    size_t spocap;
     size_t ci;                  /* the cut segment the next speech chunk opens with */
     int64_t cut_done;           /* the end of the last speech chunk */
     pk_seg *c, *win;            /* the chunks, and what each is heard in */
@@ -1314,13 +1316,23 @@ static int steps_put(pk_steps *r, const pk_job *j, const pk_ftok *toks, long cou
 static int chunk_out(run *r, pk_chunk_out *out) {
     *out = (pk_chunk_out){ r->at, r->late ? 0 : r->nc, r->cc, { 0 }, r->retried, r->done,
                            r->late ? 0 : r->total, r->maybe, NULL, 0 };
-    size_t a = 0;                   /* the speech that meets the chunk */
+    /* the speech that meets the chunk, copied under the lock: of a
+     * recording still being read, a lane cutting the next chunks may grow
+     * r->sp, and move it, while fn reads */
+    pk_lock_take(r->lock);
+    size_t a = 0;
     while (a < r->ns && r->sp[a].end <= r->cc.start)
         a++;
     size_t b = a;
     while (b < r->ns && r->sp[b].start < r->cc.end)
         b++;
-    out->speech = b > a ? &r->sp[a] : NULL;
+    const int full = b > a && grow((void **)&r->spo, &r->spocap, b - a, sizeof *r->spo);
+    if (b > a && !full)
+        memcpy(r->spo, &r->sp[a], (b - a) * sizeof *r->spo);
+    pk_lock_give(r->lock);
+    if (full)
+        return -1;
+    out->speech = b > a ? r->spo : NULL;
     out->n_speech = b - a;
     return pk_heard_of(r->m, r->language[0] ? r->language : NULL, r->t, (long)r->n, &r->hb, &out->heard);
 }
@@ -1354,6 +1366,7 @@ void pk_steps_free(pk_steps *r) {
     free(r->c);
     free(r->win);
     free(r->sp);
+    free(r->spo);
     free(r->cs);
     free(r->vx);
     free(r->vp);

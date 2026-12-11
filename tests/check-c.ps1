@@ -39,6 +39,13 @@ function run([string]$cmd) {
     if ($LASTEXITCODE) { "FAIL ($LASTEXITCODE): $cmd"; exit 1 }
 }
 function same([string]$a, [string]$b) { (Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash }
+# a JSON document against tests\data's: the same but for its "engine" line,
+# which names the build that made it (check-c.sh's doc)
+function samedoc([string]$a, [string]$b) {
+    $x = @(Get-Content -Encoding UTF8 $a | Where-Object { $_ -notmatch '^  "engine": ' }) -join "`n"
+    $y = @(Get-Content -Encoding UTF8 $b | Where-Object { $_ -notmatch '^  "engine": ' }) -join "`n"
+    $x -ceq $y
+}
 
 run 'tests\mathcheck.exe'
 run "tests\kcheck.exe `"$Model`""
@@ -52,6 +59,7 @@ run 'tests\wavcheck.exe tests\wavcheck.tmp'
 run "tests\pathcheck.exe $tiny"
 run 'tests\capcheck.exe'
 run 'tests\langcheck.exe'
+run 'tests\markcheck.exe'
 run 'tests\editioncheck.exe tests\editions.tsv'
 run 'tests\editioncheck.exe tests\editions-rules.tsv'
 run 'tests\chunkcheck.exe'
@@ -141,7 +149,7 @@ Remove-Item tests\e.out
 # model's, ref's bytes on one thread and on every core
 foreach ($t in '', '-t 1 ') {
     cmd /c "pktito-c.exe $t-m $tinycohere --json tests\data\test.wav > tests\c.out"
-    if (-not (same tests\c.out tests\data\test.tiny-cohere.json)) {
+    if (-not (samedoc tests\c.out tests\data\test.tiny-cohere.json)) {
         "pktito-c: FAIL - the tiny Cohere model's differ from tests\data\test.tiny-cohere.json"; exit 1
     }
 }
@@ -158,12 +166,12 @@ foreach ($v in @(@('v2', $V2), @('v3', $V3))) {
     $name, $f = $v
     if (-not $f -or -not (Test-Path $f)) { "test.wav: no $f - skipped"; continue }
     cmd /c "pktito-c.exe --cpu --json -m `"$f`" tests\data\test.wav > tests\t.json"
-    if (-not (same tests\t.json "tests\data\test.$name.json")) {
+    if (-not (samedoc tests\t.json "tests\data\test.$name.json")) {
         "test.wav: FAIL - $name transcript differs from tests\data\test.$name.json"; exit 1
     }
     "test.wav: $name transcript is ref's, every token and time"
     cmd /c "pktito-c.exe --cpu --fast --json -m `"$f`" tests\data\test.wav > tests\t.json"
-    if (-not (same tests\t.json "tests\data\test.$name.fast.json")) {
+    if (-not (samedoc tests\t.json "tests\data\test.$name.fast.json")) {
         "test.wav: FAIL - $name --fast transcript differs from tests\data\test.$name.fast.json"; exit 1
     }
     "test.wav: $name transcript in the fast mode is ref's"
@@ -302,7 +310,7 @@ else {
     if (-not $V2 -or -not (Test-Path $V2)) { "conv2.wav: no $V2 - skipped" }
     else {
         cmd /c "pktito-c.exe --cpu --speakers --json -m `"$V2`" --diarizer `"$Diar`" tests\data\conv2.wav > tests\t.json"
-        if (-not (same tests\t.json tests\data\conv2.v2.json)) {
+        if (-not (samedoc tests\t.json tests\data\conv2.v2.json)) {
             "conv2.wav: FAIL - v2 --speakers transcript differs from tests\data\conv2.v2.json"; exit 1
         }
         "conv2.wav: v2 transcript's words and speakers are ref's"

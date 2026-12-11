@@ -349,7 +349,7 @@ tests/langcheck: tests/langcheck.c core/language.c core/langwords.h core/pktito.
 tests/editioncheck: tests/editioncheck.c core/editions.c core/catalog.c tests/rules-catalog.c core/editions.h
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/editioncheck.c core/editions.c core/catalog.c tests/rules-catalog.c $(LDLIBS)
 tests/markcheck: tests/markcheck.c core/marks.c core/pktito.h
-	$(CC) $(CFLAGS) $(INC) -o $@ tests/markcheck.c core/marks.c $(LDLIBS)
+	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/markcheck.c core/marks.c $(LDLIBS)
 
 # The int8 product alone, for the kernel climbs, and not part of any check:
 # q8bench on one thread (backend/avx2/CLIMB.md's numbers), gemmbench over
