@@ -33,6 +33,8 @@
  *   captions     pk_captions      words with times to a subtitle track's cues
  *   language     pk_language_guess  which of 25 languages words are in
  *   sentences    pk_sentences     words to the sentences a transcript reads in
+ *   marks        pk_marks         where the model likely failed: speech with
+ *                                 no words, too few words, a phrase looping
  *   speakers     pk_diar_run      who speaks when: each speaker's
  *                                 probability every 10 ms, from a
  *                                 diarizer's model
@@ -357,6 +359,10 @@ typedef struct {
     int64_t       done, total;  /* samples of chunks done, of all of them: progress */
     int           provisional;  /* of a recording still being read (pk_asr_transcribe): 1
                                    where this chunk comes again at the end */
+    const pk_seg *speech;       /* Silero's speech segments that meet the chunk, in the
+                                   recording's samples, for pk_marks; NULL from
+                                   pk_asr_run_chunks, which is given none */
+    size_t        n_speech;
 } pk_chunk_out;
 
 /* Has each chunk of a run in order, on the calling thread, what was heard
@@ -751,6 +757,35 @@ long pk_captions(const pk_tword *w, size_t n, const int32_t *speaker, const char
  * Cohere Transcribe writes too (core/language.c). NULL for words too few,
  * or no language ahead by enough. Only the words' text is read. */
 const char *pk_language_guess(const pk_tword *w, size_t n);
+
+/* ---------------------------------------------------------------- marks --- */
+
+/* A passage of a transcript where the model likely failed (pk_marks):
+ * [start, end) in milliseconds, which of PK_MARK_* found it, and of a gap
+ * the milliseconds of speech in it that no word was written for. */
+#define PK_MARK_GAP    1        /* 5 s of speech or more between two words */
+#define PK_MARK_SPARSE 2        /* 30 s with words under 0.3 of the language's rate */
+#define PK_MARK_LOOP   4        /* a phrase over and over, 16 words or more */
+typedef struct {
+    int64_t start, end;
+    int     kinds;
+    int64_t unheard;
+} pk_mark;
+
+/* The passages of a transcript where the model likely failed, found
+ * without a reference, in time order, those under 5 s apart joined: its
+ * n words w (pk_twords, times from the recording's start), the
+ * recording's speech, ns of Silero's segments in samples at rate
+ * (pk_chunk_out's speech, or pk_asr_speech's), and the words' language
+ * (pk_language_guess's, or NULL: the rate of the language that speaks
+ * fewest units a second). Over PickBench's long recordings no mark fell
+ * on a good transcript of nano, the 2B, Parakeet v2 or v3 in 3.16 hours,
+ * and over its 52,847 clips one fell on 0.04% of those more than 70% right
+ * (core/marks.c has the measurements). Returns how many there are, which
+ * where it is more than cap is the room to give for them all: then out
+ * holds the first cap found, not joined. */
+long pk_marks(const pk_tword *w, size_t n, const pk_seg *speech, size_t ns, int rate, const char *lang,
+              pk_mark *out, size_t cap);
 
 /* ------------------------------------------------------------ sentences --- */
 

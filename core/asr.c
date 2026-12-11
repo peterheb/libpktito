@@ -1315,7 +1315,7 @@ static int plain(void *arg, size_t i, const pk_ftok *t, long nt, float *spare) {
     (void)spare;
     plain_each *p = arg;
     p->done += p->c[i].end - p->c[i].start;
-    pk_chunk_out out = { i, p->n, p->c[i], { 0 }, 0, p->done, p->total, 0 };
+    pk_chunk_out out = { i, p->n, p->c[i], { 0 }, 0, p->done, p->total, 0, NULL, 0 };
     if (pk_heard_of(p->m, p->a->ask.language, t, nt, &p->a->heard, &out.heard))
         return -1;
     return p->fn(p->arg, &out) ? 1 : 0;

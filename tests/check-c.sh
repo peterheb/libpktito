@@ -31,6 +31,7 @@ run ./tests/wavcheck tests/wavcheck.tmp
 run ./tests/pathcheck $TINY
 run ./tests/capcheck
 run ./tests/langcheck
+run ./tests/markcheck
 run ./tests/editioncheck tests/editions.tsv
 run ./tests/editioncheck tests/editions-rules.tsv
 run ./tests/editioncheck --best tests/best.tsv

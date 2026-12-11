@@ -1256,7 +1256,15 @@ static int steps_put(pk_steps *r, const pk_job *j, const pk_ftok *toks, long cou
  * known yet. */
 static int chunk_out(run *r, pk_chunk_out *out) {
     *out = (pk_chunk_out){ r->at, r->late ? 0 : r->nc, r->cc, { 0 }, r->retried, r->done,
-                           r->late ? 0 : r->total, r->maybe };
+                           r->late ? 0 : r->total, r->maybe, NULL, 0 };
+    size_t a = 0;                   /* the speech that meets the chunk */
+    while (a < r->ns && r->sp[a].end <= r->cc.start)
+        a++;
+    size_t b = a;
+    while (b < r->ns && r->sp[b].start < r->cc.end)
+        b++;
+    out->speech = b > a ? &r->sp[a] : NULL;
+    out->n_speech = b - a;
     return pk_heard_of(r->m, r->language[0] ? r->language : NULL, r->t, (long)r->n, &r->hb, &out->heard);
 }
 

@@ -1598,6 +1598,8 @@ typedef struct {
     size_t nsegs;
     json_chunk *chunks;
     size_t nchunks, chunkcap, nwords;
+    pk_seg *speech;                  /* Silero's segments so far, each once: for the marks */
+    size_t nspeech, speechcap;
 } chunk_out;
 
 /* The language of the words so far (pk_language_guess), their texts where the
@@ -1818,6 +1820,15 @@ static void keep_chunk(chunk_out *p, const pk_chunk_out *ch) {
         memcpy(c->toks, ch->heard.toks, (size_t)nt * sizeof *c->toks);
     }
     p->nwords += nw;
+    for (size_t i = 0; i < ch->n_speech; i++) {   /* a segment that meets two chunks comes with both */
+        const pk_seg sg = ch->speech[i];
+        if (p->nspeech && sg.start < p->speech[p->nspeech - 1].end)
+            continue;
+        if (p->nspeech == p->speechcap
+            && !(p->speech = realloc(p->speech, (p->speechcap = p->speechcap ? 2 * p->speechcap : 256) * sizeof *p->speech)))
+            die("out of memory");
+        p->speech[p->nspeech++] = sg;
+    }
 }
 
 /* One chunk, printed as -o asks (pk_asr_transcribe's fn) */
@@ -2023,6 +2034,35 @@ static const char *base_name(const char *path) {
     return b;
 }
 
+/* "marks": the passages where the model likely failed (pk_marks), each
+ * its start and end, which signs found it, and the seconds of speech in
+ * it that no word was written for */
+static void json_marks(sbuf *b, const chunk_out *p, const capwords *c, const char *lang) {
+    long n = pk_marks(c->w, c->n, p->speech, p->nspeech, p->rate, lang, NULL, 0);
+    pk_mark *mk = n > 0 ? malloc((size_t)n * sizeof *mk) : NULL;
+    if (n > 0 && !mk)
+        die("out of memory");
+    n = n > 0 ? pk_marks(c->w, c->n, p->speech, p->nspeech, p->rate, lang, mk, (size_t)n) : 0;
+    sb_printf(b, ",\n  \"marks\": [");
+    for (long i = 0; i < n; i++) {
+        sb_printf(b, "%s\n    {\"start\": ", i ? "," : "");
+        sb_time(b, mk[i].start / 1000.0);
+        sb_printf(b, ", \"end\": ");
+        sb_time(b, mk[i].end / 1000.0);
+        sb_printf(b, ", \"kinds\": [");
+        const char *sep = "";
+        static const char *const KIND[] = { "gap", "sparse", "loop" };
+        for (int k = 0; k < 3; k++)
+            if (mk[i].kinds & 1 << k)
+                sb_printf(b, "%s\"%s\"", sep, KIND[k]), sep = ", ";
+        sb_printf(b, "], \"unheard\": ");
+        sb_time(b, mk[i].unheard / 1000.0);
+        sb_printf(b, "}");
+    }
+    sb_printf(b, "%s]", n ? "\n  " : "");
+    free(mk);
+}
+
 /* A file's transcript as one document, piquito/1 (docs/API-1.0.md; the
  * apps' format.rs writes pktito/1 until they move), with what pktito-c
  * adds: each chunk's tokens, and "run" with -v. In it: the engine and the
@@ -2062,7 +2102,8 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
     if (p->dm)                       /* a diarizer ran: its speakers, none where no one said a word */
         json_speakers(&b, p->heard, p->others);
     /* a list of nothing is [] */
-    sbuf caps = { 0 };
+    sbuf caps = { 0 }, marks = { 0 };
+    json_marks(&marks, p, c, lang);  /* before the captions, which take the words */
     json_captions(&caps, c, lang, media_end, p->dm != NULL);
     sb_printf(&b, ",\n  \"segments\": [");
     if (p->segs.n) {
@@ -2078,6 +2119,8 @@ static void json_doc(const opts *o, chunk_out *p, const pk_asr *a, const char *p
     }
     sb_printf(&b, "]");
     free(caps.s);
+    sb_put(&b, marks.s, marks.n);
+    free(marks.s);
     if (p->nchunks)
         sb_printf(&b, ",\n  \"chunks\": [\n");
     for (size_t k = 0; k < p->nchunks; k++) {
@@ -2229,6 +2272,7 @@ static int transcribe_file(const opts *o, const char *path, pk_model *m, pk_asr 
     for (size_t k = 0; k < out.nchunks; k++)
         free(out.chunks[k].toks);
     free(out.chunks);
+    free(out.speech);
     free(out.segs.s);
     free(out.tail);
     free(out.wtext);

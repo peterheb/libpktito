@@ -187,6 +187,7 @@ piquito-stream/1 and piquito-speakers/1 go with it.
   "segments": [{"start": 0.02, "end": 2.21, "speaker": 1, "language": "de",
                 "text": "...", "words": [{"word": "...", "start": 0.02, "end": 0.31}]}],
   "captions": [...],
+  "marks": [{"start": 403.1, "end": 475.6, "kinds": ["gap"], "unheard": 72.0}],
   "chunks": [{"start": 0.0, "end": 19.4, "gap": 0.3, "language": "de",
               "first_word": 0, "words": 41, "retried": 0}],
   "run": {...}

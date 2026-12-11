@@ -20,6 +20,7 @@
 /tests/wavcheck-san
 /tests/capcheck
 /tests/langcheck
+/tests/markcheck
 /tests/chunkcheck
 /tests/transcheck
 /tests/growcheck

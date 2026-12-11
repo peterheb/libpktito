@@ -151,7 +151,7 @@ endif
 INC := -Icore -Ibackend -Inpu -Igpu
 LIB_SRC := core/model.c core/env.c core/os.c core/pool.c core/passes.c core/mel.c core/encoder.c core/diar.c core/speakers.c core/hold.c core/decoder.c \
            core/tokens.c core/asr.c core/transcribe.c core/vad.c core/segment.c core/wav.c core/resample.c core/captions.c core/sentences.c \
-           core/language.c core/embed.c core/voices.c gpu/gpu.c \
+           core/language.c core/marks.c core/embed.c core/voices.c gpu/gpu.c \
            core/cohere.c core/cohere_encoder.c core/cohere_decoder.c core/cohere_align.c
 BACK_OBJ := $(foreach b,$(BACKENDS) ref,backend/$(b)/kernels.o) backend/kernels.o
 LIB_OBJ := $(LIB_SRC:.c=.o) $(BACK_OBJ)
@@ -295,7 +295,7 @@ TINY_EMBED := tests/data/tiny-embed.pkf
 TINY_COHERE := tests/data/tiny-cohere.pkf
 TESTS := tests/cocheck tests/kcheck tests/vkcheck tests/q8check tests/mathcheck tests/pkfcheck tests/wavcheck tests/capcheck tests/langcheck \
          tests/chunkcheck tests/pathcheck tests/transcheck tests/growcheck tests/holdcheck tests/gpucheck tests/sentcheck tests/streamcheck \
-         tests/editioncheck tests/voicecheck
+         tests/editioncheck tests/voicecheck tests/markcheck
 BENCHES := tests/q8bench tests/gemmbench tests/spinbench
 
 # kcheck holds every backend of the build that this CPU can run to ref, bit
@@ -348,6 +348,8 @@ tests/langcheck: tests/langcheck.c core/language.c core/langwords.h core/pktito.
 # own copy of the rule reads too
 tests/editioncheck: tests/editioncheck.c core/editions.c core/catalog.c tests/rules-catalog.c core/editions.h
 	$(CC) $(CFLAGS) $(PLATFLAGS) $(INC) -o $@ tests/editioncheck.c core/editions.c core/catalog.c tests/rules-catalog.c $(LDLIBS)
+tests/markcheck: tests/markcheck.c core/marks.c core/pktito.h
+	$(CC) $(CFLAGS) $(INC) -o $@ tests/markcheck.c core/marks.c $(LDLIBS)
 
 # The int8 product alone, for the kernel climbs, and not part of any check:
 # q8bench on one thread (backend/avx2/CLIMB.md's numbers), gemmbench over

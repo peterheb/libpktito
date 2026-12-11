@@ -1463,6 +1463,7 @@ short:
     {"start": 21.793, "end": 25.013, "speaker": 1, "lines": ["Speaker 1: Stuff it into you,", "his belly counselled him."]},
     …
   ],
+  "marks": [],
   "chunks": [
     {"start": 0.273, "end": 24.832, "gap": 0, "first_word": 0, "words": 54, "tokens": [{"id": 391, "piece": "▁He", "start": 0.513, "end": 0.673}, …]},
     …
@@ -1501,6 +1502,17 @@ for line, each with its speaker. `language` is the one asked for, v2's
 say too little; v3's sentences are split as its words come, by the
 language the first of them name, which in a recording that changes
 language early is not always the one the document names.
+`marks` are the passages where the model likely failed, found without a
+reference (`pk_marks`, core/marks.c), `[]` where there are none: each its
+`start` and `end`, its `kinds` - `"gap"`, 5 s or more of speech with no
+word; `"sparse"`, 30 s with words at under 0.3 of the language's rate;
+`"loop"`, a phrase over and over, 16 words or more - and `unheard`, the
+seconds of speech in it that no word was written for. Measured on
+PickBench's long recordings (core/marks.c): none fell on 3.16 hours of
+good transcripts from four models, and they found Parakeet's nonsense for
+a spliced-in minute of Chinese, Arabic or Greek in 12 of 14 cases, the 2B
+writing "yeah" 160 times over a minute of a meeting, and the English
+Cohere drops where a recording changes language inside a chunk.
 `chunks` are the stretches `pk_asr_transcribe` heard (above, "Transcribing
 a recording"): where each starts and ends, the silence to the next, its
 words as the index of its first in the file and how many, `retried` where
